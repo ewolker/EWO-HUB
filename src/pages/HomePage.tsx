@@ -1,3 +1,5 @@
+import { useEffect, useState } from "react";
+
 import { HubLogo } from "../components/HubLogo";
 import { Panel } from "../components/Panel";
 import { ResourceMeter } from "../components/ResourceMeter";
@@ -5,9 +7,32 @@ import { useI18n } from "../i18n";
 import { formatBytes, formatDuration } from "../lib/format";
 import { useHub } from "../state/app-state";
 
+function useClock(locale: string) {
+  const [now, setNow] = useState(() => new Date());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(new Date()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const time = new Intl.DateTimeFormat(locale === "ru" ? "ru-RU" : "en-US", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).format(now);
+  const date = new Intl.DateTimeFormat(locale === "ru" ? "ru-RU" : "en-US", {
+    weekday: "short",
+    day: "numeric",
+    month: "long",
+  }).format(now);
+
+  return { time, date };
+}
+
 export function HomePage() {
   const { info, modules, diagnostics, systemMetrics, navigate } = useHub();
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const { time, date } = useClock(locale);
   const installed = modules.filter((module) => module.status === "active");
 
   return (
@@ -22,7 +47,14 @@ export function HomePage() {
             })}
           </p>
         </div>
-        <HubLogo />
+        <div className="head-clock">
+          <div className="clock-block">
+            <div className="clock-time">{time}</div>
+            <div className="clock-date">{date}</div>
+          </div>
+          <div className="clock-sep" />
+          <HubLogo />
+        </div>
       </div>
 
       <div className="grid-3">
@@ -53,9 +85,7 @@ export function HomePage() {
               {modules.map((module) => (
                 <div key={module.id} style={{ display: "contents" }}>
                   <dt>{module.name}</dt>
-                  <dd>
-                    {module.status} · v{module.version}
-                  </dd>
+                  <dd>{module.status} · v{module.version}</dd>
                 </div>
               ))}
             </dl>
@@ -112,9 +142,7 @@ export function HomePage() {
                 <div className="row">
                   <span className="badge badge-ok">{module.runtime}</span>
                   {module.capabilities.map((capability) => (
-                    <span key={capability} className="tag">
-                      {capability}
-                    </span>
+                    <span key={capability} className="tag">{capability}</span>
                   ))}
                   <button
                     type="button"
