@@ -1,0 +1,55 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
+import type {
+  AppInfo,
+  CatalogItem,
+  CoreEvent,
+  Diagnostics,
+  LogEntry,
+  MediaState,
+  ModuleInfo,
+  ModulePackagePreview,
+  ModuleView,
+  PermissionSpec,
+  Settings,
+  SystemMetrics,
+} from "./types";
+
+/** Typed bridge to the Rust core. */
+export const hub = {
+  appInfo: () => invoke<AppInfo>("get_app_info"),
+  settings: () => invoke<Settings>("get_settings"),
+  updateSettings: (settings: Settings) => invoke<Settings>("update_settings", { settings }),
+  permissionsCatalog: () => invoke<PermissionSpec[]>("get_permissions_catalog"),
+  modules: () => invoke<ModuleInfo[]>("list_modules"),
+  describe: (id: string) => invoke<ModuleView>("describe_module", { id }),
+  dispatch: (id: string, event: unknown) => invoke<ModuleView>("dispatch_module_event", { id, event }),
+  activate: (id: string) => invoke<ModuleView>("activate_module", { id }),
+  deactivate: (id: string) => invoke<void>("deactivate_module", { id }),
+  install: (path: string) => invoke<ModuleInfo>("install_module", { path }),
+  inspectPackage: (path: string) =>
+    invoke<ModulePackagePreview>("inspect_module_package", { path }),
+  installPackage: (path: string) => invoke<ModuleInfo>("install_module_package", { path }),
+  uninstall: (id: string) => invoke<void>("uninstall_module", { id }),
+  setEnabled: (id: string, enabled: boolean) => invoke<ModuleInfo>("set_module_enabled", { id, enabled }),
+  setPermission: (id: string, permission: string, granted: boolean) =>
+    invoke<ModuleInfo>("set_module_permission", { id, permission, granted }),
+  mediaState: () => invoke<MediaState>("get_media_state"),
+  controlMedia: (action: string) => invoke<MediaState>("control_media", { action }),
+  openExternal: (url: string) => invoke<void>("open_external_url", { url }),
+  catalog: () => invoke<CatalogItem[]>("get_catalog"),
+  diagnostics: () => invoke<Diagnostics>("get_diagnostics"),
+  systemMetrics: () => invoke<SystemMetrics>("get_system_metrics"),
+  logs: (limit: number) => invoke<LogEntry[]>("get_logs", { limit }),
+};
+
+/** Subscribes to module view updates pushed by the core. */
+export function onModuleView(handler: (view: ModuleView) => void): Promise<UnlistenFn> {
+  return listen<ModuleView>("hub://module-view", (event) => handler(event.payload));
+}
+
+/** Subscribes to the core event bus. */
+export function onCoreEvent(handler: (event: CoreEvent) => void): Promise<UnlistenFn> {
+  return listen<CoreEvent>("hub://event", (event) => handler(event.payload));
+}

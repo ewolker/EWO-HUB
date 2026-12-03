@@ -1,0 +1,60 @@
+:root {
+  --bg-root: #06080b;
+  --bg-shell: #080b10;
+  --bg-panel: #0c1017;
+  --bg-raised: #10151e;
+  --bg-hover: #141b26;
+  --bg-active: #182130;
+  --scrim: rgba(6, 8, 11, 0.78);
+  --border: #1b2431;
+  --border-strong: #273244;
+  --text: #ccd6e3;
+  --text-dim: #7e8b9d;
+  --text-faint: #55616f;
+  --accent: #35d17f;
+  --accent-soft: rgba(53, 209, 127, 0.12);
+  --accent-line: rgba(53, 209, 127, 0.32);
+  --cyan: #4cc9f0;
+  --amber: #f5b942;
+  --red: #f0616d;
+  --violet: #a78bfa;
+
+  /* Every font in the stack covers Cyrillic, so the interface keeps the
+     same shapes in both languages. */
+  --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, "Lucida Console", "Courier New",
+    ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --fs: 13px;
+  --lh: 1.55;
+  --radius: 3px;
+  --sidebar-w: 240px;
+  --titlebar-h: 38px;
+  --statusbar-h: 26px;
+  --dur: 140ms;
+  --ease: cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+[data-accent="cyan"] {
+  --accent: #4cc9f0;
+  --accent-soft: rgba(76, 201, 240, 0.12);
+  --accent-line: rgba(76, 201, 240, 0.32);
+}
+
+[data-accent="amber"] {
+  --accent: #f5b942;
+  --accent-soft: rgba(245, 185, 66, 0.12);
+  --accent-line: rgba(245, 185, 66, 0.32);
+}
+
+[data-accent="violet"] {
+  --accent: #a78bfa;
+  --accent-soft: rgba(167, 139, 250, 0.12);
+  --accent-line: rgba(167, 139, 250, 0.32);
+}
+
+[data-motion="reduced"] *,
+[data-motion="reduced"] *::before,
+[data-motion="reduced"] *::after {
+  transition-duration: 0ms !important;
+  animation-duration: 0ms !important;
+}

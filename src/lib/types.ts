@@ -1,0 +1,383 @@
+export type Tone = "default" | "muted" | "ok" | "warn" | "err" | "accent";
+
+export interface AppInfo {
+  name: string;
+  version: string;
+  coreApiVersion: string;
+  platform: string;
+  dataDir: string;
+  startupMs: number;
+  modulesInstalled: number;
+  modulesEnabled: number;
+  uptimeMs: number;
+  theme: string;
+  accent: string;
+}
+
+export interface Settings {
+  locale: string;
+  theme: string;
+  accent: string;
+  startupPage: string;
+  reducedMotion: boolean;
+  fontScale: number;
+  tickIntervalMs: number;
+  logLevel: string;
+  maxLogEntries: number;
+  showInternalLogs: boolean;
+}
+
+export interface PermissionSpec {
+  name: string;
+  title: string;
+  description: string;
+  risk: string;
+  auto_grant: boolean;
+}
+
+export interface PermissionState {
+  name: string;
+  title: string;
+  description: string;
+  risk: string;
+  required: boolean;
+  granted: boolean;
+  implicit: boolean;
+  autoGrant: boolean;
+}
+
+export interface ModuleInfo {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author: string | null;
+  installedAt: string;
+  enabled: boolean;
+  builtin: boolean;
+  runtime: string;
+  apiVersion: string;
+  coreApiVersion: string;
+  compatible: boolean;
+  status: string;
+  statusDetail: string | null;
+  issues: string[];
+  permissions: PermissionState[];
+  capabilities: string[];
+  directory: string;
+  manifestPath: string;
+}
+
+export interface ModuleView {
+  moduleId: string;
+  revision: number;
+  ui: UiNode | null;
+}
+
+export interface Diagnostics {
+  appVersion: string;
+  coreApiVersion: string;
+  platform: string;
+  startupMs: number;
+  uptimeMs: number;
+  rssBytes: number;
+  virtualBytes: number;
+  modulesInstalled: number;
+  modulesEnabled: number;
+  wasmInstances: number;
+  pluginCalls: number;
+  eventSubscribers: number;
+}
+
+export interface SystemMetrics {
+  cpuPercent: number;
+  cpuCores: number;
+  memoryPercent: number;
+  memoryUsedBytes: number;
+  memoryTotalBytes: number;
+  memoryAvailableBytes: number;
+  diskPercent: number;
+  diskUsedBytes: number;
+  diskTotalBytes: number;
+  diskFreeBytes: number;
+  diskLabel: string;
+}
+
+export interface LogEntry {
+  ts: number;
+  level: string;
+  target: string;
+  message: string;
+}
+
+export interface CatalogItem {
+  id: string;
+  name: string;
+  summary: string;
+  vendor: string;
+  version: string;
+  kind: string;
+  status: string;
+  tags: string[];
+  notes: string;
+}
+
+export interface CoreEvent {
+  kind: string;
+  moduleId: string | null;
+  name: string;
+  payload: unknown;
+  ts: number;
+}
+
+/* ---------------------------------------------------------------- *
+ * Shared audio player.
+ * ---------------------------------------------------------------- */
+
+export interface MediaTrack {
+  id: string;
+  title: string;
+  artists: string[];
+  album?: string | null;
+  coverUrl?: string | null;
+  durationMs?: number | null;
+}
+
+export interface MediaState {
+  owner: string;
+  track: MediaTrack | null;
+  url: string | null;
+  queue: MediaTrack[];
+  index: number;
+  playing: boolean;
+  preview: boolean;
+  error: string | null;
+  /** Radio station of the session, for example `user:onyourwave`. */
+  station?: string | null;
+  revision: number;
+}
+
+/** Summary of an `.ehub` package shown before installation. */
+export interface ModulePackagePreview {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author: string | null;
+  homepage: string | null;
+  apiVersion: string;
+  coreApiVersion: string;
+  compatible: boolean;
+  permissions: string[];
+  capabilities: string[];
+  fileCount: number;
+  sizeBytes: number;
+  entry: string;
+  installedVersion: string | null;
+}
+
+/* ---------------------------------------------------------------- *
+ * Declarative UI tree exchanged with sandboxed modules.
+ * ---------------------------------------------------------------- */
+
+interface UiBase {
+  type: string;
+  id?: string;
+  tone?: Tone;
+  /** Lets the node take the free space of a horizontal stack. */
+  grow?: boolean;
+}
+
+export interface UiStack extends UiBase {
+  type: "stack";
+  dir?: "vertical" | "horizontal";
+  gap?: number;
+  children?: UiNode[];
+}
+
+export interface UiPanel extends UiBase {
+  type: "panel";
+  title?: string;
+  subtitle?: string;
+  children?: UiNode[];
+}
+
+export interface UiGrid extends UiBase {
+  type: "grid";
+  columns?: number;
+  children?: UiNode[];
+}
+
+export interface UiText extends UiBase {
+  type: "text";
+  value?: string;
+  size?: "sm" | "md" | "lg";
+}
+
+export interface UiHeading extends UiBase {
+  type: "heading";
+  value?: string;
+}
+
+export interface UiMetric extends UiBase {
+  type: "metric";
+  label?: string;
+  value?: string;
+  unit?: string;
+}
+
+export interface UiKeyValue extends UiBase {
+  type: "kv";
+  items?: Array<{ key: string; value: string }>;
+}
+
+export interface UiList extends UiBase {
+  type: "list";
+  items?: Array<{ title: string; subtitle?: string; badge?: string; tone?: Tone }>;
+}
+
+export interface UiTable extends UiBase {
+  type: "table";
+  columns?: string[];
+  rows?: string[][];
+}
+
+export interface UiDivider extends UiBase {
+  type: "divider";
+}
+
+export interface UiButton extends UiBase {
+  type: "button";
+  label?: string;
+  action?: string;
+  variant?: "default" | "accent" | "danger";
+}
+
+export interface UiInput extends UiBase {
+  type: "input";
+  label?: string;
+  placeholder?: string;
+  value?: string;
+}
+
+export interface UiLog extends UiBase {
+  type: "log";
+  items?: Array<{ ts?: string; level?: string; message: string }>;
+}
+
+export interface UiBadge extends UiBase {
+  type: "badge";
+  value?: string;
+}
+
+export interface UiBar extends UiBase {
+  type: "bar";
+  label?: string;
+  value?: number;
+  max?: number;
+}
+
+export interface UiSpacer extends UiBase {
+  type: "spacer";
+}
+
+export interface UiImage extends UiBase {
+  type: "image";
+  src?: string;
+  alt?: string;
+  /** Square size in pixels; the host clamps it to a sane range. */
+  size?: number;
+}
+
+export interface UiLink extends UiBase {
+  type: "link";
+  label?: string;
+  href?: string;
+}
+
+export interface UiPermission extends UiBase {
+  type: "permission";
+  permission?: string;
+  title?: string;
+  description?: string;
+}
+
+/** Segmented view switcher used by module pages with several sections. */
+export interface UiTabs extends UiBase {
+  type: "tabs";
+  items?: Array<{ label: string; action: string; active?: boolean }>;
+}
+
+/** Large banner for a station, album or artist. */
+export interface UiHero extends UiBase {
+  type: "hero";
+  cover?: string | null;
+  kicker?: string;
+  title?: string;
+  subtitle?: string;
+  description?: string;
+  badge?: string;
+  actions?: UiNode[];
+}
+
+/** Horizontally scrolling group of cards. */
+export interface UiShelf extends UiBase {
+  type: "shelf";
+  title?: string;
+  subtitle?: string;
+  action?: string;
+  actionLabel?: string;
+  children?: UiNode[];
+}
+
+/** Cover card used on shelves and grids. */
+export interface UiCard extends UiBase {
+  type: "card";
+  cover?: string | null;
+  title?: string;
+  subtitle?: string;
+  badge?: string;
+  action?: string;
+}
+
+/** One row of a track list. */
+export interface UiTrack extends UiBase {
+  type: "track";
+  index?: number;
+  cover?: string | null;
+  title?: string;
+  subtitle?: string;
+  duration?: string;
+  active?: boolean;
+  liked?: boolean;
+  preview?: boolean;
+  unavailable?: boolean;
+  playAction?: string;
+  likeAction?: string;
+}
+
+export type UiNode =
+  | UiStack
+  | UiPanel
+  | UiGrid
+  | UiText
+  | UiHeading
+  | UiMetric
+  | UiKeyValue
+  | UiList
+  | UiTable
+  | UiDivider
+  | UiButton
+  | UiInput
+  | UiLog
+  | UiBadge
+  | UiBar
+  | UiSpacer
+  | UiImage
+  | UiLink
+  | UiPermission
+  | UiTabs
+  | UiHero
+  | UiShelf
+  | UiCard
+  | UiTrack;

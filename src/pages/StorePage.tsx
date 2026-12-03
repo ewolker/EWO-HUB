@@ -1,0 +1,95 @@
+import { useEffect, useState } from "react";
+
+import { Panel } from "../components/Panel";
+import { useI18n } from "../i18n";
+import { hub } from "../lib/ipc";
+import type { CatalogItem } from "../lib/types";
+import { errorMessage, useHub } from "../state/app-state";
+
+export function StorePage() {
+  const { modules, notify } = useHub();
+  const { t } = useI18n();
+  const [catalog, setCatalog] = useState<CatalogItem[]>([]);
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        setCatalog(await hub.catalog());
+      } catch (err) {
+        notify(errorMessage(err));
+      }
+    })();
+  }, [notify]);
+
+  return (
+    <div className="page">
+      <div className="page-head">
+        <div>
+          <h1 className="page-title">{t("nav.store")}</h1>
+          <p className="page-subtitle">{t("store.subtitle")}</p>
+        </div>
+      </div>
+
+      <div className="grid-2">
+        {catalog.map((item) => (
+          <section key={item.id} className="panel">
+            <header className="panel-head">
+              <span className="panel-title">{item.name}</span>
+              <span className="panel-note">{item.vendor}</span>
+            </header>
+            <div className="panel-body">
+              <div className="row">
+                <span
+                  className={`badge ${
+                    item.status === "installed"
+                      ? "badge-ok"
+                      : item.status === "planned"
+                        ? "badge-warn"
+                        : ""
+                  }`}
+                >
+                  {item.status}
+                </span>
+                {item.tags.map((tag) => (
+                  <span key={tag} className="tag">
+                    {tag}
+                  </span>
+                ))}
+              </div>
+              <div className="muted mono-sm">{item.summary}</div>
+              <div className="faint mono-sm">{item.notes}</div>
+              <div className="row">
+                <span className="faint mono-sm">id {item.id}</span>
+                <span className="grow" />
+                {item.status === "installed" ? (
+                  <span className="badge badge-ok">{t("store.installed")}</span>
+                ) : item.status === "planned" ? (
+                  <span className="badge">{t("store.notAvailable")}</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      notify(t("store.hint"));
+                    }}
+                  >
+                    {t("store.howToInstall")}
+                  </button>
+                )}
+              </div>
+            </div>
+          </section>
+        ))}
+      </div>
+
+      <h2 className="section-title">{t("store.localPackages")}</h2>
+      <Panel title={t("store.install")} note={t("store.installNote")}>
+        <div className="muted mono-sm">
+          {t("store.installText", {
+            list: modules.length === 0 ? t("store.none") : modules.map((module) => module.id).join(", "),
+          })}
+        </div>
+      </Panel>
+    </div>
+  );
+}
