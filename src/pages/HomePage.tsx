@@ -1,3 +1,5 @@
+import { useEffect, useState } from "react";
+
 import { HubLogo } from "../components/HubLogo";
 import { Panel } from "../components/Panel";
 import { ResourceMeter } from "../components/ResourceMeter";
@@ -5,9 +7,36 @@ import { useI18n } from "../i18n";
 import { formatBytes, formatDuration } from "../lib/format";
 import { useHub } from "../state/app-state";
 
+/** System clock: HH:MM in 24-hour format, refreshed once a minute. */
+function useClock(): { time: string; date: string } {
+  const { locale } = useI18n();
+  const [now, setNow] = useState(() => new Date());
+
+  useEffect(() => {
+    // Align the first update with the next whole minute so the digits
+    // always change exactly when the minute rolls over.
+    let interval: number | undefined;
+    const delay = 60_000 - (Date.now() % 60_000);
+    const timeout = window.setTimeout(() => {
+      setNow(new Date());
+      interval = window.setInterval(() => setNow(new Date()), 60_000);
+    }, delay);
+    return () => {
+      window.clearTimeout(timeout);
+      if (interval !== undefined) window.clearInterval(interval);
+    };
+  }, []);
+
+  return {
+    time: new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", hour12: false }).format(now),
+    date: new Intl.DateTimeFormat(locale, { weekday: "long", day: "numeric", month: "long" }).format(now),
+  };
+}
+
 export function HomePage() {
   const { info, modules, diagnostics, systemMetrics, navigate } = useHub();
   const { t } = useI18n();
+  const { time, date } = useClock();
   const installed = modules.filter((module) => module.status === "active");
 
   return (
@@ -22,10 +51,17 @@ export function HomePage() {
             })}
           </p>
         </div>
-        <HubLogo />
+        <div className="head-clock">
+          <div className="clock-block">
+            <div className="clock-time">{time}</div>
+            <div className="clock-date">{date}</div>
+          </div>
+          <div className="clock-sep" aria-hidden="true" />
+          <HubLogo />
+        </div>
       </div>
 
-      <div className="grid-3">
+      <div className="grid-3 cards-equal">
         <Panel title={t("home.runtime")}>
           <dl className="kv">
             <dt>{t("home.version")}</dt>
