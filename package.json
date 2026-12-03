@@ -1,0 +1,35 @@
+{
+  "name": "project-hub",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Project Hub — modular desktop application hub (Rust + Tauri 2 + React + TypeScript)",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "npm run plugin:build && tauri build",
+    "build:frontend": "tsc --noEmit && vite build",
+    "dev:frontend": "vite",
+    "tauri": "tauri",
+    "icon": "node scripts/make-icon.mjs && tauri icon assets/icon-source.png",
+    "plugin:build": "node scripts/build-plugin.mjs",
+    "plugin:build:debug": "node scripts/build-plugin.mjs --debug",
+    "plugin:build:music": "node scripts/build-plugin.mjs yandex-music",
+    "plugin:package:music": "node scripts/package-module.mjs yandex-music",
+    "typecheck": "tsc --noEmit",
+    "measure": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/measure.ps1"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
+  }
+}

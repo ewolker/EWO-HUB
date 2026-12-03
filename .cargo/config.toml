@@ -1,0 +1,5 @@
+# The module crates link against host functions provided by the core.
+# Rust does not add --import-undefined for the wasm32-unknown-unknown target,
+# so the linker flag is required for extern "C" imports to become WASM imports.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=--import-undefined"]

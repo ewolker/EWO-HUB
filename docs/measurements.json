@@ -1,0 +1,13 @@
+{
+    "executable":  "C:\\Users\\SystemX\\Documents\\project_hub\\src-tauri\\target\\release\\project-hub.exe",
+    "queueIdleMs":  48.9,
+    "coreReadyMs":  369.3,
+    "firstPaintMs":  66.9,
+    "samples":  77,
+    "workingSetMinMb":  15.87,
+    "workingSetAvgMb":  20.97,
+    "workingSetMaxMb":  21.1,
+    "treeProcesses":  7,
+    "treePrivateMb":  183.08,
+    "observedSeconds":  21.3
+}
