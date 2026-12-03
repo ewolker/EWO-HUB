@@ -40,17 +40,14 @@
   height: 6px;
   border-radius: 50%;
   background: var(--accent);
-  box-shadow: 0 0 6px var(--accent-line);
 }
 
 .dot-warn {
   background: var(--amber);
-  box-shadow: 0 0 6px rgba(245, 185, 66, 0.4);
 }
 
 .dot-err {
   background: var(--red);
-  box-shadow: 0 0 6px rgba(240, 97, 109, 0.4);
 }
 
 /* ---------------- sidebar ---------------- */
@@ -304,7 +301,6 @@
   color: var(--accent);
   white-space: pre;
   user-select: none;
-  text-shadow: 0 0 14px var(--accent-line);
 }
 
 /* ---------------- locale switch ---------------- */
@@ -790,4 +786,222 @@
   .playerbar {
     grid-template-columns: 40px minmax(80px, 1fr) auto minmax(120px, 1.6fr) auto;
   }
+}
+
+/* ---------------- dashboard clock ---------------- */
+
+.head-clock {
+  display: flex;
+  align-items: flex-end;
+  gap: 16px;
+}
+
+.clock-block {
+  text-align: right;
+  flex: none;
+}
+
+.clock-time {
+  font-size: calc(var(--fs) * 1.7);
+  line-height: 1.1;
+  letter-spacing: 0.08em;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.clock-date {
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.clock-sep {
+  width: 1px;
+  align-self: stretch;
+  background: var(--border-strong);
+}
+
+@media (max-width: 720px) {
+  .head-clock .ascii-logo {
+    display: none;
+  }
+
+  .clock-sep {
+    display: none;
+  }
+}
+
+/* ---------------- settings tabs ---------------- */
+
+.tabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.tab {
+  padding: 6px 12px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: var(--radius) var(--radius) 0 0;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  transition: color var(--dur) var(--ease), background var(--dur) var(--ease);
+}
+
+.tab:hover {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+
+.tab.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+/* On wide windows the 2x2 grid shows every card at once; the tab strip
+   only drives the single-card view on narrow windows. */
+.settings-cards {
+  display: block;
+}
+
+.settings-grid {
+  display: none;
+}
+
+@media (min-width: 900px) {
+  .settings-cards {
+    display: none;
+  }
+
+  .settings-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    align-items: start;
+  }
+
+  .tabs {
+    display: none;
+  }
+}
+
+/* ---------------- settings fields ---------------- */
+
+.field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 34px;
+  padding: 3px 0;
+}
+
+.field + .field {
+  border-top: 1px solid rgba(27, 36, 49, 0.5);
+}
+
+.field-label {
+  color: var(--text-faint);
+  font-size: 12px;
+  min-width: 0;
+}
+
+.field-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.field-suffix {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.field .input,
+.field .select {
+  height: 28px;
+  min-width: 110px;
+  max-width: 160px;
+}
+
+.field .input[type="number"] {
+  width: 90px;
+}
+
+.settings-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 16px;
+  margin-bottom: 10px;
+}
+
+.setting-block {
+  min-width: 0;
+}
+
+.setting-block .range {
+  width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.value-num {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.swatches {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.swatch {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--swatch, var(--accent));
+  opacity: 0.55;
+  transition: opacity var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+
+.swatch:hover {
+  opacity: 0.85;
+}
+
+.swatch.active {
+  opacity: 1;
+  border-color: var(--text);
+}
+
+.settings-foot {
+  padding-top: 8px;
+  border-top: 1px solid rgba(27, 36, 49, 0.5);
+  gap: 8px;
+}
+
+.kv-cols {
+  grid-template-columns: auto 1fr auto 1fr;
+}
+
+.log-toolbar {
+  margin-bottom: 8px;
+}
+
+.cards-equal > .panel {
+  display: flex;
+  flex-direction: column;
+}
+
+.cards-equal > .panel > .panel-body {
+  flex: 1;
 }
