@@ -34,7 +34,8 @@
 
 ### Готовый установщик
 
-1. Скачайте `Project Hub_0.1.0_x64-setup.exe` из раздела
+1. Скачайте [ProjectHub_0.1.0_x64-setup.exe](https://github.com/ewolker/project-hub/raw/main/releases/ProjectHub_0.1.0_x64-setup.exe)
+   — 3,2 МБ. Новые сборки публикуются и в разделе
    [Releases](https://github.com/ewolker/project-hub/releases).
 2. Запустите установщик. Права администратора не нужны: приложение ставится в
    профиль пользователя.
@@ -212,6 +213,7 @@ npm run build               # модуль + frontend + tauri build (NSIS)
 
 Готовый исполняемый файл: `src-tauri/target/release/project-hub.exe`.
 Установщик NSIS: `src-tauri/target/release/bundle/nsis/`.
+Текущая сборка установщика лежит в `releases/` — её можно обновить тем же коммитом.
 
 Релизная сборка выполняется только через `npm run build` — он включает фичу
 `custom-protocol`, без которой фронтенд не встраивается в бинарник, и
