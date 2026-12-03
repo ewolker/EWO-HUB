@@ -1,0 +1,19 @@
+{
+  "id": "hub.demo.diagnostics",
+  "name": "Diagnostics",
+  "version": "0.1.0",
+  "description": "Reference module of EWO HUB: live host metrics, persisted state, the core driven tick loop and the event bus.",
+  "author": "EWO HUB",
+  "apiVersion": "1.0.0",
+  "runtime": "wasm",
+  "entry": "bin/demo.wasm",
+  "permissions": [
+    "state:read",
+    "state:write",
+    "events:emit",
+    "host:metrics"
+  ],
+  "capabilities": [
+    "realtime"
+  ]
+}
