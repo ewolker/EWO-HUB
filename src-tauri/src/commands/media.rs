@@ -1,0 +1,52 @@
+//! IPC surface of the shared audio player.
+//!
+//! The player itself lives in the core so playback survives a module switch.
+//! The window only mirrors the state and forwards user commands.
+
+use tauri::State;
+
+use crate::core::app::AppContext;
+use crate::core::error::{AppError, AppResult};
+use crate::plugin::services::media::{MediaState, StepReason};
+
+/// Current state of the shared player.
+#[tauri::command]
+pub fn get_media_state(context: State<'_, AppContext>) -> MediaState {
+    context.media.snapshot()
+}
+
+/// Applies a transport command: play, pause, toggle, next, ended, previous, stop.
+#[tauri::command]
+pub async fn control_media(
+    context: State<'_, AppContext>,
+    action: String,
+) -> AppResult<MediaState> {
+    let media = context.inner().media.clone();
+    let current = media.snapshot();
+    match action.as_str() {
+        "play" => Ok(media.set_playing(true)),
+        "pause" => Ok(media.set_playing(false)),
+        "toggle" => Ok(media.set_playing(!current.playing)),
+        "stop" => Ok(media.stop()),
+        "next" => {
+            tauri::async_runtime::spawn_blocking(move || media.step(1, StepReason::User, None))
+                .await
+                .map_err(|err| AppError::plugin(format!("player task failed: {err}")))
+        }
+        // The element reached the end of the track: the station must receive
+        // "trackFinished", not a deliberate "skip".
+        "ended" => {
+            tauri::async_runtime::spawn_blocking(move || media.step(1, StepReason::Finished, None))
+                .await
+                .map_err(|err| AppError::plugin(format!("player task failed: {err}")))
+        }
+        "previous" => {
+            tauri::async_runtime::spawn_blocking(move || media.step(-1, StepReason::User, None))
+                .await
+                .map_err(|err| AppError::plugin(format!("player task failed: {err}")))
+        }
+        other => Err(AppError::not_found(format!(
+            "unknown player command '{other}'"
+        ))),
+    }
+}

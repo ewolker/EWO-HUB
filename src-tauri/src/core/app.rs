@@ -1,0 +1,137 @@
+use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::core::config::ConfigStore;
+use crate::core::diagnostics::CpuSampler;
+use crate::core::error::{AppError, AppResult};
+use crate::core::events::EventBus;
+use crate::core::logging::{LogLevel, Logger};
+use crate::core::state::AppPhase;
+use crate::plugin::api::CORE_API_VERSION;
+use crate::plugin::host::MetricsSnapshot;
+use crate::plugin::manager::PluginManager;
+use crate::plugin::services::media::MediaService;
+use crate::plugin::services::music::MusicService;
+
+/// Shared application context handed to every IPC command.
+pub struct AppContext {
+    pub config: Arc<ConfigStore>,
+    pub logger: Arc<Logger>,
+    pub events: EventBus,
+    pub plugins: Arc<PluginManager>,
+    pub metrics: Arc<RwLock<MetricsSnapshot>>,
+    pub music: Arc<MusicService>,
+    pub media: Arc<MediaService>,
+    pub phase: RwLock<AppPhase>,
+    pub startup_ms: AtomicU64,
+    pub started: Instant,
+    pub data_dir: PathBuf,
+    /// Keeps the previous CPU sample so the load can be computed between calls.
+    pub cpu_sampler: CpuSampler,
+}
+
+impl AppContext {
+    /// Boots the core: directories, configuration, logging, module registry.
+    pub fn bootstrap(app: AppHandle, started: Instant) -> AppResult<Self> {
+        let phase_ms = |started: &Instant| started.elapsed().as_secs_f64() * 1000.0;
+        let enter_ms = phase_ms(&started);
+
+        let data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| AppError::Io(std::io::Error::other(err.to_string())))?;
+
+        let plugins_dir = data_dir.join("plugins");
+        let state_dir = data_dir.join("state");
+        let logs_dir = data_dir.join("logs");
+        for dir in [&plugins_dir, &state_dir, &logs_dir] {
+            std::fs::create_dir_all(dir)?;
+        }
+
+        let config = Arc::new(ConfigStore::load(&data_dir)?);
+        let settings = config.snapshot().settings;
+        let events = EventBus::new();
+        let logger = Arc::new(Logger::new(
+            &logs_dir,
+            LogLevel::parse(&settings.log_level).unwrap_or(LogLevel::Info),
+            settings.max_log_entries,
+            events.clone(),
+        )?);
+
+        let metrics = Arc::new(RwLock::new(MetricsSnapshot {
+            core_api_version: CORE_API_VERSION.to_string(),
+            ..Default::default()
+        }));
+
+        // The music credential lives outside the module sandbox and is bound
+        // to the Windows user profile through DPAPI.
+        let music = Arc::new(MusicService::new(
+            data_dir.join("secrets").join("yandex-music.bin"),
+        )?);
+        let media = Arc::new(MediaService::new(events.clone(), music.clone()));
+
+        let plugins = Arc::new(PluginManager::new(
+            app.clone(),
+            config.clone(),
+            logger.clone(),
+            events.clone(),
+            plugins_dir,
+            state_dir,
+            metrics.clone(),
+            music.clone(),
+            media.clone(),
+        )?);
+
+        let core_ms = phase_ms(&started);
+
+        plugins.seed_builtin_modules();
+        plugins.refresh_metrics();
+        let modules_ms = phase_ms(&started);
+
+        // Forward core events to the frontend so the UI can react to
+        // installations, permission changes and log entries.
+        let bus = events.clone();
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut receiver = bus.subscribe();
+            while let Ok(event) = receiver.recv().await {
+                let _ = handle.emit("hub://event", event);
+            }
+        });
+
+        let startup_ms = started.elapsed().as_secs_f64() * 1000.0;
+        metrics.write().unwrap().startup_ms = startup_ms as u64;
+
+        logger.info(
+            "core",
+            format!(
+                "core ready in {startup_ms:.1} ms (api {CORE_API_VERSION}) \
+                 [runtime init {enter_ms:.1} ms, core {core_ms:.1} ms, modules {modules_ms:.1} ms]"
+            ),
+        );
+
+        Ok(Self {
+            config,
+            logger,
+            events,
+            plugins,
+            metrics,
+            music,
+            media,
+            phase: RwLock::new(AppPhase::Ready),
+            startup_ms: AtomicU64::new(startup_ms as u64),
+            started,
+            data_dir,
+            cpu_sampler: CpuSampler::new(),
+        })
+    }
+
+    /// Uptime of the core in milliseconds.
+    pub fn uptime_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+}

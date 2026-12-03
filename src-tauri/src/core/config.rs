@@ -1,0 +1,171 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+
+use serde::{Deserialize, Serialize};
+
+use crate::core::error::AppResult;
+use crate::core::locale::system_locale;
+
+const CONFIG_FILE: &str = "config.json";
+const CONFIG_VERSION: u32 = 1;
+
+/// User facing application settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Settings {
+    /// Interface language. A fresh installation takes the language of the system.
+    #[serde(default = "system_locale")]
+    pub locale: String,
+    pub theme: String,
+    pub accent: String,
+    pub startup_page: String,
+    pub reduced_motion: bool,
+    pub font_scale: f64,
+    pub tick_interval_ms: u64,
+    pub log_level: String,
+    pub max_log_entries: usize,
+    pub show_internal_logs: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            locale: system_locale(),
+            theme: "dark".to_string(),
+            accent: "green".to_string(),
+            startup_page: "home".to_string(),
+            reduced_motion: false,
+            font_scale: 1.0,
+            tick_interval_ms: 1000,
+            log_level: "info".to_string(),
+            max_log_entries: 512,
+            show_internal_logs: false,
+        }
+    }
+}
+
+/// Registry entry of an installed module.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleRecord {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    /// Directory the module was installed from.
+    pub source: String,
+    pub enabled: bool,
+    pub installed_at: String,
+    /// Permissions the user granted to this module.
+    pub grants: Vec<String>,
+    pub builtin: bool,
+}
+
+/// Persisted application configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Config {
+    pub version: u32,
+    pub settings: Settings,
+    pub modules: Vec<ModuleRecord>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            settings: Settings::default(),
+            modules: Vec::new(),
+        }
+    }
+}
+
+/// Thread safe, atomically persisted configuration store.
+pub struct ConfigStore {
+    path: PathBuf,
+    inner: RwLock<Config>,
+}
+
+impl ConfigStore {
+    /// Loads the configuration, falling back to defaults for a missing or
+    /// corrupted file.
+    pub fn load(dir: &Path) -> AppResult<Self> {
+        let path = dir.join(CONFIG_FILE);
+        let config = if path.exists() {
+            match fs::read_to_string(&path) {
+                Ok(raw) => serde_json::from_str::<Config>(&raw).unwrap_or_else(|err| {
+                    eprintln!("config: falling back to defaults ({err})");
+                    Config::default()
+                }),
+                Err(err) => {
+                    eprintln!("config: falling back to defaults ({err})");
+                    Config::default()
+                }
+            }
+        } else {
+            Config::default()
+        };
+
+        Ok(Self {
+            path,
+            inner: RwLock::new(config),
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Returns a copy of the current configuration.
+    pub fn snapshot(&self) -> Config {
+        self.inner.read().unwrap().clone()
+    }
+
+    /// Mutates the configuration and persists it to disk.
+    pub fn update<R>(&self, mutate: impl FnOnce(&mut Config) -> R) -> AppResult<R> {
+        let mut guard = self.inner.write().unwrap();
+        let outcome = mutate(&mut guard);
+        self.persist(&guard)?;
+        Ok(outcome)
+    }
+
+    fn persist(&self, config: &Config) -> AppResult<()> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let data = serde_json::to_vec_pretty(config)?;
+        let tmp = self.path.with_extension("json.tmp");
+        fs::write(&tmp, data)?;
+        fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+
+    /// Returns the registry record of a module, if it is known.
+    pub fn module(&self, id: &str) -> Option<ModuleRecord> {
+        self.inner
+            .read()
+            .unwrap()
+            .modules
+            .iter()
+            .find(|record| record.id == id)
+            .cloned()
+    }
+
+    /// Upserts a registry record.
+    pub fn upsert_module(&self, record: ModuleRecord) -> AppResult<()> {
+        self.update(
+            |config| match config.modules.iter_mut().find(|item| item.id == record.id) {
+                Some(existing) => *existing = record,
+                None => config.modules.push(record),
+            },
+        )
+    }
+
+    /// Removes a registry record.
+    pub fn remove_module(&self, id: &str) -> AppResult<()> {
+        self.update(|config| {
+            config.modules.retain(|record| record.id != id);
+        })
+    }
+}

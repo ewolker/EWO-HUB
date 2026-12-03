@@ -1,0 +1,275 @@
+//! Integration test of the module sandbox.
+//!
+//! It loads the bundled demo module, calls it through the host and checks the
+//! contract: a declarative view comes back, the state survives a call and a
+//! permission that was not granted is refused.
+
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
+use project_hub_lib::core::config::ConfigStore;
+use project_hub_lib::core::events::EventBus;
+use project_hub_lib::core::logging::{LogLevel, Logger};
+use project_hub_lib::plugin::host::{CallRequest, MetricsSnapshot, ModuleHost};
+use project_hub_lib::plugin::permissions::{self, PermissionSet};
+use project_hub_lib::plugin::services::media::MediaService;
+use project_hub_lib::plugin::services::music::MusicService;
+use serde_json::Value;
+
+fn demo_binary() -> Option<PathBuf> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("plugins")
+        .join("demo")
+        .join("bin")
+        .join("demo.wasm");
+    if path.exists() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn host(state_dir: PathBuf) -> ModuleHost {
+    let bus = EventBus::new();
+    let logger = Arc::new(
+        Logger::new(&state_dir.join("logs"), LogLevel::Info, 64, bus.clone()).expect("logger"),
+    );
+    let music = Arc::new(
+        MusicService::new(state_dir.join("secrets").join("yandex-music.bin")).expect("music"),
+    );
+    let media = Arc::new(MediaService::new(bus.clone(), music.clone()));
+    let config = Arc::new(ConfigStore::load(&state_dir).expect("config"));
+    ModuleHost::new(
+        logger,
+        bus,
+        state_dir.join("state"),
+        Arc::new(RwLock::new(MetricsSnapshot::default())),
+        music,
+        media,
+        config,
+    )
+    .expect("host")
+}
+
+/// Returns a unique scratch directory, so a test never sees the state that a
+/// previous run left behind.
+fn scratch_dir(name: &str) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    std::env::temp_dir().join(format!("project-hub-{name}-{stamp}"))
+}
+
+/// Finds the value of a metric node by its label.
+fn metric_value(node: &Value, label: &str) -> Option<String> {
+    if node.get("type").and_then(|t| t.as_str()) == Some("metric")
+        && node.get("label").and_then(|l| l.as_str()) == Some(label)
+    {
+        return node
+            .get("value")
+            .and_then(|v| v.as_str())
+            .map(|value| value.to_string());
+    }
+    node.get("children")
+        .and_then(|children| children.as_array())
+        .and_then(|children| children.iter().find_map(|child| metric_value(child, label)))
+}
+
+/// Finds a permission node by the permission it asks for.
+fn asks_for(node: &Value, permission: &str) -> bool {
+    if node.get("type").and_then(|t| t.as_str()) == Some("permission")
+        && node.get("permission").and_then(|p| p.as_str()) == Some(permission)
+    {
+        return true;
+    }
+    node.get("children")
+        .and_then(|children| children.as_array())
+        .map(|children| children.iter().any(|child| asks_for(child, permission)))
+        .unwrap_or(false)
+}
+
+/// Finds a button by the action it performs.
+fn has_action(node: &Value, action: &str) -> bool {
+    if node.get("type").and_then(|t| t.as_str()) == Some("button")
+        && node.get("action").and_then(|value| value.as_str()) == Some(action)
+    {
+        return true;
+    }
+    node.get("children")
+        .and_then(|children| children.as_array())
+        .map(|children| children.iter().any(|child| has_action(child, action)))
+        .unwrap_or(false)
+}
+
+fn music_binary() -> Option<PathBuf> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("plugins")
+        .join("yandex-music")
+        .join("bin")
+        .join("yandex-music.wasm");
+    if path.exists() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn demo_module_answers_with_a_view() {
+    let Some(binary) = demo_binary() else {
+        eprintln!("demo module is not built, skipping the test");
+        return;
+    };
+
+    let dir = scratch_dir("abi-test");
+    let host = host(dir.clone());
+
+    let mut grants = PermissionSet::new();
+    grants.insert(permissions::LOG_WRITE);
+    grants.insert(permissions::STATE_READ);
+    grants.insert(permissions::STATE_WRITE);
+
+    let response = host
+        .call(
+            "hub.demo.diagnostics",
+            &binary,
+            &grants,
+            &CallRequest::new("describe"),
+        )
+        .expect("the module answers");
+
+    let ui = response.get("ui").expect("the response carries a view");
+    assert_eq!(ui.get("type").and_then(|t| t.as_str()), Some("stack"));
+    assert!(
+        ui.get("children").map(|c| c.is_array()).unwrap_or(false),
+        "the view has children"
+    );
+}
+
+#[test]
+fn state_is_kept_between_calls() {
+    let Some(binary) = demo_binary() else {
+        eprintln!("demo module is not built, skipping the test");
+        return;
+    };
+
+    let dir = scratch_dir("abi-state-test");
+    let host = host(dir.clone());
+
+    let mut grants = PermissionSet::new();
+    grants.insert(permissions::LOG_WRITE);
+    grants.insert(permissions::STATE_READ);
+    grants.insert(permissions::STATE_WRITE);
+
+    let tick = CallRequest::event("event", serde_json::json!({ "type": "tick" }));
+    host.call("hub.demo.diagnostics", &binary, &grants, &tick)
+        .expect("the module answers the tick");
+
+    let response = host
+        .call(
+            "hub.demo.diagnostics",
+            &binary,
+            &grants,
+            &CallRequest::new("describe"),
+        )
+        .expect("the module answers");
+
+    let state = response
+        .get("state")
+        .expect("the response carries the state");
+    assert_eq!(state.get("ticks").and_then(|t| t.as_u64()), Some(1));
+}
+
+#[test]
+fn a_denied_permission_is_refused() {
+    let Some(binary) = demo_binary() else {
+        eprintln!("demo module is not built, skipping the test");
+        return;
+    };
+
+    let dir = scratch_dir("abi-permission-test");
+    let host = host(dir.clone());
+
+    // Only the log permission is granted: the metrics call must be refused.
+    let mut grants = PermissionSet::new();
+    grants.insert(permissions::LOG_WRITE);
+
+    let response = host
+        .call(
+            "hub.demo.diagnostics",
+            &binary,
+            &grants,
+            &CallRequest::new("describe"),
+        )
+        .expect("the module answers");
+
+    let ui = response.get("ui").expect("the response carries a view");
+    assert!(
+        asks_for(ui, "host:metrics"),
+        "the module asks the user for the missing permission"
+    );
+    assert_eq!(
+        metric_value(ui, "working set").as_deref(),
+        Some("n/a"),
+        "no host metrics are exposed without the permission"
+    );
+}
+
+#[test]
+fn music_module_asks_for_its_permissions() {
+    let Some(binary) = music_binary() else {
+        eprintln!("music module is not built, skipping the test");
+        return;
+    };
+
+    let host = host(scratch_dir("music-permission-test"));
+    let mut grants = PermissionSet::new();
+    grants.insert(permissions::STATE_READ);
+    grants.insert(permissions::STATE_WRITE);
+
+    let response = host
+        .call(
+            "yandex.music",
+            &binary,
+            &grants,
+            &CallRequest::new("describe"),
+        )
+        .expect("the module answers");
+
+    let ui = response.get("ui").expect("the response carries a view");
+    assert!(asks_for(ui, permissions::MUSIC_YANDEX));
+    assert!(asks_for(ui, permissions::AUDIO_PLAY));
+}
+
+#[test]
+fn music_module_offers_the_account_flow() {
+    let Some(binary) = music_binary() else {
+        eprintln!("music module is not built, skipping the test");
+        return;
+    };
+
+    let host = host(scratch_dir("music-auth-test"));
+    let mut grants = PermissionSet::new();
+    grants.insert(permissions::STATE_READ);
+    grants.insert(permissions::STATE_WRITE);
+    grants.insert(permissions::MUSIC_YANDEX);
+    grants.insert(permissions::AUDIO_PLAY);
+
+    let response = host
+        .call(
+            "yandex.music",
+            &binary,
+            &grants,
+            &CallRequest::new("describe"),
+        )
+        .expect("the module answers");
+
+    let ui = response.get("ui").expect("the response carries a view");
+    assert!(
+        has_action(ui, "auth:start"),
+        "without a stored token the module offers to connect an account"
+    );
+}

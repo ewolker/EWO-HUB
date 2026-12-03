@@ -1,0 +1,532 @@
+//! Shared media session of the host.
+//!
+//! There is exactly one audio engine in the application. A module may start a
+//! session, but the track, queue and stream URL live here so switching from
+//! the music module to any other page never interrupts playback.
+//!
+//! A session may belong to a radio station ("Моя волна"). In that case the
+//! queue is endless: when the last batch is finished, the next one is fetched
+//! from the music service and playback continues. Rotor feedback (started,
+//! skipped, finished, liked) is reported from here as well, so the module
+//! never sees the station protocol details.
+//!
+//! Queue navigation resolves the next stream URL through the host music
+//! service. Modules never receive the URL themselves, so a module that only
+//! has `audio:play` cannot read another provider's stream links.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::core::events::{EventBus, HubEvent};
+use crate::plugin::services::music::MusicService;
+
+/// Track metadata copied from a module into the shared player.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaTrack {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artists: Vec<String>,
+    #[serde(default)]
+    pub album: Option<String>,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+}
+
+/// Complete state of the shared player.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaState {
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub track: Option<MediaTrack>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub queue: Vec<MediaTrack>,
+    #[serde(default)]
+    pub index: usize,
+    #[serde(default)]
+    pub playing: bool,
+    /// True when Yandex returned a 30 second preview instead of the full track.
+    #[serde(default)]
+    pub preview: bool,
+    /// Last failure of a player command, cleared by the next successful one.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Radio station of the session, for example `user:onyourwave`.
+    #[serde(default)]
+    pub station: Option<String>,
+    /// Batch marker of the current radio batch. Never leaves the host.
+    #[serde(default, skip_serializing)]
+    pub batch_id: Option<String>,
+    #[serde(default)]
+    pub revision: u64,
+}
+
+/// Why the player moved to another track. Rotor feedback differs between a
+/// deliberate skip and a track that simply ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepReason {
+    User,
+    Finished,
+    /// Moving because of an explicit "dislike": no extra skip feedback.
+    Silent,
+}
+
+/// Stores the active media session and publishes every change on the core bus.
+pub struct MediaService {
+    state: Mutex<MediaState>,
+    events: EventBus,
+    revision: AtomicU64,
+    music: Arc<MusicService>,
+}
+
+impl MediaService {
+    pub fn new(events: EventBus, music: Arc<MusicService>) -> Self {
+        Self {
+            state: Mutex::new(MediaState::default()),
+            events,
+            revision: AtomicU64::new(0),
+            music,
+        }
+    }
+
+    /// A poisoned lock means another thread panicked while holding it. The
+    /// player must keep working, so the session data is recovered as is.
+    fn lock(&self) -> MutexGuard<'_, MediaState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Returns a copy of the current session.
+    pub fn snapshot(&self) -> MediaState {
+        self.lock().clone()
+    }
+
+    /// Module that owns the current session, if any.
+    pub fn owner(&self) -> Option<String> {
+        let state = self.lock();
+        if state.track.is_some() && !state.owner.is_empty() {
+            Some(state.owner.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Starts a new session or replaces the current track.
+    ///
+    /// The stream URL is resolved here, on the host side, so a module with
+    /// `audio:play` can start a track but never reads or replays the link.
+    pub fn play(
+        &self,
+        owner: &str,
+        track: MediaTrack,
+        queue: Vec<MediaTrack>,
+        index: usize,
+        station: Option<String>,
+        batch_id: Option<String>,
+    ) -> MediaState {
+        let resolved = self.music.stream_url(&track.id);
+
+        let mut state = self.lock();
+        match resolved {
+            Ok((url, preview)) => {
+                let previous = state.track.clone();
+                let previous_station = state.station.clone();
+                let previous_batch = state.batch_id.clone();
+                state.owner = owner.to_string();
+                state.track = Some(track.clone());
+                state.url = Some(url);
+                state.queue = queue;
+                state.index = index;
+                state.playing = true;
+                state.preview = preview;
+                state.error = None;
+                state.station = station;
+                state.batch_id = batch_id;
+                state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+                let snapshot = state.clone();
+                drop(state);
+
+                // A track that was cut off by starting another one is a skip
+                // for the station; the new start is reported right away.
+                if let (Some(station), Some(previous)) =
+                    (previous_station.as_deref(), previous.as_ref())
+                {
+                    if previous.id != track.id {
+                        self.report(
+                            station,
+                            "skip",
+                            Some(&previous.id),
+                            previous_batch.as_deref(),
+                            None,
+                        );
+                    }
+                }
+                if let Some(station) = snapshot.station.as_deref() {
+                    self.report(
+                        station,
+                        "trackStarted",
+                        Some(&track.id),
+                        snapshot.batch_id.as_deref(),
+                        None,
+                    );
+                }
+                self.publish(snapshot.clone());
+                snapshot
+            }
+            Err(err) => {
+                // The previous session is kept, but it must not keep playing
+                // as if the new track had started.
+                state.playing = false;
+                state.error = Some(err.message);
+                state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+                let snapshot = state.clone();
+                drop(state);
+                self.publish(snapshot.clone());
+                snapshot
+            }
+        }
+    }
+
+    /// Updates the play/pause flag of an existing session.
+    pub fn set_playing(&self, playing: bool) -> MediaState {
+        let mut state = self.lock();
+        if state.track.is_some() {
+            state.playing = playing;
+            state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+        }
+        let snapshot = state.clone();
+        drop(state);
+        self.publish(snapshot.clone());
+        snapshot
+    }
+
+    /// Clears the session and stops the player in the interface.
+    pub fn stop(&self) -> MediaState {
+        let mut state = self.lock();
+        let owner = state.owner.clone();
+        *state = MediaState {
+            revision: self.revision.fetch_add(1, Ordering::Relaxed) + 1,
+            ..Default::default()
+        };
+        let snapshot = state.clone();
+        drop(state);
+        self.publish_to(&owner, &snapshot);
+        snapshot
+    }
+
+    /// Stops the player only if the given module owns the current session.
+    pub fn stop_owned_by(&self, module_id: &str) {
+        if self.owner().as_deref() == Some(module_id) {
+            self.stop();
+        }
+    }
+
+    /// Reports a like or dislike for the current track.
+    ///
+    /// A dislike also moves to the next track, which is how the Yandex clients
+    /// behave. The track itself is not removed from the account library here;
+    /// the module decides whether it also wants to change the liked list.
+    pub fn feedback(&self, kind: &str) -> MediaState {
+        let snapshot = self.snapshot();
+        let Some(state) = snapshot.track.as_ref().map(|_| &snapshot) else {
+            return snapshot;
+        };
+        let (Some(station), Some(track)) = (state.station.clone(), state.track.clone()) else {
+            return snapshot;
+        };
+        if !matches!(kind, "like" | "dislike") {
+            return snapshot;
+        }
+        if kind == "dislike" {
+            // The dedicated dislike event is not accepted by every rotor
+            // version; a skip still teaches the station that the track was
+            // rejected, so it is the fallback.
+            self.report_dislike(&station, &track.id, snapshot.batch_id.as_deref());
+            return self.step(1, StepReason::Silent, None);
+        }
+        self.report(
+            &station,
+            kind,
+            Some(&track.id),
+            snapshot.batch_id.as_deref(),
+            None,
+        );
+        snapshot
+    }
+
+    /// Moves through the queue and resolves the stream URL of the next track.
+    ///
+    /// A radio session that reaches the end of the current batch receives the
+    /// next one from the music service instead of wrapping around.
+    pub fn step(&self, delta: i32, reason: StepReason, played_seconds: Option<i64>) -> MediaState {
+        let start = self.snapshot();
+        if start.queue.is_empty() || start.track.is_none() {
+            return start;
+        }
+
+        if delta > 0 && start.index + 1 >= start.queue.len() {
+            if let Some(station) = start.station.clone() {
+                return self.continue_wave(&start, &station, reason, played_seconds);
+            }
+        }
+        self.move_within(&start, delta, reason, played_seconds)
+    }
+
+    /// Fetches the next radio batch and starts its first track.
+    fn continue_wave(
+        &self,
+        start: &MediaState,
+        station: &str,
+        reason: StepReason,
+        played_seconds: Option<i64>,
+    ) -> MediaState {
+        let last_id = start
+            .track
+            .as_ref()
+            .map(|track| track.id.clone())
+            .or_else(|| start.queue.last().map(|track| track.id.clone()))
+            .unwrap_or_default();
+        let batch = self
+            .music
+            .handle("wave", &json!({ "station": station, "queue": last_id }));
+
+        let (tracks, batch_id) = match batch {
+            Ok(data) => {
+                let tracks: Vec<MediaTrack> = data
+                    .get("tracks")
+                    .and_then(|value| serde_json::from_value(value.clone()).ok())
+                    .unwrap_or_default();
+                let batch_id = data
+                    .get("batchId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                (tracks, batch_id)
+            }
+            Err(err) => {
+                return self.fail(start, err.message);
+            }
+        };
+        let Some(first) = tracks.first().cloned() else {
+            return self.fail(start, "the wave returned no tracks".to_string());
+        };
+        let resolved = self.music.stream_url(&first.id);
+
+        let mut state = self.lock();
+        // Another play/stop happened while the batch was loading.
+        if state.revision != start.revision {
+            return state.clone();
+        }
+        match resolved {
+            Ok((url, preview)) => {
+                if let Some(previous) = start.track.as_ref() {
+                    if let Some(kind) = reason_kind(reason) {
+                        self.report(
+                            station,
+                            kind,
+                            Some(&previous.id),
+                            start.batch_id.as_deref(),
+                            played_seconds,
+                        );
+                    }
+                }
+                state.queue = tracks;
+                state.index = 0;
+                state.track = Some(first.clone());
+                state.url = Some(url);
+                state.playing = true;
+                state.preview = preview;
+                state.error = None;
+                state.station = Some(station.to_string());
+                state.batch_id = batch_id;
+                state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+                let snapshot = state.clone();
+                drop(state);
+                self.report(
+                    station,
+                    "trackStarted",
+                    Some(&first.id),
+                    snapshot.batch_id.as_deref(),
+                    None,
+                );
+                self.publish(snapshot.clone());
+                snapshot
+            }
+            Err(err) => {
+                state.error = Some(err.message);
+                state.playing = false;
+                state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+                let snapshot = state.clone();
+                drop(state);
+                self.publish(snapshot.clone());
+                snapshot
+            }
+        }
+    }
+
+    /// Moves inside the already known queue, wrapping at the edges.
+    fn move_within(
+        &self,
+        start: &MediaState,
+        delta: i32,
+        reason: StepReason,
+        played_seconds: Option<i64>,
+    ) -> MediaState {
+        let len = start.queue.len() as i32;
+        let next = (start.index as i32 + delta).rem_euclid(len.max(1)) as usize;
+        let track = start.queue[next].clone();
+        let resolved = self.music.stream_url(&track.id);
+
+        let mut state = self.lock();
+        // The queue may have been replaced while the URL was resolved.
+        if state.revision != start.revision || state.queue.len() != start.queue.len() {
+            return state.clone();
+        }
+        match resolved {
+            Ok((url, preview)) => {
+                if let (Some(station), Some(previous)) =
+                    (state.station.clone(), start.track.as_ref())
+                {
+                    if let Some(kind) = reason_kind(reason) {
+                        self.report(
+                            &station,
+                            kind,
+                            Some(&previous.id),
+                            state.batch_id.as_deref(),
+                            played_seconds,
+                        );
+                    }
+                }
+                state.index = next;
+                state.track = Some(track.clone());
+                state.url = Some(url);
+                state.playing = true;
+                state.preview = preview;
+                state.error = None;
+                state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+                let snapshot = state.clone();
+                drop(state);
+                if let Some(station) = snapshot.station.clone() {
+                    self.report(
+                        &station,
+                        "trackStarted",
+                        Some(&track.id),
+                        snapshot.batch_id.as_deref(),
+                        None,
+                    );
+                }
+                self.publish(snapshot.clone());
+                snapshot
+            }
+            Err(err) => {
+                state.error = Some(err.message);
+                state.playing = false;
+                state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+                let snapshot = state.clone();
+                drop(state);
+                self.publish(snapshot.clone());
+                snapshot
+            }
+        }
+    }
+
+    fn fail(&self, start: &MediaState, message: String) -> MediaState {
+        let mut state = self.lock();
+        if state.revision != start.revision {
+            return state.clone();
+        }
+        state.error = Some(message);
+        state.playing = false;
+        state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let snapshot = state.clone();
+        drop(state);
+        self.publish(snapshot.clone());
+        snapshot
+    }
+
+    /// Sends rotor feedback in the background: a slow station endpoint must not
+    /// delay playback or a transport command.
+    fn report(
+        &self,
+        station: &str,
+        kind: &str,
+        track_id: Option<&str>,
+        batch_id: Option<&str>,
+        played_seconds: Option<i64>,
+    ) {
+        let music = self.music.clone();
+        let station = station.to_string();
+        let kind = kind.to_string();
+        let track_id = track_id.map(str::to_string);
+        let batch_id = batch_id.map(str::to_string);
+        std::thread::spawn(move || {
+            let _ = music.wave_feedback(
+                &station,
+                &kind,
+                track_id.as_deref(),
+                batch_id.as_deref(),
+                played_seconds,
+            );
+        });
+    }
+
+    /// Reports a dislike, falling back to a skip when the station rejects the
+    /// dislike event.
+    fn report_dislike(&self, station: &str, track_id: &str, batch_id: Option<&str>) {
+        let music = self.music.clone();
+        let station = station.to_string();
+        let track_id = track_id.to_string();
+        let batch_id = batch_id.map(str::to_string);
+        std::thread::spawn(move || {
+            let disliked = music.wave_feedback(
+                &station,
+                "dislike",
+                Some(&track_id),
+                batch_id.as_deref(),
+                None,
+            );
+            if disliked.is_err() {
+                let _ = music.wave_feedback(
+                    &station,
+                    "skip",
+                    Some(&track_id),
+                    batch_id.as_deref(),
+                    None,
+                );
+            }
+        });
+    }
+
+    fn publish(&self, state: MediaState) {
+        self.publish_to(&state.owner, &state);
+    }
+
+    fn publish_to(&self, owner: &str, state: &MediaState) {
+        let event = if owner.is_empty() {
+            HubEvent::new("media", "state", json!(state))
+        } else {
+            HubEvent::module("media", owner, "state", json!(state))
+        };
+        self.events.publish(event);
+    }
+}
+
+fn reason_kind(reason: StepReason) -> Option<&'static str> {
+    match reason {
+        StepReason::User => Some("skip"),
+        StepReason::Finished => Some("trackFinished"),
+        StepReason::Silent => None,
+    }
+}

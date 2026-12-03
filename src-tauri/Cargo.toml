@@ -1,0 +1,54 @@
+[package]
+name = "project-hub"
+version = "0.1.0"
+description = "Project Hub - modular desktop application hub"
+edition = "2021"
+rust-version = "1.82"
+publish = false
+
+[lib]
+name = "project_hub_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# Production builds embed the frontend into the binary. Without this feature
+# the WebView falls back to the dev server URL and fails outside `tauri dev`.
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+semver = "1"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+reqwest = { version = "0.12", features = ["blocking", "json"] }
+md-5 = "0.10"
+wasmtime = { version = "51", default-features = false, features = [
+    "cranelift",
+    "runtime",
+    "std",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

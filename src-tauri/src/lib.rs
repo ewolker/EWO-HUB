@@ -1,0 +1,83 @@
+//! Project Hub - core of the modular desktop application hub.
+//!
+//! The crate is split into three layers:
+//!  * `core`   - application lifecycle, configuration, events, logging, diagnostics.
+//!  * `plugin` - manifest parsing, module registry, permissions and the WASM sandbox.
+//!  * `commands` - the IPC surface consumed by the frontend.
+
+pub mod commands;
+pub mod core;
+pub mod plugin;
+
+use std::time::Instant;
+
+use tauri::Manager;
+
+use crate::core::app::AppContext;
+
+pub fn run() {
+    let started = Instant::now();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(move |app| {
+            let context = AppContext::bootstrap(app.handle().clone(), started)?;
+            app.manage(context);
+
+            // The window is created hidden to avoid a white flash on cold start;
+            // it is revealed once the core finished booting.
+            if let Some(window) = app.get_webview_window("main") {
+                fit_to_screen(&window)?;
+                window.show()?;
+                window.set_focus()?;
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::app::get_app_info,
+            commands::app::get_permissions_catalog,
+            commands::app::open_external_url,
+            commands::app::report_first_paint,
+            commands::settings::get_settings,
+            commands::settings::update_settings,
+            commands::modules::list_modules,
+            commands::modules::describe_module,
+            commands::modules::dispatch_module_event,
+            commands::modules::activate_module,
+            commands::modules::deactivate_module,
+            commands::modules::install_module,
+            commands::modules::inspect_module_package,
+            commands::modules::install_module_package,
+            commands::modules::uninstall_module,
+            commands::modules::set_module_enabled,
+            commands::modules::set_module_permission,
+            commands::media::get_media_state,
+            commands::media::control_media,
+            commands::store::get_catalog,
+            commands::diagnostics::get_diagnostics,
+            commands::diagnostics::get_system_metrics,
+            commands::diagnostics::get_logs,
+        ])
+        .run(tauri::generate_context!())
+        .expect("failed to run Project Hub");
+}
+
+/// Sizes the main window to the work area of its monitor.
+///
+/// A window size given in the configuration is a logical size: on a display
+/// with 150 % scaling it is 1.5 times bigger in pixels and may not fit the
+/// screen at all. The window therefore follows the monitor it opens on.
+fn fit_to_screen(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let Some(monitor) = window.current_monitor()? else {
+        return Ok(());
+    };
+
+    let scale = monitor.scale_factor();
+    let work = monitor.work_area().size.to_logical::<f64>(scale);
+    let width = (work.width * 0.94).clamp(640.0, 1280.0);
+    let height = (work.height * 0.92).clamp(480.0, 820.0);
+
+    window.set_size(tauri::LogicalSize::new(width, height))?;
+    window.center()?;
+    Ok(())
+}
