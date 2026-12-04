@@ -14,6 +14,17 @@ export interface AppInfo {
   accent: string;
 }
 
+export interface UiSettings {
+  sidebarWidth: number;
+  sidebarCollapsed: boolean;
+  dockWidth: number;
+  dockOpen: boolean;
+  dockTab: "text" | "queue";
+  miniLyrics: boolean;
+  karaokeAutoScroll: boolean;
+  density: "normal" | "compact";
+}
+
 export interface Settings {
   locale: string;
   theme: string;
@@ -25,6 +36,7 @@ export interface Settings {
   logLevel: string;
   maxLogEntries: number;
   showInternalLogs: boolean;
+  ui?: UiSettings;
 }
 
 export interface PermissionSpec {

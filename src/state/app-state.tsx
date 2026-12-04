@@ -9,11 +9,21 @@ import {
 } from "react";
 
 import { hub, onCoreEvent } from "../lib/ipc";
-import type { AppInfo, Diagnostics, ModuleInfo, Settings, SystemMetrics } from "../lib/types";
+import { uiOf } from "../lib/ui-settings";
+import type {
+  AppInfo,
+  Diagnostics,
+  ModuleInfo,
+  Settings,
+  SystemMetrics,
+  UiSettings,
+} from "../lib/types";
 
 export type Route =
   | { name: "home" | "modules" | "store" | "settings" }
   | { name: "module"; id: string; action?: string; token?: number };
+
+export type ToastAction = { label: string; run: () => void };
 
 interface HubContextValue {
   info: AppInfo | null;
@@ -23,12 +33,21 @@ interface HubContextValue {
   systemMetrics: SystemMetrics | null;
   route: Route;
   error: string | null;
+  toastAction: ToastAction | null;
+  overlay: "palette" | null;
+  ui: UiSettings;
   navigate: (route: Route) => void;
   refreshModules: () => Promise<void>;
   refreshDiagnostics: () => Promise<void>;
   refreshSystemMetrics: () => Promise<void>;
   saveSettings: (next: Settings) => Promise<void>;
-  notify: (message: string | null) => void;
+  updateUi: (patch: Partial<UiSettings>) => void;
+  notify: (message: string | null, action?: ToastAction) => void;
+  setOverlay: (overlay: "palette" | null) => void;
+  setDockOpen: (open: boolean) => void;
+  setDockTab: (tab: "text" | "queue") => void;
+  setSidebarCollapsed: (collapsed: boolean) => void;
+  setSidebarWidth: (width: number) => void;
 }
 
 const HubContext = createContext<HubContextValue | null>(null);
@@ -50,6 +69,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [systemMetrics, setSystemMetrics] = useState<SystemMetrics | null>(null);
   const [route, setRoute] = useState<Route>({ name: "home" });
   const [error, setError] = useState<string | null>(null);
+  const [toastAction, setToastAction] = useState<ToastAction | null>(null);
+  const [overlay, setOverlay] = useState<"palette" | null>(null);
 
   const refreshModules = useCallback(async () => {
     try {
@@ -75,7 +96,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const notify = useCallback((message: string | null) => setError(message), []);
+  const notify = useCallback((message: string | null, action?: ToastAction) => {
+    setError(message);
+    setToastAction(action ?? null);
+  }, []);
 
   const saveSettings = useCallback(async (next: Settings) => {
     try {
@@ -85,6 +109,32 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setError(errorMessage(err));
     }
   }, []);
+
+  const ui = useMemo(() => uiOf(settings), [settings]);
+
+  const updateUi = useCallback(
+    (patch: Partial<UiSettings>) => {
+      if (!settings) return;
+      const next: Settings = { ...settings, ui: { ...uiOf(settings), ...patch } };
+      setSettings(next);
+      void saveSettings(next);
+    },
+    [settings, saveSettings],
+  );
+
+  const setDockOpen = useCallback((open: boolean) => updateUi({ dockOpen: open }), [updateUi]);
+  const setDockTab = useCallback(
+    (tab: "text" | "queue") => updateUi({ dockTab: tab, dockOpen: true }),
+    [updateUi],
+  );
+  const setSidebarCollapsed = useCallback(
+    (collapsed: boolean) => updateUi({ sidebarCollapsed: collapsed }),
+    [updateUi],
+  );
+  const setSidebarWidth = useCallback(
+    (width: number) => updateUi({ sidebarWidth: width }),
+    [updateUi],
+  );
 
   const navigate = useCallback((next: Route) => setRoute(next), []);
 
@@ -152,12 +202,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
       systemMetrics,
       route,
       error,
+      toastAction,
+      overlay,
+      ui,
       navigate,
       refreshModules,
       refreshDiagnostics,
       refreshSystemMetrics,
       saveSettings,
+      updateUi,
       notify,
+      setOverlay,
+      setDockOpen,
+      setDockTab,
+      setSidebarCollapsed,
+      setSidebarWidth,
     }),
     [
       info,
@@ -167,12 +226,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
       systemMetrics,
       route,
       error,
+      toastAction,
+      overlay,
+      ui,
       navigate,
       refreshModules,
       refreshDiagnostics,
       refreshSystemMetrics,
       saveSettings,
+      updateUi,
       notify,
+      setOverlay,
+      setDockOpen,
+      setDockTab,
+      setSidebarCollapsed,
+      setSidebarWidth,
     ],
   );
 

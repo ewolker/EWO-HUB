@@ -4,7 +4,7 @@ import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 import { PlayerBar } from "./components/PlayerBar";
 import { Toast } from "./components/Toast";
-import { I18nProvider } from "./i18n";
+import { I18nProvider, useI18n } from "./i18n";
 import { HomePage } from "./pages/HomePage";
 import { ModulePage } from "./pages/ModulePage";
 import { ModulesPage } from "./pages/ModulesPage";
@@ -13,15 +13,17 @@ import { StorePage } from "./pages/StorePage";
 import { AppProvider, useHub } from "./state/app-state";
 
 function Shell() {
-  const { route, navigate, settings, info } = useHub();
+  const { route, navigate, settings, info, ui, setSidebarCollapsed } = useHub();
+  const { t } = useI18n();
 
   // Theme and motion preferences are applied to the document root.
   useEffect(() => {
     const root = document.documentElement;
     root.dataset.accent = settings?.accent ?? "green";
     root.dataset.motion = settings?.reducedMotion ? "reduced" : "full";
+    root.dataset.density = ui.density;
     root.style.setProperty("--fs", `${(13 * (settings?.fontScale ?? 1)).toFixed(2)}px`);
-  }, [settings]);
+  }, [settings, ui.density]);
 
   // Keyboard navigation: Ctrl+1..4 switches pages, Escape returns home.
   useEffect(() => {
@@ -57,6 +59,15 @@ function Shell() {
       <header className="titlebar">
         <span className="titlebar-mark">[HUB]</span>
         <span className="titlebar-name">EWO HUB</span>
+        <button
+          type="button"
+          className="titlebar-toggle"
+          title={t("sidebar.toggle")}
+          aria-label={t("sidebar.toggle")}
+          onClick={() => setSidebarCollapsed(!ui.sidebarCollapsed)}
+        >
+          [{ui.sidebarCollapsed ? ">" : "<"}]
+        </button>
         <span className="titlebar-sep">|</span>
         <span className="titlebar-state">
           <span className="dot" /> core {info?.coreApiVersion ?? "-"} · v{info?.version ?? "-"}

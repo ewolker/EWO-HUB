@@ -23,6 +23,21 @@
   color: var(--text-dim);
 }
 
+.titlebar-toggle {
+  margin-left: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 10px;
+  padding: 2px 6px;
+}
+
+.titlebar-toggle:hover {
+  border-color: var(--accent-line);
+  color: var(--accent);
+}
+
 .titlebar-sep {
   color: var(--border-strong);
 }
@@ -56,11 +71,103 @@
 /* ---------------- sidebar ---------------- */
 
 .sidebar {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-height: 0;
+  flex: none;
   background: var(--bg-shell);
   border-right: 1px solid var(--border);
+  transition: width var(--dur) var(--ease);
+}
+
+.sidebar.dragging {
+  transition: none;
+}
+
+.sidebar-resizer {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 4;
+}
+
+.sidebar-resizer:hover,
+.sidebar.dragging .sidebar-resizer {
+  background: var(--accent-line);
+}
+
+.sidebar-width-badge {
+  position: absolute;
+  top: 46px;
+  right: -46px;
+  padding: 3px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--bg-panel);
+  color: var(--accent);
+  font-size: 10px;
+  white-space: nowrap;
+  z-index: 5;
+}
+
+.sidebar-empty {
+  padding: 4px 9px;
+}
+
+.sidebar-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 10px 0;
+}
+
+.rail-button {
+  width: 42px;
+  height: 34px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.rail-button:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.rail-button.active {
+  background: var(--bg-active);
+  border-color: var(--border-strong);
+  color: var(--accent);
+}
+
+.rail-toggle {
+  color: var(--accent);
+  margin-bottom: 6px;
+}
+
+.rail-divider {
+  width: 24px;
+  height: 1px;
+  margin: 6px 0;
+  background: var(--border);
+}
+
+.rail-button .status-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
 }
 
 .sidebar-section {

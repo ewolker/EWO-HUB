@@ -58,3 +58,21 @@
   transition-duration: 0ms !important;
   animation-duration: 0ms !important;
 }
+
+[data-density="compact"] {
+  --lh: 1.35;
+}
+
+[data-density="compact"] .page {
+  padding: 14px 18px 28px;
+}
+
+[data-density="compact"] .sidebar-section {
+  padding: 8px 12px 4px;
+}
+
+[data-density="compact"] .nav-item,
+[data-density="compact"] .module-link {
+  padding-top: 4px;
+  padding-bottom: 4px;
+}

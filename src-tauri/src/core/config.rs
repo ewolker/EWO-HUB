@@ -10,6 +10,36 @@ use crate::core::locale::system_locale;
 const CONFIG_FILE: &str = "config.json";
 const CONFIG_VERSION: u32 = 1;
 
+/// Additive shell layout preferences. Old configs are missing the whole object
+/// and receive these defaults on load.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UiSettings {
+    pub sidebar_width: u32,
+    pub sidebar_collapsed: bool,
+    pub dock_width: u32,
+    pub dock_open: bool,
+    pub dock_tab: String,
+    pub mini_lyrics: bool,
+    pub karaoke_auto_scroll: bool,
+    pub density: String,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            sidebar_width: 260,
+            sidebar_collapsed: false,
+            dock_width: 380,
+            dock_open: false,
+            dock_tab: "text".to_string(),
+            mini_lyrics: true,
+            karaoke_auto_scroll: true,
+            density: "normal".to_string(),
+        }
+    }
+}
+
 /// User facing application settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -26,6 +56,8 @@ pub struct Settings {
     pub log_level: String,
     pub max_log_entries: usize,
     pub show_internal_logs: bool,
+    #[serde(default)]
+    pub ui: UiSettings,
 }
 
 impl Default for Settings {
@@ -41,6 +73,7 @@ impl Default for Settings {
             log_level: "info".to_string(),
             max_log_entries: 512,
             show_internal_logs: false,
+            ui: UiSettings::default(),
         }
     }
 }

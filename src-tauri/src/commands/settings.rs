@@ -33,6 +33,14 @@ pub fn update_settings(context: State<'_, AppContext>, settings: Settings) -> Ap
     if LogLevel::parse(&settings.log_level).is_none() {
         settings.log_level = "info".to_string();
     }
+    settings.ui.sidebar_width = settings.ui.sidebar_width.clamp(200, 420);
+    settings.ui.dock_width = settings.ui.dock_width.clamp(300, 560);
+    if !matches!(settings.ui.dock_tab.as_str(), "text" | "queue") {
+        settings.ui.dock_tab = "text".to_string();
+    }
+    if !matches!(settings.ui.density.as_str(), "normal" | "compact") {
+        settings.ui.density = "normal".to_string();
+    }
 
     let stored = context
         .config
