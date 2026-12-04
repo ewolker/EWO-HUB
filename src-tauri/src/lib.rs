@@ -54,6 +54,7 @@ pub fn run() {
             commands::media::get_media_state,
             commands::media::control_media,
             commands::media::get_track_lyrics,
+            commands::media::get_track_timed_lyrics,
             commands::store::get_catalog,
             commands::diagnostics::get_diagnostics,
             commands::diagnostics::get_system_metrics,

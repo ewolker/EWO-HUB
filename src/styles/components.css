@@ -786,9 +786,14 @@
   line-height: 1;
 }
 
-.player-btn:hover {
+.player-btn:hover:not(:disabled) {
   border-color: var(--accent-line);
   color: var(--accent);
+}
+
+.player-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
 }
 
 .player-btn-main {
@@ -867,6 +872,15 @@
   color: var(--text);
 }
 
+.player-lyrics-word {
+  border-bottom: 1px solid transparent;
+}
+
+.player-lyrics-word.active {
+  border-bottom-color: var(--accent);
+  color: var(--accent);
+}
+
 .player-lyrics-note {
   margin: 2px 0;
   color: var(--text-faint);
@@ -877,6 +891,21 @@
   padding: 4px 14px 6px;
   color: var(--text-faint);
   font-size: 10px;
+}
+
+.player-lyrics-credit {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.player-lyrics-credit:hover {
+  color: var(--accent);
 }
 
 .player-seek {

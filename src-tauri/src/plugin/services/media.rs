@@ -107,6 +107,33 @@ pub enum StepReason {
     Silent,
 }
 
+/// A radio batch left behind by the player, kept so "previous" can cross the
+/// batch border. Storing it in the host means the button works even when the
+/// module interface is closed.
+#[derive(Debug, Clone)]
+struct WaveCheckpoint {
+    station: String,
+    batch_id: Option<String>,
+    queue: Vec<MediaTrack>,
+}
+
+impl WaveCheckpoint {
+    fn from_state(state: &MediaState) -> Option<Self> {
+        let station = state.station.clone()?;
+        if state.queue.is_empty() {
+            return None;
+        }
+        Some(Self {
+            station,
+            batch_id: state.batch_id.clone(),
+            queue: state.queue.clone(),
+        })
+    }
+}
+
+/// How many batches the transport remembers in each direction.
+const WAVE_STACK_LIMIT: usize = 12;
+
 /// Stores the active media session and publishes every change on the core bus.
 pub struct MediaService {
     state: Mutex<MediaState>,
@@ -118,6 +145,10 @@ pub struct MediaService {
     /// Account likes copied into the player. Kept briefly so a radio batch
     /// that the host requests on its own still shows the right like state.
     liked_cache: Mutex<Option<(Instant, Vec<String>)>>,
+    /// Batches behind the current one, newest last, for the "previous" button.
+    wave_back: Mutex<Vec<WaveCheckpoint>>,
+    /// Batches ahead of the current one after stepping back, newest first.
+    wave_forward: Mutex<Vec<WaveCheckpoint>>,
 }
 
 impl MediaService {
@@ -134,6 +165,8 @@ impl MediaService {
             revision: AtomicU64::new(0),
             music,
             liked_cache: Mutex::new(None),
+            wave_back: Mutex::new(Vec::new()),
+            wave_forward: Mutex::new(Vec::new()),
         }
     }
 
@@ -208,6 +241,31 @@ impl MediaService {
     /// Returns a copy of the current session.
     pub fn snapshot(&self) -> MediaState {
         self.lock().clone()
+    }
+
+    fn back_stack(&self) -> MutexGuard<'_, Vec<WaveCheckpoint>> {
+        self.wave_back
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn forward_stack(&self) -> MutexGuard<'_, Vec<WaveCheckpoint>> {
+        self.wave_forward
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn push_checkpoint(stack: &mut Vec<WaveCheckpoint>, item: WaveCheckpoint) {
+        stack.push(item);
+        if stack.len() > WAVE_STACK_LIMIT {
+            stack.remove(0);
+        }
+    }
+
+    /// Drops the batch history: a new session must not step into an old one.
+    fn forget_batches(&self) {
+        self.back_stack().clear();
+        self.forward_stack().clear();
     }
 
     /// Module that owns the current session, if any.
@@ -351,6 +409,8 @@ impl MediaService {
         station: Option<String>,
         batch_id: Option<String>,
     ) -> MediaState {
+        // A new explicit play starts a fresh transport history.
+        self.forget_batches();
         self.apply_cached_likes(&mut track, &mut queue);
         let resolved = self.music.stream_url(&track.id);
 
@@ -443,6 +503,7 @@ impl MediaService {
         };
         let snapshot = state.clone();
         drop(state);
+        self.forget_batches();
         self.publish_to(&owner, &snapshot);
         snapshot
     }
@@ -490,19 +551,111 @@ impl MediaService {
     /// Moves through the queue and resolves the stream URL of the next track.
     ///
     /// A radio session that reaches the end of the current batch receives the
-    /// next one from the music service instead of wrapping around.
+    /// next one from the music service instead of wrapping around. Going back
+    /// from the first track restores the previous batch, so "previous" at 1/5
+    /// lands on 5/5 of the batch before it.
     pub fn step(&self, delta: i32, reason: StepReason, played_seconds: Option<i64>) -> MediaState {
         let start = self.snapshot();
         if start.queue.is_empty() || start.track.is_none() {
             return start;
         }
 
+        if delta < 0 && start.index == 0 && start.station.is_some() {
+            if let Some(snapshot) = self.step_back(&start) {
+                return snapshot;
+            }
+        }
+
         if delta > 0 && start.index + 1 >= start.queue.len() {
             if let Some(station) = start.station.clone() {
+                if let Some(snapshot) = self.step_forward(&start) {
+                    return snapshot;
+                }
                 return self.continue_wave(&start, &station, reason, played_seconds);
             }
         }
         self.move_within(&start, delta, reason, played_seconds)
+    }
+
+    /// Restores the batch before the current one and starts its last track.
+    fn step_back(&self, start: &MediaState) -> Option<MediaState> {
+        let target = self.back_stack().pop()?;
+        let index = target.queue.len().saturating_sub(1);
+        let snapshot = self.activate_batch(start, &target, index);
+        let landed = snapshot.track.as_ref().map(|track| track.id.as_str())
+            == target.queue.get(index).map(|track| track.id.as_str());
+        if landed {
+            if let Some(checkpoint) = WaveCheckpoint::from_state(start) {
+                Self::push_checkpoint(&mut self.forward_stack(), checkpoint);
+            }
+        } else {
+            Self::push_checkpoint(&mut self.back_stack(), target);
+        }
+        Some(snapshot)
+    }
+
+    /// Returns to the batch that "previous" left, or `None` when there is none.
+    fn step_forward(&self, start: &MediaState) -> Option<MediaState> {
+        let target = self.forward_stack().pop()?;
+        let snapshot = self.activate_batch(start, &target, 0);
+        let landed = snapshot.track.as_ref().map(|track| track.id.as_str())
+            == target.queue.first().map(|track| track.id.as_str());
+        if landed {
+            if let Some(checkpoint) = WaveCheckpoint::from_state(start) {
+                Self::push_checkpoint(&mut self.back_stack(), checkpoint);
+            }
+        } else {
+            Self::push_checkpoint(&mut self.forward_stack(), target);
+        }
+        Some(snapshot)
+    }
+
+    /// Switches the player to a kept batch and starts the track at `index`.
+    fn activate_batch(
+        &self,
+        start: &MediaState,
+        target: &WaveCheckpoint,
+        index: usize,
+    ) -> MediaState {
+        let Some(mut track) = target.queue.get(index).cloned() else {
+            return start.clone();
+        };
+        let mut queue = target.queue.clone();
+        self.apply_cached_likes(&mut track, &mut queue);
+        let resolved = self.music.stream_url(&track.id);
+
+        let mut state = self.lock();
+        if state.revision != start.revision {
+            return state.clone();
+        }
+        match resolved {
+            Ok((url, preview)) => {
+                state.queue = queue;
+                state.index = index;
+                state.track = Some(track.clone());
+                state.url = Some(url);
+                state.playing = true;
+                state.preview = preview;
+                state.error = None;
+                state.station = Some(target.station.clone());
+                state.batch_id = target.batch_id.clone();
+                state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+                let snapshot = state.clone();
+                drop(state);
+                self.record_history(&track, snapshot.station.as_deref(), &snapshot.owner);
+                self.publish(snapshot.clone());
+                snapshot
+            }
+            Err(err) => {
+                state.error = Some(err.message);
+                state.playing = false;
+                state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+                let snapshot = state.clone();
+                drop(state);
+                self.publish(snapshot.clone());
+                snapshot
+            }
+        }
     }
 
     /// Fetches the next radio batch and starts its first track.
@@ -582,6 +735,9 @@ impl MediaService {
                 state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
                 let snapshot = state.clone();
                 drop(state);
+                if let Some(checkpoint) = WaveCheckpoint::from_state(start) {
+                    Self::push_checkpoint(&mut self.back_stack(), checkpoint);
+                }
                 self.record_history(
                     snapshot.track.as_ref().unwrap_or(&first),
                     snapshot.station.as_deref(),

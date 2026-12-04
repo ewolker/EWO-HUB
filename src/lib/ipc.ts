@@ -15,6 +15,7 @@ import type {
   Settings,
   SystemMetrics,
   TrackLyrics,
+  TrackTimedLyrics,
 } from "./types";
 
 /** Typed bridge to the Rust core. */
@@ -38,8 +39,34 @@ export const hub = {
     invoke<ModuleInfo>("set_module_permission", { id, permission, granted }),
   mediaState: () => invoke<MediaState>("get_media_state"),
   controlMedia: (action: string) => invoke<MediaState>("control_media", { action }),
-  trackLyrics: (trackId: string, title: string, artist: string) =>
-    invoke<TrackLyrics>("get_track_lyrics", { trackId, title, artist }),
+  trackLyrics: (
+    trackId: string,
+    title: string,
+    artist: string,
+    album?: string | null,
+    durationMs?: number | null,
+  ) =>
+    invoke<TrackLyrics>("get_track_lyrics", {
+      trackId,
+      title,
+      artist,
+      album: album ?? null,
+      durationMs: durationMs ?? null,
+    }),
+  trackTimedLyrics: (
+    trackId: string,
+    title: string,
+    artist: string,
+    album?: string | null,
+    durationMs?: number | null,
+  ) =>
+    invoke<TrackTimedLyrics>("get_track_timed_lyrics", {
+      trackId,
+      title,
+      artist,
+      album: album ?? null,
+      durationMs: durationMs ?? null,
+    }),
   openExternal: (url: string) => invoke<void>("open_external_url", { url }),
   catalog: () => invoke<CatalogItem[]>("get_catalog"),
   diagnostics: () => invoke<Diagnostics>("get_diagnostics"),

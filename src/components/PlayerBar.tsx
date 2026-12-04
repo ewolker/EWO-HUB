@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { useI18n } from "../i18n";
 import { hub, onCoreEvent } from "../lib/ipc";
-import type { MediaState, TrackLyrics } from "../lib/types";
+import type { MediaState, TrackLyrics, TrackTimedLyrics } from "../lib/types";
 import { useHub } from "../state/app-state";
 
 const VOLUME_KEY = "ewo.player.volume";
@@ -51,13 +51,19 @@ export function PlayerBar() {
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(storedVolume);
   const [lyrics, setLyrics] = useState<TrackLyrics | null>(null);
+  const [timed, setTimed] = useState<TrackTimedLyrics | null>(null);
   const [lyricsOpen, setLyricsOpen] = useState(false);
   const [lyricsLoading, setLyricsLoading] = useState(false);
-  const [karaoke, setKaraoke] = useState(true);
+  const [timedLoading, setTimedLoading] = useState(false);
+  const [lyricsMode, setLyricsMode] = useState<"text" | "karaoke">("text");
+  const modeChosen = useRef(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const volumeBox = useRef<HTMLDivElement | null>(null);
   const volumeValue = useRef(volume);
   const lyricsBox = useRef<HTMLDivElement | null>(null);
+  const userScrollUntil = useRef(0);
+  const scrollAnchor = useRef("");
+  const lastActiveIndex = useRef(-1);
 
   useEffect(() => {
     volumeValue.current = volume;
@@ -135,7 +141,16 @@ export function PlayerBar() {
   // requests.
   useEffect(() => {
     setLyrics(null);
+    setTimed(null);
     setLyricsLoading(false);
+    setTimedLoading(false);
+    setLyricsMode("text");
+    modeChosen.current = false;
+    setPosition(0);
+    userScrollUntil.current = 0;
+    scrollAnchor.current = "";
+    lastActiveIndex.current = -1;
+    if (lyricsBox.current) lyricsBox.current.scrollTop = 0;
   }, [track?.id]);
 
   useEffect(() => {
@@ -145,7 +160,13 @@ export function PlayerBar() {
     let cancelled = false;
     setLyricsLoading(true);
     void hub
-      .trackLyrics(current.id, current.title, current.artists.join(", "))
+      .trackLyrics(
+        current.id,
+        current.title,
+        current.artists.join(", "),
+        current.album ?? null,
+        current.durationMs ?? null,
+      )
       .then((result) => {
         if (!cancelled) setLyrics(result);
       })
@@ -167,6 +188,45 @@ export function PlayerBar() {
     };
   }, [lyricsOpen, track?.id, track?.title, artistLine, lyrics]);
 
+  // Karaoke is a separate, lazy request. Plain text stays available even when
+  // no provider has real timestamps for this track.
+  useEffect(() => {
+    if (!lyricsOpen || !track) return;
+    if (timed?.trackId === track.id) return;
+    const current = track;
+    let cancelled = false;
+    setTimedLoading(true);
+    void hub
+      .trackTimedLyrics(
+        current.id,
+        current.title,
+        current.artists.join(", "),
+        current.album ?? null,
+        current.durationMs ?? null,
+      )
+      .then((result) => {
+        if (cancelled) return;
+        setTimed(result);
+        if (result.lines.length === 0) {
+          setLyricsMode("text");
+        } else if (!modeChosen.current) {
+          setLyricsMode("karaoke");
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setTimed({ trackId: current.id, source: null, lines: [] });
+          setLyricsMode("text");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setTimedLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [lyricsOpen, track?.id, track?.title, artistLine, timed]);
+
   const control = (action: string) => {
     void hub
       .controlMedia(action)
@@ -174,6 +234,12 @@ export function PlayerBar() {
       .catch(() => {
         // A failed transport command leaves the last good state in place.
       });
+  };
+
+  // A wheel or touch gesture means the reader took over. Give them a few
+  // seconds before the karaoke follows the playhead again.
+  const markManualScroll = () => {
+    userScrollUntil.current = Date.now() + 6000;
   };
 
   const changeVolume = (next: number) => {
@@ -250,33 +316,84 @@ export function PlayerBar() {
     if (id) openInModule(`open:artist:${id}`);
   };
 
-  const lyricsLines = (lyrics?.text ?? "").split("\n");
-  const activeLine =
-    karaoke && playing && total > 0 && lyricsLines.length > 0
-      ? Math.min(
-          lyricsLines.length - 1,
-          Math.max(0, Math.floor((position / total) * lyricsLines.length)),
-        )
-      : -1;
+  const lyricsCurrent =
+    lyrics && track && lyrics.trackId === track.id ? lyrics.text ?? "" : "";
+  const lyricsLines = lyricsCurrent.split("\n");
+  const timedLines = timed && track && timed.trackId === track.id ? timed.lines : [];
+  const inKaraoke = lyricsMode === "karaoke" && timedLines.length > 0;
+  const positionMs = position * 1000;
+
+  // Timings come from the source; the playhead is the real audio position.
+  let activeIndex = -1;
+  if (inKaraoke) {
+    activeIndex = timedLines.findIndex((line, index) => {
+      const next = timedLines[index + 1]?.startMs ?? line.endMs;
+      return positionMs >= line.startMs && positionMs < Math.max(next, line.endMs);
+    });
+    if (activeIndex < 0) {
+      activeIndex = positionMs < (timedLines[0]?.startMs ?? 0) ? 0 : timedLines.length - 1;
+    }
+  }
 
   useEffect(() => {
-    if (!karaoke || activeLine < 0) return;
+    if (!inKaraoke || activeIndex < 0 || timedLines.length === 0) return;
+    if (Date.now() < userScrollUntil.current) return;
     const box = lyricsBox.current;
     if (!box) return;
     const active = box.querySelector<HTMLElement>(".player-lyrics-line.active");
     if (!active) return;
-    const top = active.offsetTop - box.clientHeight / 2 + active.clientHeight / 2;
-    box.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
-  }, [karaoke, activeLine, lyrics]);
+    // offsetTop is measured from the nearest positioned ancestor, not from
+    // this scroll box. Viewport rects give the real offset inside the box.
+    const top =
+      active.getBoundingClientRect().top -
+      box.getBoundingClientRect().top +
+      box.scrollTop -
+      box.clientHeight / 2 +
+      active.clientHeight / 2;
+    const clamped = Math.max(0, Math.min(top, box.scrollHeight - box.clientHeight));
+    const anchor = `${track?.id ?? ""}:karaoke:${activeIndex}`;
+    const initial = scrollAnchor.current !== anchor;
+    const jumped = Math.abs(activeIndex - lastActiveIndex.current) > 1;
+    scrollAnchor.current = anchor;
+    lastActiveIndex.current = activeIndex;
+    box.scrollTo({
+      top: clamped,
+      behavior: initial || jumped ? "auto" : "smooth",
+    });
+  }, [inKaraoke, activeIndex, timedLines, track?.id]);
 
+  const activeSource = inKaraoke
+    ? timed?.source
+    : lyrics && track && lyrics.trackId === track.id
+      ? lyrics.source
+      : null;
   const sourceLabel =
-    lyrics?.source === "genius"
+    activeSource === "genius"
       ? t("player.lyricsGenius")
-      : lyrics?.source === "yandex"
+      : activeSource === "yandex"
         ? t("player.lyricsYandex")
-        : lyrics?.source === "lyricsovh"
+        : activeSource === "lyricsovh"
           ? t("player.lyricsOvh")
-          : null;
+          : activeSource === "betterlyrics"
+            ? t("player.lyricsBetter")
+            : activeSource === "lrclib"
+              ? t("player.lyricsLrclib")
+              : activeSource === "unison"
+                ? t("player.lyricsUnison")
+                : null;
+
+  const unisonCredit =
+    inKaraoke &&
+    timed?.source === "unison" &&
+    timed.creditUrl &&
+    timed.submitterUrl &&
+    timed.submitterLabel
+      ? {
+          creditUrl: timed.creditUrl,
+          submitterUrl: timed.submitterUrl,
+          name: timed.submitterLabel,
+        }
+      : null;
 
   return (
     <div className={`player-shell ${track ? "" : "hidden"}`}>
@@ -294,9 +411,15 @@ export function PlayerBar() {
             <span className="grow" />
             <button
               type="button"
-              className={`player-btn ${karaoke ? "player-btn-main" : ""}`}
-              onClick={() => setKaraoke((value) => !value)}
-              title={t("player.karaoke")}
+              className={`player-btn ${inKaraoke ? "player-btn-main" : ""}`}
+              disabled={timedLines.length === 0}
+              onClick={() => {
+                modeChosen.current = true;
+                setLyricsMode((mode) => (mode === "karaoke" ? "text" : "karaoke"));
+              }}
+              title={
+                timedLines.length > 0 ? t("player.karaokeOn") : t("player.karaokeUnavailable")
+              }
             >
               karaoke
             </button>
@@ -309,26 +432,78 @@ export function PlayerBar() {
               x
             </button>
           </div>
-          <div className="player-lyrics-body" ref={lyricsBox}>
-            {lyricsLoading ? (
+          <div
+            className="player-lyrics-body"
+            ref={lyricsBox}
+            onWheel={markManualScroll}
+            onTouchMove={markManualScroll}
+          >
+            {lyricsLoading || timedLoading ? (
               <p className="player-lyrics-note">{t("player.lyricsLoading")}</p>
-            ) : lyrics?.text ? (
-              lyricsLines.map((line, index) => (
+            ) : inKaraoke ? (
+              timedLines.map((line, index) => (
                 <p
-                  key={`${index}-${line.slice(0, 12)}`}
-                  className={`player-lyrics-line ${index === activeLine ? "active" : ""}`}
+                  key={`${line.startMs}-${index}`}
+                  className={`player-lyrics-line ${index === activeIndex ? "active" : ""}`}
                 >
+                  {line.words.length > 0
+                    ? line.words.map((word, wordIndex) => (
+                        <span
+                          key={`${word.startMs}-${wordIndex}`}
+                          className={`player-lyrics-word ${
+                            index === activeIndex &&
+                            positionMs >= word.startMs &&
+                            positionMs < word.endMs
+                              ? "active"
+                              : ""
+                          }`}
+                        >
+                          {word.text}
+                        </span>
+                      ))
+                    : line.text || "\u00a0"}
+                </p>
+              ))
+            ) : lyricsCurrent ? (
+              lyricsLines.map((line, index) => (
+                <p key={`${index}-${line.slice(0, 12)}`} className="player-lyrics-line">
                   {line || "\u00a0"}
                 </p>
               ))
             ) : (
               <>
                 <p className="player-lyrics-note">{t("player.noLyrics")}</p>
-                {lyrics?.note ? <p className="player-lyrics-note">{lyrics.note}</p> : null}
+                {lyrics && track && lyrics.trackId === track.id && lyrics.note ? (
+                  <p className="player-lyrics-note">{lyrics.note}</p>
+                ) : null}
               </>
             )}
           </div>
-          <div className="player-lyrics-foot">{t("player.lyricsNote")}</div>
+          <div className="player-lyrics-foot">
+            {inKaraoke ? t("player.karaokeOn") : t("player.lyricsNote")}
+            {unisonCredit ? (
+              <>
+                {" · "}
+                <button
+                  type="button"
+                  className="player-lyrics-credit"
+                  onClick={() => void hub.openExternal(unisonCredit.creditUrl).catch(() => undefined)}
+                >
+                  {t("player.lyricsFromUnison")}
+                </button>
+                {" · "}
+                <button
+                  type="button"
+                  className="player-lyrics-credit"
+                  onClick={() =>
+                    void hub.openExternal(unisonCredit.submitterUrl).catch(() => undefined)
+                  }
+                >
+                  {t("player.lyricsSubmittedBy", { name: unisonCredit.name })}
+                </button>
+              </>
+            ) : null}
+          </div>
         </section>
       ) : null}
 
@@ -429,7 +604,7 @@ export function PlayerBar() {
                 onClick={() => control("previous")}
                 title={t("player.previous")}
               >
-                l&lt;
+                |&lt;
               </button>
               <button
                 type="button"
@@ -445,7 +620,7 @@ export function PlayerBar() {
                 onClick={() => control("next")}
                 title={t("player.next")}
               >
-                &gt;l
+                &gt;|
               </button>
               <button
                 type="button"

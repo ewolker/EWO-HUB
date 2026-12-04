@@ -155,6 +155,28 @@ export interface TrackLyrics {
   note: string | null;
 }
 
+export interface TimedWord {
+  text: string;
+  startMs: number;
+  endMs: number;
+}
+
+export interface TimedLine {
+  text: string;
+  startMs: number;
+  endMs: number;
+  words: TimedWord[];
+}
+
+export interface TrackTimedLyrics {
+  trackId: string;
+  source: "betterlyrics" | "lrclib" | "unison" | null;
+  lines: TimedLine[];
+  creditUrl?: string | null;
+  submitterLabel?: string | null;
+  submitterUrl?: string | null;
+}
+
 export interface MediaState {
   owner: string;
   track: MediaTrack | null;

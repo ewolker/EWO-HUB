@@ -66,6 +66,8 @@ pub async fn get_track_lyrics(
     track_id: String,
     title: Option<String>,
     artist: Option<String>,
+    album: Option<String>,
+    duration_ms: Option<i64>,
 ) -> AppResult<Value> {
     let music = context.inner().music.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -74,6 +76,35 @@ pub async fn get_track_lyrics(
                 "trackId": track_id,
                 "title": title,
                 "artist": artist,
+                "album": album,
+                "durationMs": duration_ms,
+            }))
+            .map_err(|err| AppError::plugin(err.message))
+    })
+    .await
+    .map_err(|err| AppError::plugin(format!("lyrics task failed: {err}")))?
+}
+
+/// Fetches time-coded lyrics for the karaoke mode. The window only receives
+/// the text and its timings, never the account token or the stream URL.
+#[tauri::command]
+pub async fn get_track_timed_lyrics(
+    context: State<'_, AppContext>,
+    track_id: String,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    duration_ms: Option<i64>,
+) -> AppResult<Value> {
+    let music = context.inner().music.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        music
+            .timed_lyrics(&json!({
+                "trackId": track_id,
+                "title": title,
+                "artist": artist,
+                "album": album,
+                "durationMs": duration_ms,
             }))
             .map_err(|err| AppError::plugin(err.message))
     })

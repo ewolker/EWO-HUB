@@ -901,68 +901,7 @@ fn push_wave_batch(state: &mut Map<String, Value>) {
     cache_mut(state).insert("waveBatches".to_string(), json!(batches));
 }
 
-/// Returns to the previous wave batch, keeping the current one for "next".
-fn wave_previous(request: &Request, state: &mut Map<String, Value>) {
-    if !request.can(AUDIO) {
-        set_error(
-            state,
-            format!("permission '{AUDIO}' is required to play audio"),
-        );
-        return;
-    }
-    let mut batches: Vec<Value> = cache(state)
-        .get("waveBatches")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let Some(previous) = batches.first().cloned() else {
-        set_error(
-            state,
-            "there is no previous wave batch yet: it appears after the station moves to the next one",
-        );
-        return;
-    };
-    batches.remove(0);
-    let current = cache(state).get("wave").cloned().unwrap_or(Value::Null);
-    let mut forward: Vec<Value> = cache(state)
-        .get("waveForward")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if current
-        .get("tracks")
-        .and_then(Value::as_array)
-        .map(|tracks| !tracks.is_empty())
-        .unwrap_or(false)
-    {
-        forward.insert(0, current);
-        forward.truncate(WAVE_BATCH_LIMIT);
-    }
-    cache_mut(state).insert("waveBatches".to_string(), json!(batches));
-    cache_mut(state).insert("waveForward".to_string(), json!(forward));
-    cache_mut(state).insert("wave".to_string(), previous.clone());
-    let station = previous
-        .get("station")
-        .and_then(Value::as_str)
-        .unwrap_or(WAVE_STATION)
-        .to_string();
-    let tracks = previous
-        .get("tracks")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    state.insert("wave_station".to_string(), json!(station));
-    set_view(state, "wave");
-    if let Some(first) = tracks
-        .first()
-        .and_then(|track| track.get("id"))
-        .and_then(Value::as_str)
-    {
-        play_track(request, state, Some("wave"), first);
-    }
-}
-
-/// Moves to the batch that was left with "previous", or requests a new one.
+/// Requests the next batch when the forward stack is empty.
 fn wave_forward_batch(request: &Request, state: &mut Map<String, Value>) {
     let mut forward: Vec<Value> = cache(state)
         .get("waveForward")
@@ -1433,10 +1372,6 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
         }
         return;
     }
-    if action == "wave:prev" {
-        wave_previous(request, state);
-        return;
-    }
     if action == "wave:forward" {
         wave_forward_batch(request, state);
         return;
@@ -1844,28 +1779,6 @@ fn wave_panel(request: &Request, state: &Map<String, Value>) -> Value {
             "wave:play",
             "wave:play",
             tr(lang, "restart", "заново"),
-            "default",
-        ));
-        // Always visible: after the station moves on, this is the way back to
-        // the previous five tracks. It reports a hint until the first batch is
-        // actually in the history.
-        let batches = cache(state)
-            .get("waveBatches")
-            .and_then(Value::as_array)
-            .map(Vec::len)
-            .unwrap_or(0);
-        actions.push(button(
-            "wave:prev",
-            "wave:prev",
-            &if batches == 0 {
-                tr(lang, "l< previous batch", "l< прошлая партия").to_string()
-            } else {
-                format!(
-                    "{} {}",
-                    tr(lang, "l< previous batch", "l< прошлая партия"),
-                    batches
-                )
-            },
             "default",
         ));
         if has_wave_forward(state) {
