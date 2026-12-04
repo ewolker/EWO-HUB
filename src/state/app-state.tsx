@@ -13,7 +13,7 @@ import type { AppInfo, Diagnostics, ModuleInfo, Settings, SystemMetrics } from "
 
 export type Route =
   | { name: "home" | "modules" | "store" | "settings" }
-  | { name: "module"; id: string };
+  | { name: "module"; id: string; action?: string; token?: number };
 
 interface HubContextValue {
   info: AppInfo | null;

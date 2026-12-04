@@ -581,6 +581,27 @@ fn media_call(media: &MediaService, module_id: &str, op: &str, args: &Value) -> 
             }
             media_view(media.step(1, StepReason::User, None))
         }
+        "like" => {
+            if media.owner().as_deref() != Some(module_id) {
+                return Err(-2);
+            }
+            media_view(media.toggle_like())
+        }
+        "setLiked" => {
+            if media.owner().as_deref() != Some(module_id) {
+                return Err(-2);
+            }
+            let track_id = args
+                .get("trackId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if track_id.is_empty() {
+                return Err(-1);
+            }
+            let liked = args.get("liked").and_then(Value::as_bool).unwrap_or(false);
+            media_view(media.set_liked(track_id, liked))
+        }
+        "history" => Ok(json!(media.history_for(module_id))),
         "state" => media_view(media.snapshot()),
         "setPlaying" => {
             if media.owner().as_deref() != Some(module_id) {

@@ -26,6 +26,11 @@
   gap: 12px;
 }
 
+.ui-grid .btn {
+  width: 100%;
+  text-align: left;
+}
+
 .ui-panel {
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -688,6 +693,33 @@
   color: var(--text-faint);
   font-size: 10px;
   text-align: right;
+}
+
+.ui-track-note {
+  flex: none;
+  color: var(--text-faint);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ui-track-wave {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--text-faint);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ui-track-wave:hover {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .ui-track-like {

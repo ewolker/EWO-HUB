@@ -14,6 +14,7 @@ import type {
   PermissionSpec,
   Settings,
   SystemMetrics,
+  TrackLyrics,
 } from "./types";
 
 /** Typed bridge to the Rust core. */
@@ -37,6 +38,8 @@ export const hub = {
     invoke<ModuleInfo>("set_module_permission", { id, permission, granted }),
   mediaState: () => invoke<MediaState>("get_media_state"),
   controlMedia: (action: string) => invoke<MediaState>("control_media", { action }),
+  trackLyrics: (trackId: string, title: string, artist: string) =>
+    invoke<TrackLyrics>("get_track_lyrics", { trackId, title, artist }),
   openExternal: (url: string) => invoke<void>("open_external_url", { url }),
   catalog: () => invoke<CatalogItem[]>("get_catalog"),
   diagnostics: () => invoke<Diagnostics>("get_diagnostics"),

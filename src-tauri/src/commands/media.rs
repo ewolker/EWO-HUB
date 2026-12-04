@@ -3,6 +3,7 @@
 //! The player itself lives in the core so playback survives a module switch.
 //! The window only mirrors the state and forwards user commands.
 
+use serde_json::{json, Value};
 use tauri::State;
 
 use crate::core::app::AppContext;
@@ -45,8 +46,39 @@ pub async fn control_media(
                 .await
                 .map_err(|err| AppError::plugin(format!("player task failed: {err}")))
         }
+        "like" => {
+            tauri::async_runtime::spawn_blocking(move || media.toggle_like())
+                .await
+                .map_err(|err| AppError::plugin(format!("player task failed: {err}")))
+        }
         other => Err(AppError::not_found(format!(
             "unknown player command '{other}'"
         ))),
     }
+}
+
+/// Fetches lyrics for the track that is playing in the shared player.
+///
+/// The text is read by the core so the module sandbox and the window never
+/// receive the account token. Yandex is tried first; the service falls back to
+/// Genius when the track has no Yandex lyrics.
+#[tauri::command]
+pub async fn get_track_lyrics(
+    context: State<'_, AppContext>,
+    track_id: String,
+    title: Option<String>,
+    artist: Option<String>,
+) -> AppResult<Value> {
+    let music = context.inner().music.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        music
+            .lyrics(&json!({
+                "trackId": track_id,
+                "title": title,
+                "artist": artist,
+            }))
+            .map_err(|err| AppError::plugin(err.message))
+    })
+    .await
+    .map_err(|err| AppError::plugin(format!("lyrics task failed: {err}")))?
 }

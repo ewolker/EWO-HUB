@@ -10,7 +10,7 @@ import { errorMessage, useHub } from "../state/app-state";
 const ModuleRenderer = lazy(() => import("../module-ui/ModuleView"));
 
 export function ModulePage({ id }: { id: string }) {
-  const { modules, notify, refreshModules } = useHub();
+  const { modules, notify, refreshModules, route, navigate } = useHub();
   const { t } = useI18n();
   const [view, setView] = useState<ModuleView | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
@@ -20,8 +20,13 @@ export function ModulePage({ id }: { id: string }) {
   const pending = useRef<Promise<void>>(Promise.resolve());
   const queued = useRef(0);
   const lastMedia = useRef<string | null>(null);
+  const consumedAction = useRef<string | null>(null);
 
   const info = modules.find((module) => module.id === id);
+  const pendingAction =
+    route.name === "module" && route.id === id ? route.action : undefined;
+  const pendingToken =
+    route.name === "module" && route.id === id ? route.token : undefined;
 
   const enqueue = useCallback(
     (task: () => Promise<ModuleView>, showWorking: boolean) => {
@@ -55,6 +60,7 @@ export function ModulePage({ id }: { id: string }) {
   useEffect(() => {
     let disposed = false;
     setFailed(null);
+    setView(null);
 
     const unlisten = onModuleView((next) => {
       if (next.moduleId === id && !disposed) setView(next);
@@ -107,6 +113,19 @@ export function ModulePage({ id }: { id: string }) {
     },
     [id, notify, refreshModules],
   );
+
+  // The player bar is outside the module page. A click on the track title or
+  // an artist name navigates here with a pending action; it is dispatched once
+  // the module has returned its first view, then the action is cleared so a
+  // re-render does not repeat it.
+  useEffect(() => {
+    if (!view || !pendingAction) return;
+    const key = `${pendingToken ?? 0}:${pendingAction}`;
+    if (consumedAction.current === key) return;
+    consumedAction.current = key;
+    dispatch({ type: "action", action: pendingAction });
+    navigate({ name: "module", id });
+  }, [view, pendingAction, pendingToken, dispatch, navigate, id]);
 
   return (
     <div className="page">

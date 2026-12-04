@@ -38,7 +38,11 @@ fn host(state_dir: PathBuf) -> ModuleHost {
     let music = Arc::new(
         MusicService::new(state_dir.join("secrets").join("yandex-music.bin")).expect("music"),
     );
-    let media = Arc::new(MediaService::new(bus.clone(), music.clone()));
+    let media = Arc::new(MediaService::new(
+        bus.clone(),
+        music.clone(),
+        state_dir.join("media-history.json"),
+    ));
     let config = Arc::new(ConfigStore::load(&state_dir).expect("config"));
     ModuleHost::new(
         logger,

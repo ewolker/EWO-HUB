@@ -53,6 +53,7 @@ pub fn run() {
             commands::modules::set_module_permission,
             commands::media::get_media_state,
             commands::media::control_media,
+            commands::media::get_track_lyrics,
             commands::store::get_catalog,
             commands::diagnostics::get_diagnostics,
             commands::diagnostics::get_system_metrics,

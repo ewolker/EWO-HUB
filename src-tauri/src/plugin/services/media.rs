@@ -14,8 +14,10 @@
 //! service. Modules never receive the URL themselves, so a module that only
 //! has `audio:play` cannot read another provider's stream links.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -33,12 +35,34 @@ pub struct MediaTrack {
     pub title: String,
     #[serde(default)]
     pub artists: Vec<String>,
+    /// Identifiers of the artists, used by the player to open an artist page.
+    #[serde(default)]
+    pub artist_ids: Vec<String>,
     #[serde(default)]
     pub album: Option<String>,
+    /// Identifier of the album, used by the player to open the album page.
+    #[serde(default)]
+    pub album_id: Option<String>,
     #[serde(default)]
     pub cover_url: Option<String>,
     #[serde(default)]
     pub duration_ms: Option<i64>,
+    /// Mirrors the account state of the like button.
+    #[serde(default)]
+    pub liked: bool,
+}
+
+/// One track start kept by the shared player for the listening history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryEntry {
+    /// Unix epoch milliseconds.
+    pub played_at: i64,
+    pub track: MediaTrack,
+    #[serde(default)]
+    pub station: Option<String>,
+    #[serde(default)]
+    pub owner: String,
 }
 
 /// Complete state of the shared player.
@@ -86,15 +110,23 @@ pub enum StepReason {
 /// Stores the active media session and publishes every change on the core bus.
 pub struct MediaService {
     state: Mutex<MediaState>,
+    history: Mutex<Vec<HistoryEntry>>,
+    history_path: PathBuf,
     events: EventBus,
     revision: AtomicU64,
     music: Arc<MusicService>,
 }
 
 impl MediaService {
-    pub fn new(events: EventBus, music: Arc<MusicService>) -> Self {
+    pub fn new(events: EventBus, music: Arc<MusicService>, history_path: PathBuf) -> Self {
+        let history = std::fs::read(&history_path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Vec<HistoryEntry>>(&raw).ok())
+            .unwrap_or_default();
         Self {
             state: Mutex::new(MediaState::default()),
+            history: Mutex::new(history),
+            history_path,
             events,
             revision: AtomicU64::new(0),
             music,
@@ -122,6 +154,122 @@ impl MediaService {
         } else {
             None
         }
+    }
+
+    /// Listening history of one module, newest first.
+    ///
+    /// The host answers through a fixed 256 KiB buffer, so the list is capped:
+    /// older entries stay on disk and are not lost.
+    pub fn history_for(&self, module_id: &str) -> Vec<HistoryEntry> {
+        self.history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|entry| entry.owner == module_id)
+            .take(200)
+            .cloned()
+            .collect()
+    }
+
+    /// Appends a started track to the history and persists it.
+    fn record_history(&self, track: &MediaTrack, station: Option<&str>, owner: &str) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as i64)
+            .unwrap_or_default();
+        let mut history = self
+            .history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A paused track that is resumed is not a new play. Two starts of the
+        // same track within a few seconds are one event.
+        if let Some(last) = history.first() {
+            if last.owner == owner && last.track.id == track.id && now - last.played_at < 4_000 {
+                return;
+            }
+        }
+        history.insert(
+            0,
+            HistoryEntry {
+                played_at: now,
+                track: track.clone(),
+                station: station.map(str::to_string),
+                owner: owner.to_string(),
+            },
+        );
+        history.truncate(300);
+        let data = serde_json::to_vec_pretty(&*history).ok();
+        drop(history);
+        if let Some(data) = data {
+            if let Some(parent) = self.history_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = self.history_path.with_extension("tmp");
+            if std::fs::write(&tmp, data).is_ok() {
+                let _ = std::fs::rename(&tmp, &self.history_path);
+            }
+        }
+    }
+
+    /// Toggles the like flag of the current track through the account service.
+    pub fn toggle_like(&self) -> MediaState {
+        let start = self.snapshot();
+        let Some(track) = start.track.clone() else {
+            return start;
+        };
+        let liked = !track.liked;
+        if let Err(err) = self.music.set_like(&track.id, liked) {
+            let mut state = self.lock();
+            state.error = Some(err.message);
+            state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+            let snapshot = state.clone();
+            drop(state);
+            self.publish(snapshot.clone());
+            return snapshot;
+        }
+        let mut state = self.lock();
+        if let Some(current) = state.track.as_mut() {
+            if current.id == track.id {
+                current.liked = liked;
+            }
+        }
+        for item in state.queue.iter_mut() {
+            if item.id == track.id {
+                item.liked = liked;
+            }
+        }
+        state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let snapshot = state.clone();
+        drop(state);
+        self.publish(snapshot.clone());
+        snapshot
+    }
+
+    /// Updates the like flag without touching the account. The module calls
+    /// this after it changed a like itself, so the player bar stays in sync.
+    pub fn set_liked(&self, track_id: &str, liked: bool) -> MediaState {
+        let mut state = self.lock();
+        let mut changed = false;
+        if let Some(current) = state.track.as_mut() {
+            if current.id == track_id && current.liked != liked {
+                current.liked = liked;
+                changed = true;
+            }
+        }
+        for item in state.queue.iter_mut() {
+            if item.id == track_id && item.liked != liked {
+                item.liked = liked;
+                changed = true;
+            }
+        }
+        if !changed {
+            return state.clone();
+        }
+        state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let snapshot = state.clone();
+        drop(state);
+        self.publish(snapshot.clone());
+        snapshot
     }
 
     /// Starts a new session or replaces the current track.
@@ -158,6 +306,11 @@ impl MediaService {
                 state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
                 let snapshot = state.clone();
                 drop(state);
+                self.record_history(
+                    snapshot.track.as_ref().unwrap_or(&track),
+                    snapshot.station.as_deref(),
+                    &snapshot.owner,
+                );
 
                 // A track that was cut off by starting another one is a skip
                 // for the station; the new start is reported right away.
@@ -354,6 +507,11 @@ impl MediaService {
                 state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
                 let snapshot = state.clone();
                 drop(state);
+                self.record_history(
+                    snapshot.track.as_ref().unwrap_or(&first),
+                    snapshot.station.as_deref(),
+                    &snapshot.owner,
+                );
                 self.report(
                     station,
                     "trackStarted",
@@ -418,6 +576,11 @@ impl MediaService {
                 state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
                 let snapshot = state.clone();
                 drop(state);
+                self.record_history(
+                    snapshot.track.as_ref().unwrap_or(&track),
+                    snapshot.station.as_deref(),
+                    &snapshot.owner,
+                );
                 if let Some(station) = snapshot.station.clone() {
                     self.report(
                         &station,

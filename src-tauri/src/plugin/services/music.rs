@@ -113,6 +113,8 @@ pub struct MusicTrack {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     pub artists: Vec<String>,
+    /// Identifiers of the artists, used to open an artist page from the player.
+    pub artist_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub album_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -204,6 +206,7 @@ impl MusicService {
             "playlists" => self.playlists(),
             "playlist" => self.playlist(args),
             "like" => self.like(args),
+            "lyrics" => self.lyrics(args),
             "wave" => self.wave(args),
             "waveFeedback" => self.wave_feedback_op(args),
             other => Err(ServiceError::unsupported(format!(
@@ -849,6 +852,150 @@ impl MusicService {
         Ok(json!({ "liked": liked }))
     }
 
+    /// Changes the liked state of one track. Used by the shared player, which
+    /// owns the like button of the window but not the account protocol.
+    pub fn set_like(&self, track_id: &str, liked: bool) -> Result<(), ServiceError> {
+        self.like(&json!({ "trackId": track_id, "liked": liked }))
+            .map(|_| ())
+    }
+
+    /// Returns lyrics for a track.
+    ///
+    /// Yandex is tried first. When the track has no lyrics there, the service
+    /// falls back to the public Genius search page. Both sources are best
+    /// effort: a missing text is a normal answer, not a broken player.
+    pub fn lyrics(&self, args: &Value) -> Result<Value, ServiceError> {
+        let track_id = require_id(args, "trackId")?;
+        let title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let artist = args
+            .get("artist")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        if let Ok(result) = self.api_get_auth(&format!("/tracks/{track_id}/lyrics"), &[]) {
+            if let Some(text) = extract_lyrics(&result, 0) {
+                return Ok(json!({
+                    "trackId": track_id,
+                    "source": "yandex",
+                    "text": text,
+                    "note": null,
+                }));
+            }
+        }
+
+        if !title.is_empty() {
+            match self.genius_lyrics(&title, &artist) {
+                Ok(Some(text)) => {
+                    return Ok(json!({
+                        "trackId": track_id,
+                        "source": "genius",
+                        "text": text,
+                        "note": null,
+                    }));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    return Ok(json!({
+                        "trackId": track_id,
+                        "source": null,
+                        "text": null,
+                        "note": err.message,
+                    }));
+                }
+            }
+        }
+
+        Ok(json!({
+            "trackId": track_id,
+            "source": null,
+            "text": null,
+            "note": null,
+        }))
+    }
+
+    /// Searches Genius and reads the lyrics block of the first song hit.
+    fn genius_lyrics(
+        &self,
+        title: &str,
+        artist: &str,
+    ) -> Result<Option<String>, ServiceError> {
+        let query = if artist.is_empty() {
+            title.to_string()
+        } else {
+            format!("{title} {artist}")
+        };
+        let response = self
+            .client
+            .get("https://genius.com/api/search/multi")
+            .query(&[("q", query.as_str())])
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .send()
+            .map_err(|err| ServiceError::network(format!("cannot reach Genius: {err}")))?;
+        if !response.status().is_success() {
+            return Err(ServiceError::api(format!(
+                "Genius returned HTTP {}",
+                response.status().as_u16()
+            )));
+        }
+        let body: Value = response
+            .json()
+            .map_err(|err| ServiceError::api(format!("invalid Genius response: {err}")))?;
+        let mut song_url = None;
+        for section in body
+            .pointer("/response/sections")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            for hit in section
+                .get("hits")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                let result = hit.get("result").unwrap_or(hit);
+                if result.get("type").and_then(Value::as_str) != Some("song") {
+                    continue;
+                }
+                if let Some(url) = result.get("url").and_then(Value::as_str) {
+                    if url.starts_with("https://genius.com/") {
+                        song_url = Some(url.to_string());
+                        break;
+                    }
+                }
+            }
+            if song_url.is_some() {
+                break;
+            }
+        }
+        let Some(song_url) = song_url else {
+            return Ok(None);
+        };
+        let page = self
+            .client
+            .get(&song_url)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .send()
+            .map_err(|err| ServiceError::network(format!("cannot read Genius: {err}")))?;
+        if !page.status().is_success() {
+            return Err(ServiceError::api(format!(
+                "Genius returned HTTP {}",
+                page.status().as_u16()
+            )));
+        }
+        let html = page
+            .text()
+            .map_err(|err| ServiceError::network(format!("cannot read Genius: {err}")))?;
+        Ok(genius_lyrics_from_html(&html))
+    }
+
     /// Requests the next batch of a radio station.
     ///
     /// `queue` is the last track of the previous batch: that is how the rotor
@@ -1245,6 +1392,184 @@ fn artist_names(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Identifiers of the artists in the same order as their names.
+fn artist_ids(value: &Value) -> Vec<String> {
+    array_value(value, "artists")
+        .map(|artists| {
+            artists
+                .iter()
+                .filter_map(|artist| id_value(artist, "id"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Finds a lyrics string inside the Yandex response.
+///
+/// The endpoint has changed shape several times: the text may be a direct
+/// field, a nested object or an array of lines. The search is therefore
+/// limited to the known keys and to values that look like a lyric text.
+fn extract_lyrics(value: &Value, depth: usize) -> Option<String> {
+    if depth > 5 {
+        return None;
+    }
+    match value {
+        Value::String(text) => {
+            let text = text.trim();
+            if looks_like_lyrics(text) {
+                Some(text.to_string())
+            } else {
+                None
+            }
+        }
+        Value::Array(items) => items.iter().find_map(|item| extract_lyrics(item, depth + 1)),
+        Value::Object(map) => {
+            for key in ["lyrics", "text", "full", "body", "content", "result"] {
+                if let Some(found) = map.get(key).and_then(|item| extract_lyrics(item, depth + 1)) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn looks_like_lyrics(text: &str) -> bool {
+    text.len() >= 24
+        && !text.starts_with("http")
+        && !text.starts_with('{')
+        && text.chars().any(char::is_whitespace)
+        && text.chars().any(|c| c.is_alphabetic())
+}
+
+/// Extracts the lyric blocks of a Genius song page.
+fn genius_lyrics_from_html(html: &str) -> Option<String> {
+    const MARKER: &str = "data-lyrics-container=\"true\"";
+    let mut blocks: Vec<String> = Vec::new();
+    let mut search_from = 0;
+    while let Some(offset) = html[search_from..].find(MARKER) {
+        let marker = search_from + offset;
+        let Some(open) = html[marker..].find('>') else {
+            break;
+        };
+        let content_start = marker + open + 1;
+        let Some(content_end) = matching_div_end(html, content_start) else {
+            break;
+        };
+        let block = clean_html_block(&html[content_start..content_end]);
+        if !block.is_empty() {
+            blocks.push(block);
+        }
+        search_from = content_end.saturating_add(6);
+        if search_from >= html.len() {
+            break;
+        }
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    let mut text = blocks.join("\n\n");
+    while text.contains("\n\n\n") {
+        text = text.replace("\n\n\n", "\n\n");
+    }
+    let text = text.trim();
+    if text.len() < 8 {
+        return None;
+    }
+    Some(text.chars().take(24_000).collect())
+}
+
+/// Finds the closing `</div>` of a block whose content starts at `start`.
+fn matching_div_end(html: &str, start: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut index = start;
+    while index < html.len() {
+        let rest = &html[index..];
+        if rest.starts_with("</div") {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(index);
+            }
+            index += 5;
+        } else if rest.starts_with("<div") {
+            depth += 1;
+            index += 4;
+        } else {
+            index += rest.chars().next().map(char::len_utf8).unwrap_or(1);
+        }
+    }
+    None
+}
+
+/// Turns a Genius HTML block into readable text.
+fn clean_html_block(block: &str) -> String {
+    let mut text = String::with_capacity(block.len());
+    let mut index = 0;
+    while index < block.len() {
+        let rest = &block[index..];
+        if rest.starts_with("<br") {
+            text.push('\n');
+            index += rest.find('>').map(|end| end + 1).unwrap_or(3);
+        } else if rest.starts_with("</p") || rest.starts_with("</div") {
+            text.push('\n');
+            index += rest.find('>').map(|end| end + 1).unwrap_or(3);
+        } else if rest.starts_with('<') {
+            index += rest.find('>').map(|end| end + 1).unwrap_or(1);
+        } else {
+            let next = rest.find('<').unwrap_or(rest.len());
+            text.push_str(&decode_entities(&rest[..next]));
+            index += next;
+        }
+    }
+    text.lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// Decodes the small set of HTML entities that appears in Genius lyrics.
+fn decode_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < text.len() {
+        let rest = &text[index..];
+        if rest.starts_with('&') {
+            if let Some(end) = rest.find(';').filter(|end| *end <= 10) {
+                let entity = &rest[1..end];
+                let decoded = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                        u32::from_str_radix(&entity[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                    }
+                    _ if entity.starts_with('#') => {
+                        entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                    }
+                    _ => None,
+                };
+                if let Some(character) = decoded {
+                    out.push(character);
+                    index += end + 1;
+                    continue;
+                }
+            }
+        }
+        let character = rest.chars().next().unwrap_or('&');
+        out.push(character);
+        index += character.len_utf8();
+    }
+    out
+}
+
 fn track_from_value(value: &Value) -> Option<MusicTrack> {
     let value = value.get("track").unwrap_or(value);
     let id = id_value(value, "realId")
@@ -1259,6 +1584,7 @@ fn track_from_value(value: &Value) -> Option<MusicTrack> {
         title: string_value(value, "title").unwrap_or_else(|| "Untitled".to_string()),
         version: string_value(value, "version"),
         artists: artist_names(value),
+        artist_ids: artist_ids(value),
         album_id: album.and_then(|album| id_value(album, "id")),
         album_title: album.and_then(|album| string_value(album, "title")),
         cover_url: cover,
@@ -1491,5 +1817,14 @@ mod tests {
             ]
         });
         assert_eq!(track_ids_from_value(&value), vec!["1", "2", "3"]);
+    }
+
+    #[test]
+    fn genius_lyrics_keep_cyrillic_text() {
+        let html = r#"<div data-lyrics-container="true"><p>Первый куплет<br/>Второй &amp; третий</p><div>Припев</div></div>"#;
+        let text = genius_lyrics_from_html(html).expect("lyrics are found");
+        assert!(text.contains("Первый куплет"));
+        assert!(text.contains("Второй & третий"));
+        assert!(text.contains("Припев"));
     }
 }

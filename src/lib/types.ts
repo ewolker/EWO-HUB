@@ -138,9 +138,21 @@ export interface MediaTrack {
   id: string;
   title: string;
   artists: string[];
+  /** Identifiers of the artists in the same order as their names. */
+  artistIds?: string[];
   album?: string | null;
+  albumId?: string | null;
   coverUrl?: string | null;
   durationMs?: number | null;
+  /** Mirrors the like state of the account. */
+  liked?: boolean;
+}
+
+export interface TrackLyrics {
+  trackId: string;
+  source: "yandex" | "genius" | null;
+  text: string | null;
+  note: string | null;
 }
 
 export interface MediaState {
@@ -354,6 +366,12 @@ export interface UiTrack extends UiBase {
   unavailable?: boolean;
   playAction?: string;
   likeAction?: string;
+  /** Starts a radio station based on this track. */
+  waveAction?: string;
+  /** Unix epoch milliseconds of the play, rendered in the local time zone. */
+  playedAt?: number;
+  /** Station the track was played from, if any. */
+  station?: string;
 }
 
 export type UiNode =

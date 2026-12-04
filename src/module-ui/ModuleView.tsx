@@ -16,6 +16,19 @@ function toneClass(tone?: Tone): string {
   return tone && tone !== "default" ? `tone-${tone}` : "";
 }
 
+const playedAtFormat = new Intl.DateTimeFormat(undefined, {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
+function formatPlayedAt(ms?: number): string {
+  if (!ms || !Number.isFinite(ms)) return "";
+  return playedAtFormat.format(new Date(ms));
+}
+
 /**
  * Renders the declarative UI tree produced by a sandboxed module.
  *
@@ -390,8 +403,23 @@ function renderNode(node: UiNode, handlers: Handlers): ReactElement {
             {node.unavailable ? (
               <span className="ui-track-badge">{handlers.t("module.unavailableShort")}</span>
             ) : null}
+            {node.playedAt ? (
+              <span className="ui-track-note" title={node.station ?? ""}>
+                {formatPlayedAt(node.playedAt)}
+              </span>
+            ) : null}
             <span className="ui-track-duration">{node.duration}</span>
           </button>
+          {(node.waveAction ?? "") !== "" ? (
+            <button
+              type="button"
+              className="ui-track-wave"
+              onClick={() => handlers.onAction(node.waveAction ?? "")}
+              title={handlers.t("module.waveFromTrack")}
+            >
+              ~
+            </button>
+          ) : null}
           {(node.likeAction ?? "") !== "" ? (
             <button
               type="button"

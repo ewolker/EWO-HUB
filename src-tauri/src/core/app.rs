@@ -72,7 +72,11 @@ impl AppContext {
         let music = Arc::new(MusicService::new(
             data_dir.join("secrets").join("yandex-music.bin"),
         )?);
-        let media = Arc::new(MediaService::new(events.clone(), music.clone()));
+        let media = Arc::new(MediaService::new(
+            events.clone(),
+            music.clone(),
+            data_dir.join("media-history.json"),
+        ));
 
         let plugins = Arc::new(PluginManager::new(
             app.clone(),
