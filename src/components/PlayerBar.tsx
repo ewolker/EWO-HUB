@@ -274,7 +274,9 @@ export function PlayerBar() {
       ? t("player.lyricsGenius")
       : lyrics?.source === "yandex"
         ? t("player.lyricsYandex")
-        : null;
+        : lyrics?.source === "lyricsovh"
+          ? t("player.lyricsOvh")
+          : null;
 
   return (
     <div className={`player-shell ${track ? "" : "hidden"}`}>

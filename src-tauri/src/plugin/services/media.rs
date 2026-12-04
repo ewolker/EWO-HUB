@@ -17,7 +17,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -115,6 +115,9 @@ pub struct MediaService {
     events: EventBus,
     revision: AtomicU64,
     music: Arc<MusicService>,
+    /// Account likes copied into the player. Kept briefly so a radio batch
+    /// that the host requests on its own still shows the right like state.
+    liked_cache: Mutex<Option<(Instant, Vec<String>)>>,
 }
 
 impl MediaService {
@@ -130,6 +133,67 @@ impl MediaService {
             events,
             revision: AtomicU64::new(0),
             music,
+            liked_cache: Mutex::new(None),
+        }
+    }
+
+    /// Account likes, refreshed at most once a minute.
+    ///
+    /// A failure is not fatal: the flags that the module already provided are
+    /// kept, so a short network outage never clears the like button.
+    fn liked_ids(&self) -> Vec<String> {
+        let cache = self
+            .liked_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((at, ids)) = cache.as_ref() {
+            if at.elapsed() < Duration::from_secs(60) {
+                return ids.clone();
+            }
+        }
+        // A failed refresh falls back to the last known set instead of
+        // clearing every like flag in the player.
+        let stale = cache.as_ref().map(|(_, ids)| ids.clone());
+        drop(cache);
+        let Ok(ids) = self.music.liked_ids() else {
+            return stale.unwrap_or_default();
+        };
+        let mut cache = self
+            .liked_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cache = Some((Instant::now(), ids.clone()));
+        ids
+    }
+
+    /// Applies the like cache only, without a network request. A module that
+    /// starts playback already sends the correct flags, so the host must not
+    /// add another round trip just to repeat them.
+    fn apply_cached_likes(&self, track: &mut MediaTrack, queue: &mut [MediaTrack]) {
+        let cache = self
+            .liked_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some((_, ids)) = cache.as_ref() else {
+            return;
+        };
+        track.liked = ids.iter().any(|id| id == &track.id);
+        for item in queue.iter_mut() {
+            item.liked = ids.iter().any(|id| id == &item.id);
+        }
+    }
+
+    /// Keeps the local like cache in step with a change made by the player.
+    fn remember_like(&self, track_id: &str, liked: bool) {
+        let mut cache = self
+            .liked_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, ids)) = cache.as_mut() {
+            ids.retain(|id| id != track_id);
+            if liked {
+                ids.push(track_id.to_string());
+            }
         }
     }
 
@@ -227,6 +291,7 @@ impl MediaService {
             self.publish(snapshot.clone());
             return snapshot;
         }
+        self.remember_like(&track.id, liked);
         let mut state = self.lock();
         if let Some(current) = state.track.as_mut() {
             if current.id == track.id {
@@ -248,6 +313,7 @@ impl MediaService {
     /// Updates the like flag without touching the account. The module calls
     /// this after it changed a like itself, so the player bar stays in sync.
     pub fn set_liked(&self, track_id: &str, liked: bool) -> MediaState {
+        self.remember_like(track_id, liked);
         let mut state = self.lock();
         let mut changed = false;
         if let Some(current) = state.track.as_mut() {
@@ -279,12 +345,13 @@ impl MediaService {
     pub fn play(
         &self,
         owner: &str,
-        track: MediaTrack,
-        queue: Vec<MediaTrack>,
+        mut track: MediaTrack,
+        mut queue: Vec<MediaTrack>,
         index: usize,
         station: Option<String>,
         batch_id: Option<String>,
     ) -> MediaState {
+        self.apply_cached_likes(&mut track, &mut queue);
         let resolved = self.music.stream_url(&track.id);
 
         let mut state = self.lock();
@@ -456,7 +523,7 @@ impl MediaService {
             .music
             .handle("wave", &json!({ "station": station, "queue": last_id }));
 
-        let (tracks, batch_id) = match batch {
+        let (mut tracks, batch_id) = match batch {
             Ok(data) => {
                 let tracks: Vec<MediaTrack> = data
                     .get("tracks")
@@ -472,6 +539,14 @@ impl MediaService {
                 return self.fail(start, err.message);
             }
         };
+        // The batch comes straight from the radio service, which does not know
+        // the account likes. Copy them so the player bar shows the right state.
+        let liked = self.liked_ids();
+        if !liked.is_empty() {
+            for track in &mut tracks {
+                track.liked = liked.iter().any(|id| id == &track.id);
+            }
+        }
         let Some(first) = tracks.first().cloned() else {
             return self.fail(start, "the wave returned no tracks".to_string());
         };

@@ -335,6 +335,7 @@
 
 .ui-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 2px;
   border-bottom: 1px solid var(--border);
   overflow-x: auto;

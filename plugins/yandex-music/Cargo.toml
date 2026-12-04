@@ -1,6 +1,6 @@
 [package]
 name = "yandex-music-module"
-version = "0.1.0"
+version = "0.2.0"
 description = "Yandex Music module for EWO HUB"
 edition = "2021"
 publish = false

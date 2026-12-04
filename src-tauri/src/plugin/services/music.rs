@@ -16,11 +16,13 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine;
 use md5::{Digest, Md5};
 use reqwest::blocking::{Client, Response};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::Sha256;
 
 use crate::core::error::AppResult;
 use crate::plugin::services::secure_store;
@@ -33,6 +35,10 @@ const MUSIC_CLIENT: &str = "YandexMusicDesktopAppWindows/5.95.0";
 /// Name the official clients send as the source of a radio session.
 const WAVE_CLIENT: &str = "YandexMusicDesktopAppWindows";
 const SIGN_SALT: &str = "XGRlBW9FXlekgbPrRHuSiA";
+/// HMAC key of the Android client for the signed lyrics endpoint.
+const LYRICS_SIGN_KEY: &str = "p93jhgh689SBReK6ghtw62";
+/// The lyrics signature is bound to the client that owns the key above.
+const LYRICS_CLIENT: &str = "YandexMusicAndroid/24023621";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Personal radio station of the account ("Моя волна").
 const WAVE_STATION: &str = "user:onyourwave";
@@ -203,6 +209,8 @@ impl MusicService {
             "album" => self.album(args),
             "artist" => self.artist(args),
             "liked" => self.liked(),
+            "likedIds" => self.liked_ids().map(|ids| json!({ "ids": ids })),
+            "tracks" => self.tracks_op(args),
             "playlists" => self.playlists(),
             "playlist" => self.playlist(args),
             "like" => self.like(args),
@@ -734,6 +742,25 @@ impl MusicService {
 
     fn liked(&self) -> Result<Value, ServiceError> {
         let uid = self.current_uid()?;
+        let ids = self.liked_short_ids(&uid)?;
+        // The host answers through a fixed size buffer, so only the first page
+        // of the library is hydrated with full metadata.
+        let slice = &ids[..ids.len().min(200)];
+        let tracks = self.tracks_by_ids(slice)?;
+        Ok(json!({ "uid": uid, "tracks": tracks, "ids": ids }))
+    }
+
+    /// Returns every liked track identifier, newest first.
+    ///
+    /// The shared player needs the whole set to keep the like button of the
+    /// player bar in step with the account, while the catalog view hydrates
+    /// only the page it is about to show.
+    pub fn liked_ids(&self) -> Result<Vec<String>, ServiceError> {
+        let uid = self.current_uid()?;
+        self.liked_short_ids(&uid)
+    }
+
+    fn liked_short_ids(&self, uid: &str) -> Result<Vec<String>, ServiceError> {
         let likes = self.api_get_auth(&format!("/users/{uid}/likes/tracks"), &[])?;
         let library = likes.get("library").unwrap_or(&likes);
         let shorts = library
@@ -741,15 +768,32 @@ impl MusicService {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let ids: Vec<String> = shorts
+        Ok(shorts
             .iter()
             .filter_map(|short| id_value(short, "id").or_else(|| id_value(short, "trackId")))
-            .collect();
-        // The host answers through a fixed size buffer, so only the first page
-        // of the library is hydrated with full metadata.
-        let slice = &ids[..ids.len().min(200)];
-        let tracks = self.tracks_by_ids(slice)?;
-        Ok(json!({ "uid": uid, "tracks": tracks, "ids": ids }))
+            .collect())
+    }
+
+    /// Hydrates a caller supplied page of track identifiers.
+    fn tracks_op(&self, args: &Value) -> Result<Value, ServiceError> {
+        let ids: Vec<String> = args
+            .get("ids")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|id| valid_id(id))
+                    .take(200)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return Ok(json!({ "tracks": [] }));
+        }
+        let tracks = self.tracks_by_ids(&ids)?;
+        Ok(json!({ "tracks": tracks }))
     }
 
     /// Loads full track metadata for a list of identifiers.
@@ -861,9 +905,11 @@ impl MusicService {
 
     /// Returns lyrics for a track.
     ///
-    /// Yandex is tried first. When the track has no lyrics there, the service
-    /// falls back to the public Genius search page. Both sources are best
-    /// effort: a missing text is a normal answer, not a broken player.
+    /// Yandex is tried first, because it is the only source that covers the
+    /// Russian catalog well and it is already tied to the account. When the
+    /// track has no Yandex lyrics, the service falls back to the public
+    /// lyrics.ovh index and then to the Genius search page. All sources are
+    /// best effort: a missing text is a normal answer, not a broken player.
     pub fn lyrics(&self, args: &Value) -> Result<Value, ServiceError> {
         let track_id = require_id(args, "trackId")?;
         let title = args
@@ -879,53 +925,144 @@ impl MusicService {
             .trim()
             .to_string();
 
-        if let Ok(result) = self.api_get_auth(&format!("/tracks/{track_id}/lyrics"), &[]) {
-            if let Some(text) = extract_lyrics(&result, 0) {
-                return Ok(json!({
-                    "trackId": track_id,
-                    "source": "yandex",
-                    "text": text,
-                    "note": null,
-                }));
-            }
+        let mut note = None;
+
+        match self.yandex_lyrics(&track_id) {
+            Ok(Some(text)) => return Ok(lyrics_result(&track_id, "yandex", text, None)),
+            Ok(None) => {}
+            Err(err) => note = Some(err.message),
         }
 
         if !title.is_empty() {
-            match self.genius_lyrics(&title, &artist) {
-                Ok(Some(text)) => {
-                    return Ok(json!({
-                        "trackId": track_id,
-                        "source": "genius",
-                        "text": text,
-                        "note": null,
-                    }));
-                }
+            match self.lyrics_ovh(&title, &artist) {
+                Ok(Some(text)) => return Ok(lyrics_result(&track_id, "lyricsovh", text, None)),
                 Ok(None) => {}
-                Err(err) => {
-                    return Ok(json!({
-                        "trackId": track_id,
-                        "source": null,
-                        "text": null,
-                        "note": err.message,
-                    }));
-                }
+                Err(err) => note = Some(err.message),
+            }
+            match self.genius_lyrics(&title, &artist) {
+                Ok(Some(text)) => return Ok(lyrics_result(&track_id, "genius", text, None)),
+                Ok(None) => {}
+                Err(err) => note = Some(err.message),
             }
         }
 
-        Ok(json!({
-            "trackId": track_id,
-            "source": null,
-            "text": null,
-            "note": null,
-        }))
+        Ok(lyrics_result(&track_id, "", String::new(), note))
+    }
+
+    /// Reads the signed Yandex lyrics endpoint.
+    ///
+    /// The endpoint is protected by an HMAC signature bound to the Android
+    /// client, so this request uses the Android client header even though the
+    /// rest of the service identifies itself as the desktop application. The
+    /// answer carries a temporary download link, not the text itself.
+    fn yandex_lyrics(&self, track_id: &str) -> Result<Option<String>, ServiceError> {
+        let numeric = track_id
+            .split(':')
+            .next()
+            .unwrap_or(track_id)
+            .trim()
+            .to_string();
+        if !valid_id(&numeric) {
+            return Ok(None);
+        }
+        let Some(token) = self.access_token(true).ok().flatten() else {
+            return Ok(None);
+        };
+        let (timestamp, sign) = lyrics_sign(&numeric);
+        let path = format!("/tracks/{numeric}/lyrics");
+        let params = [
+            ("format", "TEXT".to_string()),
+            ("timeStamp", timestamp.to_string()),
+            ("sign", sign),
+        ];
+        let mut response = self.send_lyrics_get(&path, &params, &token)?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            let Some(refreshed) = self.force_refresh()? else {
+                return Ok(None);
+            };
+            response = self.send_lyrics_get(&path, &params, &refreshed)?;
+        }
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(ServiceError::api(format!(
+                "Yandex Music returned HTTP {}",
+                response.status().as_u16()
+            )));
+        }
+        let body: Value = response
+            .json()
+            .map_err(|err| ServiceError::api(format!("invalid Yandex lyrics response: {err}")))?;
+        if let Some(url) = body
+            .pointer("/result/downloadUrl")
+            .and_then(Value::as_str)
+            .filter(|url| url.starts_with("https://"))
+        {
+            let page = self
+                .client
+                .get(url)
+                .header("User-Agent", "Mozilla/5.0")
+                .send()
+                .map_err(|err| ServiceError::network(format!("cannot download lyrics: {err}")))?;
+            if page.status().is_success() {
+                let text = page
+                    .text()
+                    .map_err(|err| ServiceError::network(format!("cannot read lyrics: {err}")))?;
+                return Ok(normalize_lyrics(&text));
+            }
+        }
+        Ok(extract_lyrics(&body, 0).and_then(|text| normalize_lyrics(&text)))
+    }
+
+    fn send_lyrics_get(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+        token: &str,
+    ) -> Result<Response, ServiceError> {
+        self.client
+            .get(format!("{API_BASE}{path}"))
+            .header("X-Yandex-Music-Client", LYRICS_CLIENT)
+            .header("Accept-Language", "ru")
+            .header("Authorization", format!("OAuth {token}"))
+            .query(params)
+            .send()
+            .map_err(|err| ServiceError::network(format!("cannot reach Yandex Music: {err}")))
+    }
+
+    /// Reads the public lyrics.ovh index by artist and title.
+    fn lyrics_ovh(&self, title: &str, artist: &str) -> Result<Option<String>, ServiceError> {
+        if title.is_empty() || artist.is_empty() {
+            return Ok(None);
+        }
+        let url = lyrics_ovh_url(title, artist)?;
+        let response = self
+            .client
+            .get(url)
+            .header("User-Agent", "Mozilla/5.0")
+            .send()
+            .map_err(|err| ServiceError::network(format!("cannot reach lyrics.ovh: {err}")))?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(ServiceError::api(format!(
+                "lyrics.ovh returned HTTP {}",
+                response.status().as_u16()
+            )));
+        }
+        let body: Value = response
+            .json()
+            .map_err(|err| ServiceError::api(format!("invalid lyrics.ovh response: {err}")))?;
+        Ok(body
+            .get("lyrics")
+            .and_then(Value::as_str)
+            .and_then(normalize_lyrics))
     }
 
     /// Searches Genius and reads the lyrics block of the first song hit.
-    fn genius_lyrics(
-        &self,
-        title: &str,
-        artist: &str,
-    ) -> Result<Option<String>, ServiceError> {
+    fn genius_lyrics(&self, title: &str, artist: &str) -> Result<Option<String>, ServiceError> {
         let query = if artist.is_empty() {
             title.to_string()
         } else {
@@ -1404,6 +1541,111 @@ fn artist_ids(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn lyrics_result(track_id: &str, source: &str, text: String, note: Option<String>) -> Value {
+    if text.is_empty() {
+        json!({
+            "trackId": track_id,
+            "source": Value::Null,
+            "text": Value::Null,
+            "note": note,
+        })
+    } else {
+        json!({
+            "trackId": track_id,
+            "source": source,
+            "text": text,
+            "note": note,
+        })
+    }
+}
+
+/// Builds the public lyrics.ovh lookup URL.
+///
+/// The base path has no trailing slash on purpose: `path_segments_mut` keeps
+/// an empty last segment, and a trailing slash would turn the request into
+/// `//artist/title`, which the service answers with 404.
+fn lyrics_ovh_url(title: &str, artist: &str) -> Result<reqwest::Url, ServiceError> {
+    let mut url = reqwest::Url::parse("https://api.lyrics.ovh/v1")
+        .map_err(|err| ServiceError::network(format!("invalid lyrics URL: {err}")))?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| ServiceError::network("invalid lyrics URL"))?;
+        segments.push(artist);
+        segments.push(title);
+    }
+    Ok(url)
+}
+
+/// Builds the timestamp and HMAC signature of the signed lyrics request.
+fn lyrics_sign(track_id: &str) -> (i64, String) {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let message = format!("{track_id}{timestamp}");
+    let signature = hmac_sha256(LYRICS_SIGN_KEY.as_bytes(), message.as_bytes());
+    (
+        timestamp,
+        base64::engine::general_purpose::STANDARD.encode(signature),
+    )
+}
+
+/// Minimal HMAC-SHA256 so the service does not pull in another dependency.
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut key_block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        let digest = Sha256::digest(key);
+        key_block[..digest.len()].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner_pad = [0x36u8; BLOCK];
+    let mut outer_pad = [0x5cu8; BLOCK];
+    for index in 0..BLOCK {
+        inner_pad[index] ^= key_block[index];
+        outer_pad[index] ^= key_block[index];
+    }
+    let mut inner = Sha256::new();
+    inner.update(inner_pad);
+    inner.update(data);
+    let inner = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(outer_pad);
+    outer.update(inner);
+    let digest = outer.finalize();
+    let mut result = [0u8; 32];
+    result.copy_from_slice(&digest);
+    result
+}
+
+/// Normalizes line endings and keeps at most one blank line between stanzas.
+fn normalize_lyrics(text: &str) -> Option<String> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<&str> = Vec::new();
+    let mut blank = 0;
+    for line in text.lines() {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            blank += 1;
+            if blank > 1 {
+                continue;
+            }
+        } else {
+            blank = 0;
+        }
+        lines.push(line);
+    }
+    let text = lines.join("\n");
+    let text = text.trim();
+    if text.len() < 8 {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
 /// Finds a lyrics string inside the Yandex response.
 ///
 /// The endpoint has changed shape several times: the text may be a direct
@@ -1422,10 +1664,15 @@ fn extract_lyrics(value: &Value, depth: usize) -> Option<String> {
                 None
             }
         }
-        Value::Array(items) => items.iter().find_map(|item| extract_lyrics(item, depth + 1)),
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| extract_lyrics(item, depth + 1)),
         Value::Object(map) => {
             for key in ["lyrics", "text", "full", "body", "content", "result"] {
-                if let Some(found) = map.get(key).and_then(|item| extract_lyrics(item, depth + 1)) {
+                if let Some(found) = map
+                    .get(key)
+                    .and_then(|item| extract_lyrics(item, depth + 1))
+                {
                     return Some(found);
                 }
             }
@@ -1826,5 +2073,31 @@ mod tests {
         assert!(text.contains("Первый куплет"));
         assert!(text.contains("Второй & третий"));
         assert!(text.contains("Припев"));
+    }
+
+    #[test]
+    fn hmac_sha256_matches_the_rfc_vector() {
+        // RFC 4231, test case 1.
+        let key = [0x0b_u8; 20];
+        let digest = hmac_sha256(&key, b"Hi There");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD.encode(digest),
+            "sDRMYdjbOFNcqK/OrwvxK4gdwgDJgz2nJuk3bC4yz/c="
+        );
+    }
+
+    #[test]
+    fn lyrics_are_normalized_and_collapsed() {
+        let text =
+            normalize_lyrics("first\r\nsecond\r\n\r\n\r\nthird  \r\n").expect("lyrics are kept");
+        assert_eq!(text, "first\nsecond\n\nthird");
+    }
+
+    #[test]
+    fn lyrics_ovh_url_has_no_double_slash() {
+        let url = lyrics_ovh_url("Hysteria", "Muse").expect("a valid URL");
+        assert_eq!(url.as_str(), "https://api.lyrics.ovh/v1/Muse/Hysteria");
+        let url = lyrics_ovh_url("A/B", "C D").expect("a valid URL");
+        assert_eq!(url.as_str(), "https://api.lyrics.ovh/v1/C%20D/A%2FB");
     }
 }

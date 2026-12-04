@@ -46,11 +46,9 @@ pub async fn control_media(
                 .await
                 .map_err(|err| AppError::plugin(format!("player task failed: {err}")))
         }
-        "like" => {
-            tauri::async_runtime::spawn_blocking(move || media.toggle_like())
-                .await
-                .map_err(|err| AppError::plugin(format!("player task failed: {err}")))
-        }
+        "like" => tauri::async_runtime::spawn_blocking(move || media.toggle_like())
+            .await
+            .map_err(|err| AppError::plugin(format!("player task failed: {err}"))),
         other => Err(AppError::not_found(format!(
             "unknown player command '{other}'"
         ))),

@@ -16,6 +16,7 @@ const MUSIC: &str = "music:yandex";
 const AUDIO: &str = "audio:play";
 const SEARCH_TRACKS: usize = 25;
 const LIKED_LIMIT: usize = 200;
+const LIKED_PAGE: usize = 100;
 const DETAIL_LIMIT: usize = 200;
 const HOME_CARDS: usize = 12;
 const WAVE_STATION: &str = "user:onyourwave";
@@ -82,6 +83,14 @@ fn handle(request: &Request) -> Value {
         if request.can(MUSIC) {
             refresh_status(request, &mut state, false);
             if bool_of(&state, "connected") {
+                // The player bar shows the like state of the current track, so
+                // the identifier set has to exist before any playback starts.
+                if cache(&state).get("likedIds").is_none() && liked_load_due(&state, request.now) {
+                    load_liked_ids(&mut state);
+                    if request.now > 0 {
+                        state.insert("liked_checked_at".to_string(), json!(request.now));
+                    }
+                }
                 sync_liked_from_media(request, &mut state);
                 match text_of(&state, "view") {
                     "wave" => sync_wave_cache(request, &mut state),
@@ -258,15 +267,9 @@ fn track_by_id(state: &Map<String, Value>, id: &str) -> Option<Value> {
         cache.get("likedTracks"),
         cache.get("tracks"),
         cache.get("wave").and_then(|wave| wave.get("tracks")),
-        cache
-            .get("album")
-            .and_then(|value| value.get("tracks")),
-        cache
-            .get("artist")
-            .and_then(|value| value.get("tracks")),
-        cache
-            .get("playlist")
-            .and_then(|value| value.get("tracks")),
+        cache.get("album").and_then(|value| value.get("tracks")),
+        cache.get("artist").and_then(|value| value.get("tracks")),
+        cache.get("playlist").and_then(|value| value.get("tracks")),
         history_tracks.as_ref(),
     ];
     for array in arrays.into_iter().flatten() {
@@ -471,20 +474,101 @@ fn run_search(state: &mut Map<String, Value>) {
     }
 }
 
+/// Loads every liked identifier and the first page of full metadata.
 fn load_liked(state: &mut Map<String, Value>) {
     match music("liked", json!({})) {
         Ok(data) => {
             let tracks = take(data.get("tracks"), LIKED_LIMIT);
             let ids = take(data.get("ids"), 4000);
-            let total = data
-                .get("ids")
-                .and_then(Value::as_array)
-                .map(Vec::len)
-                .unwrap_or(0);
+            let total = ids.len();
             let cache = cache_mut(state);
             cache.insert("likedTracks".to_string(), json!(tracks));
             cache.insert("likedIds".to_string(), json!(ids));
             state.insert("liked_total".to_string(), json!(total));
+        }
+        Err(err) => set_error(state, err),
+    }
+}
+
+/// Loads only the liked identifiers. Used before playback so the like button
+/// of the shared player is correct even when the library page was never opened.
+fn load_liked_ids(state: &mut Map<String, Value>) {
+    match music("likedIds", json!({})) {
+        Ok(data) => {
+            let ids = take(data.get("ids"), 4000);
+            let total = ids.len();
+            cache_mut(state).insert("likedIds".to_string(), json!(ids));
+            state.insert("liked_total".to_string(), json!(total));
+        }
+        Err(err) => set_error(state, err),
+    }
+}
+
+/// Retries the light like load at most once every five minutes, so a failed
+/// request does not block every interface rebuild.
+fn liked_load_due(state: &Map<String, Value>, now: u64) -> bool {
+    if now == 0 {
+        return true;
+    }
+    let checked = number_of(state, "liked_checked_at");
+    checked == 0 || now < checked || now - checked >= 300_000
+}
+
+/// Appends the next page of liked tracks to the collection view.
+fn load_liked_more(state: &mut Map<String, Value>) {
+    let ids: Vec<String> = cache(state)
+        .get("likedIds")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if ids.is_empty() {
+        load_liked(state);
+        return;
+    }
+    let loaded: Vec<String> = cache(state)
+        .get("likedTracks")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|track| track.get("id").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let start = ids
+        .iter()
+        .position(|id| !loaded.iter().any(|known| known == id))
+        .unwrap_or(ids.len());
+    if start >= ids.len() {
+        return;
+    }
+    let page: Vec<String> = ids[start..ids.len().min(start + LIKED_PAGE)].to_vec();
+    match music("tracks", json!({ "ids": page })) {
+        Ok(data) => {
+            let mut tracks: Vec<Value> = cache(state)
+                .get("likedTracks")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for track in take(data.get("tracks"), LIKED_PAGE) {
+                if let Some(id) = track.get("id").and_then(Value::as_str) {
+                    if tracks
+                        .iter()
+                        .any(|known| known.get("id").and_then(Value::as_str) == Some(id))
+                    {
+                        continue;
+                    }
+                }
+                tracks.push(track);
+            }
+            cache_mut(state).insert("likedTracks".to_string(), json!(tracks));
         }
         Err(err) => set_error(state, err),
     }
@@ -502,7 +586,9 @@ fn load_playlists(state: &mut Map<String, Value>) {
 
 /// Loads the shelves of the home and library views once per session.
 fn ensure_library(state: &mut Map<String, Value>) {
-    if cache(state).get("likedIds").is_none() {
+    // `likedIds` may already be present from the light load before playback,
+    // so the full page is keyed on the hydrated tracks instead.
+    if cache(state).get("likedTracks").is_none() {
         load_liked(state);
     }
     if cache(state).get("playlists").is_none() {
@@ -568,7 +654,9 @@ fn toggle_like(state: &mut Map<String, Value>, id: &str, liked: bool) {
             if liked {
                 ids.insert(0, id.to_string());
             }
+            let total = ids.len();
             cache_mut(state).insert("likedIds".to_string(), json!(ids));
+            state.insert("liked_total".to_string(), json!(total));
             if liked {
                 // The "liked" view is a live list: a new like has to appear
                 // immediately, not only after the next full refresh.
@@ -580,7 +668,6 @@ fn toggle_like(state: &mut Map<String, Value>, id: &str, liked: bool) {
                         .unwrap_or_default();
                     tracks.retain(|item| item.get("id").and_then(Value::as_str) != Some(id));
                     tracks.insert(0, track);
-                    tracks.truncate(LIKED_LIMIT);
                     cache_mut(state).insert("likedTracks".to_string(), json!(tracks));
                 }
             } else {
@@ -612,10 +699,7 @@ fn sync_liked_from_media(request: &Request, state: &mut Map<String, Value>) {
     let Some(id) = track.get("id").and_then(Value::as_str) else {
         return;
     };
-    let liked = track
-        .get("liked")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let liked = track.get("liked").and_then(Value::as_bool).unwrap_or(false);
     let mut ids: Vec<String> = cache(state)
         .get("likedIds")
         .and_then(Value::as_array)
@@ -630,7 +714,9 @@ fn sync_liked_from_media(request: &Request, state: &mut Map<String, Value>) {
     let known = ids.iter().any(|item| item == id);
     if liked && !known {
         ids.insert(0, id.to_string());
+        let total = ids.len();
         cache_mut(state).insert("likedIds".to_string(), json!(ids));
+        state.insert("liked_total".to_string(), json!(total));
         let mut tracks: Vec<Value> = cache(state)
             .get("likedTracks")
             .and_then(Value::as_array)
@@ -641,12 +727,13 @@ fn sync_liked_from_media(request: &Request, state: &mut Map<String, Value>) {
             .any(|item| item.get("id").and_then(Value::as_str) == Some(id))
         {
             tracks.insert(0, track_from_media(track));
-            tracks.truncate(LIKED_LIMIT);
             cache_mut(state).insert("likedTracks".to_string(), json!(tracks));
         }
     } else if !liked && known {
         ids.retain(|item| item != id);
+        let total = ids.len();
         cache_mut(state).insert("likedIds".to_string(), json!(ids));
+        state.insert("liked_total".to_string(), json!(total));
         if let Some(tracks) = cache_mut(state)
             .get_mut("likedTracks")
             .and_then(Value::as_array_mut)
@@ -829,7 +916,10 @@ fn wave_previous(request: &Request, state: &mut Map<String, Value>) {
         .cloned()
         .unwrap_or_default();
     let Some(previous) = batches.first().cloned() else {
-        set_error(state, "there is no previous wave batch yet");
+        set_error(
+            state,
+            "there is no previous wave batch yet: it appears after the station moves to the next one",
+        );
         return;
     };
     batches.remove(0);
@@ -863,7 +953,10 @@ fn wave_previous(request: &Request, state: &mut Map<String, Value>) {
         .unwrap_or_default();
     state.insert("wave_station".to_string(), json!(station));
     set_view(state, "wave");
-    if let Some(first) = tracks.first().and_then(|track| track.get("id")).and_then(Value::as_str)
+    if let Some(first) = tracks
+        .first()
+        .and_then(|track| track.get("id"))
+        .and_then(Value::as_str)
     {
         play_track(request, state, Some("wave"), first);
     }
@@ -1089,7 +1182,13 @@ fn sync_history(request: &Request, state: &mut Map<String, Value>) {
     if let Ok(data) = media("history", json!({})) {
         let entries = data
             .as_array()
-            .map(|items| items.iter().take(HISTORY_LIMIT).cloned().collect::<Vec<_>>())
+            .map(|items| {
+                items
+                    .iter()
+                    .take(HISTORY_LIMIT)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
         cache_mut(state).insert("history".to_string(), json!(entries));
     }
@@ -1282,9 +1381,13 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
     if action == "tab:liked" {
         state.insert("back_stack".to_string(), json!([]));
         set_view(state, "liked");
-        if cache(state).get("likedIds").is_none() {
+        if cache(state).get("likedTracks").is_none() {
             load_liked(state);
         }
+        return;
+    }
+    if action == "liked:more" {
+        load_liked_more(state);
         return;
     }
     if action == "tab:playlists" {
@@ -1509,31 +1612,28 @@ fn header(request: &Request, state: &Map<String, Value>) -> Value {
         ],
     });
 
-    let mut row = vec![tabs];
+    // The tabs get a row of their own, so the last tab never disappears into
+    // a horizontal scroll area on a narrow module page.
+    let mut children = vec![tabs];
     if connected {
-        row.push(
-            json!({ "type": "badge", "value": tr(lang, "connected", "подключено"), "tone": "ok" }),
-        );
-        row.push(json!({ "type": "text", "size": "sm", "tone": "muted", "value": login }));
-        row.push(button(
-            "refresh",
-            "refresh",
-            tr(lang, "refresh", "обновить"),
-            "default",
-        ));
-        row.push(button(
-            "auth:logout",
-            "auth:logout",
-            tr(lang, "disconnect", "отключить"),
-            "default",
-        ));
+        children.push(json!({
+            "type": "stack",
+            "dir": "horizontal",
+            "gap": 8,
+            "children": [
+                json!({ "type": "badge", "value": tr(lang, "connected", "подключено"), "tone": "ok" }),
+                json!({ "type": "text", "size": "sm", "tone": "muted", "value": login }),
+                button("refresh", "refresh", tr(lang, "refresh", "обновить"), "default"),
+                button("auth:logout", "auth:logout", tr(lang, "disconnect", "отключить"), "default"),
+            ],
+        }));
     }
 
     json!({
         "type": "stack",
-        "dir": "horizontal",
+        "dir": "vertical",
         "gap": 8,
-        "children": row,
+        "children": children,
     })
 }
 
@@ -1567,6 +1667,12 @@ fn home_panel(request: &Request, state: &Map<String, Value>) -> Value {
                 "tab:wave",
                 "tab:wave",
                 tr(lang, "open the station", "открыть станцию"),
+                "default",
+            ),
+            button(
+                "tab:history",
+                "tab:history",
+                tr(lang, "history", "история"),
                 "default",
             ),
         ],
@@ -1740,14 +1846,28 @@ fn wave_panel(request: &Request, state: &Map<String, Value>) -> Value {
             tr(lang, "restart", "заново"),
             "default",
         ));
-        if has_wave_batches(state) {
-            actions.push(button(
-                "wave:prev",
-                "wave:prev",
-                tr(lang, "l< previous batch", "l< прошлая партия"),
-                "default",
-            ));
-        }
+        // Always visible: after the station moves on, this is the way back to
+        // the previous five tracks. It reports a hint until the first batch is
+        // actually in the history.
+        let batches = cache(state)
+            .get("waveBatches")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        actions.push(button(
+            "wave:prev",
+            "wave:prev",
+            &if batches == 0 {
+                tr(lang, "l< previous batch", "l< прошлая партия").to_string()
+            } else {
+                format!(
+                    "{} {}",
+                    tr(lang, "l< previous batch", "l< прошлая партия"),
+                    batches
+                )
+            },
+            "default",
+        ));
         if has_wave_forward(state) {
             actions.push(button(
                 "wave:forward",
@@ -1822,14 +1942,6 @@ fn wave_panel(request: &Request, state: &Map<String, Value>) -> Value {
     vertical(children)
 }
 
-fn has_wave_batches(state: &Map<String, Value>) -> bool {
-    cache(state)
-        .get("waveBatches")
-        .and_then(Value::as_array)
-        .map(|items| !items.is_empty())
-        .unwrap_or(false)
-}
-
 fn has_wave_forward(state: &Map<String, Value>) -> bool {
     cache(state)
         .get("waveForward")
@@ -1875,10 +1987,11 @@ fn wave_settings_panel(request: &Request, state: &Map<String, Value>) -> Value {
         let track = snapshot.get("track").filter(|value| !value.is_null());
         if let Some(track) = track {
             if let Some(id) = track.get("id").and_then(Value::as_str) {
-                let title = track
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or(tr(lang, "current track", "текущий трек"));
+                let title = track.get("title").and_then(Value::as_str).unwrap_or(tr(
+                    lang,
+                    "current track",
+                    "текущий трек",
+                ));
                 let artists = track
                     .get("artists")
                     .and_then(Value::as_array)
@@ -1902,7 +2015,11 @@ fn wave_settings_panel(request: &Request, state: &Map<String, Value>) -> Value {
                         button(
                             "wave:from-track",
                             &format!("wave:track:{id}"),
-                            tr(lang, "start a station from this track", "запустить станцию от этого трека"),
+                            tr(
+                                lang,
+                                "start a station from this track",
+                                "запустить станцию от этого трека",
+                            ),
                             "accent",
                         ),
                     ],
@@ -1918,11 +2035,19 @@ fn wave_settings_panel(request: &Request, state: &Map<String, Value>) -> Value {
                 &format!("wave:genre:{station}"),
                 &format!("wave:station:{station}"),
                 tr(lang, en, ru),
-                if current == *station { "accent" } else { "default" },
+                if current == *station {
+                    "accent"
+                } else {
+                    "default"
+                },
             )
         })
         .collect();
-    children.push(section_title(tr(lang, "genre stations", "станции по жанрам")));
+    children.push(section_title(tr(
+        lang,
+        "genre stations",
+        "станции по жанрам",
+    )));
     children.push(json!({ "type": "grid", "columns": 3, "children": genres }));
     children.push(json!({
         "type": "text",
@@ -1981,14 +2106,12 @@ fn history_panel(request: &Request, state: &Map<String, Value>) -> Value {
     let mut children = vec![hero(
         tr(lang, "listening history", "история прослушиваний"),
         tr(lang, "Recently played", "Недавно играли"),
-        &format!(
-            "{} {}",
-            entries.len(),
-            tr(lang, "entries", "записей")
-        ),
-        tr(lang,
+        &format!("{} {}", entries.len(), tr(lang, "entries", "записей")),
+        tr(
+            lang,
             "Newest first. The time is shown in the local time of this computer.",
-            "Сначала новые. Время показано по часовому поясу этого компьютера."),
+            "Сначала новые. Время показано по часовому поясу этого компьютера.",
+        ),
         None,
         None,
         vec![
@@ -2006,7 +2129,12 @@ fn history_panel(request: &Request, state: &Map<String, Value>) -> Value {
                 tr(lang, "play the last track", "играть последний трек"),
                 "accent",
             ),
-            button("tab:wave", "tab:wave", tr(lang, "open the wave", "открыть волну"), "default"),
+            button(
+                "tab:wave",
+                "tab:wave",
+                tr(lang, "open the wave", "открыть волну"),
+                "default",
+            ),
         ],
     )];
 
@@ -2413,10 +2541,12 @@ fn liked_panel(request: &Request, state: &Map<String, Value>) -> Value {
         .and_then(|track| track.get("id"))
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let loaded = tracks.len();
+    let total = total.max(loaded as u64);
     let mut children = vec![hero(
         tr(lang, "library", "коллекция"),
         tr(lang, "liked tracks", "мне нравится"),
-        &format!("{} {}", tracks.len(), tr(lang, "tracks", "треков")),
+        &format!("{} {} / {}", tr(lang, "showing", "показано"), loaded, total),
         "",
         None,
         None,
@@ -2437,7 +2567,7 @@ fn liked_panel(request: &Request, state: &Map<String, Value>) -> Value {
         "liked",
         "liked",
     ));
-    if total as usize > tracks.len() {
+    if total as usize > loaded {
         children.push(json!({
             "type": "text",
             "size": "sm",
@@ -2445,10 +2575,16 @@ fn liked_panel(request: &Request, state: &Map<String, Value>) -> Value {
             "value": format!(
                 "{} {} / {}",
                 tr(lang, "showing", "показано"),
-                tracks.len(),
+                loaded,
                 total
             ),
         }));
+        children.push(horizontal(vec![button(
+            "liked:more",
+            "liked:more",
+            tr(lang, "show more", "показать ещё"),
+            "default",
+        )]));
     }
     vertical(children)
 }

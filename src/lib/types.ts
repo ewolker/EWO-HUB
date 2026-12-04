@@ -150,7 +150,7 @@ export interface MediaTrack {
 
 export interface TrackLyrics {
   trackId: string;
-  source: "yandex" | "genius" | null;
+  source: "yandex" | "genius" | "lyricsovh" | null;
   text: string | null;
   note: string | null;
 }
