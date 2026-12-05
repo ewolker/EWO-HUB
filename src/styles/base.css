@@ -63,8 +63,15 @@ a {
   text-decoration: none;
 }
 
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .app {
-  display: grid;
   grid-template-rows: var(--titlebar-h) 1fr auto var(--statusbar-h);
   height: 100vh;
   overflow: hidden;

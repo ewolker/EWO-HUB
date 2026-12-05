@@ -80,9 +80,13 @@ function Shell() {
       }
       if (event.ctrlKey || event.altKey || event.metaKey) return;
       if (isTyping(event.target)) return;
+      const focusedButton =
+        event.target instanceof HTMLElement &&
+        (event.target.tagName === "BUTTON" || event.target.getAttribute("role") === "button");
 
       switch (event.code) {
         case "Space":
+          if (focusedButton) return;
           event.preventDefault();
           void controlMedia("toggle");
           break;

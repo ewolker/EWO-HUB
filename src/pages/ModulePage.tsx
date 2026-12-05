@@ -146,6 +146,18 @@ export function ModulePage({ id }: { id: string }) {
       {failed ? <div className="ui-empty">{failed}</div> : null}
       {working ? <div className="mono-sm faint">{t("module.working")}</div> : null}
 
+      <nav className="module-crumbs" aria-label={t("module.back")}>
+        <button type="button" className="crumb-link" onClick={() => navigate({ name: "modules" })}>
+          {t("nav.modules")}
+        </button>
+        <span className="crumb-sep">/</span>
+        <span>{info?.name ?? id}</span>
+        <span className="grow" />
+        <button type="button" className="crumb-link" onClick={() => void dispatch({ type: "action", action: "back" })}>
+          {t("module.back")}
+        </button>
+      </nav>
+
       <Suspense fallback={<div className="ui-empty">{t("module.loading")}</div>}>
         <ModuleRenderer
           node={view?.ui ?? null}

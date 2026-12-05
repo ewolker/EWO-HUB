@@ -998,13 +998,28 @@ fn wave_feedback(request: &Request, state: &mut Map<String, Value>, kind: &str) 
         );
         return;
     }
-    let Some(track_id) = media_state(request)
-        .and_then(|snapshot| snapshot.get("track").cloned())
-        .and_then(|track| track.get("id").and_then(Value::as_str).map(str::to_string))
+    let snapshot = media_state(request);
+    let track = snapshot
+        .as_ref()
+        .and_then(|value| value.get("track").cloned())
+        .unwrap_or(Value::Null);
+    let Some(track_id) = track
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
     else {
         set_error(state, "start the wave first");
         return;
     };
+    if kind == "dislike" {
+        cache_mut(state).insert(
+            "waveLastDislike".to_string(),
+            json!({
+                "id": track_id,
+                "title": track.get("title").and_then(Value::as_str).unwrap_or_default(),
+            }),
+        );
+    }
     if kind == "like" && is_liked(state, &track_id) {
         toggle_like(state, &track_id, false);
         // Rotor knows the unlike event, but the shared player only reports
@@ -1056,6 +1071,26 @@ fn sync_media(state: &mut Map<String, Value>, snapshot: &Value) {
         );
     }
     sync_wave_from_snapshot(state, snapshot);
+}
+
+/// Restores the like changed by the last dislike. Station feedback is already
+/// sent, but the visible account state can be corrected by the user.
+fn undo_dislike(state: &mut Map<String, Value>) {
+    let Some(item) = cache(state).get("waveLastDislike").cloned() else {
+        return;
+    };
+    let id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if id.is_empty() {
+        return;
+    }
+    let _ = call_service("music", "like", json!({ "trackId": id, "liked": true }));
+    let _ = call_service("media", "setLiked", json!({ "trackId": id, "liked": true }));
+    toggle_like(state, &id, true);
+    cache_mut(state).remove("waveLastDislike");
 }
 
 /// Adds an optional timed-lyrics node for the shell dock. Modules that do not
@@ -1437,6 +1472,10 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
     }
     if action == "wave:dislike" {
         wave_feedback(request, state, "dislike");
+        return;
+    }
+    if action == "wave:dislikeUndo" {
+        undo_dislike(state);
         return;
     }
     if action == "back" {
@@ -1825,6 +1864,19 @@ fn wave_panel(request: &Request, state: &Map<String, Value>) -> Value {
             tr(lang, "dislike", "не нравится"),
             "danger",
         ));
+        if let Some(item) = cache(state).get("waveLastDislike") {
+            let title = item.get("title").and_then(Value::as_str).unwrap_or_default();
+            actions.push(button(
+                "wave:dislikeUndo",
+                "wave:dislikeUndo",
+                &format!(
+                    "{}: {}",
+                    tr(lang, "undo dislike", "отменить дизлайк"),
+                    title
+                ),
+                "default",
+            ));
+        }
         actions.push(button(
             "wave:play",
             "wave:play",

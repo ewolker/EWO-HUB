@@ -180,6 +180,11 @@ export function LyricsPanel() {
         <span className={`dock-badge${inKaraoke ? " sync" : ""}`}>
           {inKaraoke ? t("dock.sync") : t("dock.plain")}
         </span>
+        {media?.preview ? (
+          <span className="dock-badge" title={t("dock.previewLimit")}>
+            30s
+          </span>
+        ) : null}
         <span className="grow" />
         <button
           type="button"

@@ -145,6 +145,11 @@ export function PlayerBar() {
           onClick={() => setDockOpen(true)}
         >
           {lyricLine}
+          {media?.preview ? (
+            <span className="player-flag player-flag-preview" title={t("dock.previewLimit")}>
+              30s
+            </span>
+          ) : null}
         </button>
       ) : null}
 

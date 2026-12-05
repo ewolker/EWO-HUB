@@ -1491,3 +1491,28 @@
   color: var(--text-faint);
   font-size: 10px;
 }
+
+.module-crumbs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  color: var(--text-faint);
+  font-size: 10px;
+}
+
+.crumb-link {
+  border: 0;
+  background: none;
+  color: var(--text-dim);
+  font: inherit;
+  cursor: pointer;
+}
+
+.crumb-link:hover {
+  color: var(--accent);
+}
+
+.crumb-sep {
+  color: var(--border-strong);
+}
