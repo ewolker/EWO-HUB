@@ -11,6 +11,8 @@ export const DEFAULT_UI: UiSettings = {
   density: "normal",
   wallpaper: "",
   wallpaperOpacity: 0.18,
+  wallpaperDim: 0.35,
+  wallpaperBlur: 0,
 };
 
 export const SIDEBAR_MIN = 200;

@@ -25,6 +25,8 @@ export interface UiSettings {
   density: "normal" | "compact";
   wallpaper: string;
   wallpaperOpacity: number;
+  wallpaperDim: number;
+  wallpaperBlur: number;
 }
 
 export interface Settings {

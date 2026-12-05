@@ -54,6 +54,10 @@ fn default_wallpaper_opacity() -> f64 {
     0.18
 }
 
+fn default_wallpaper_dim() -> f64 {
+    0.35
+}
+
 /// Additive shell layout preferences. Old configs are missing the whole object
 /// and receive these defaults on load.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +77,10 @@ pub struct UiSettings {
     pub wallpaper: String,
     #[serde(default = "default_wallpaper_opacity")]
     pub wallpaper_opacity: f64,
+    #[serde(default = "default_wallpaper_dim")]
+    pub wallpaper_dim: f64,
+    #[serde(default)]
+    pub wallpaper_blur: f64,
 }
 
 impl Default for UiSettings {
@@ -88,6 +96,8 @@ impl Default for UiSettings {
             density: "normal".to_string(),
             wallpaper: String::new(),
             wallpaper_opacity: 0.18,
+            wallpaper_dim: 0.35,
+            wallpaper_blur: 0.0,
         }
     }
 }
@@ -296,6 +306,8 @@ mod tests {
         assert_eq!(settings.custom_accent, "#f5b942");
         assert_eq!(settings.ui.wallpaper, "");
         assert!((settings.ui.wallpaper_opacity - 0.18).abs() < f64::EPSILON);
+        assert!((settings.ui.wallpaper_dim - 0.35).abs() < f64::EPSILON);
+        assert!(settings.ui.wallpaper_blur.abs() < f64::EPSILON);
     }
 
     #[test]

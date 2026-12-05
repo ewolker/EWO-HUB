@@ -62,6 +62,8 @@ pub fn update_settings(context: State<'_, AppContext>, settings: Settings) -> Ap
         settings.ui.density = "normal".to_string();
     }
     settings.ui.wallpaper_opacity = settings.ui.wallpaper_opacity.clamp(0.02, 0.8);
+    settings.ui.wallpaper_dim = settings.ui.wallpaper_dim.clamp(0.0, 0.7);
+    settings.ui.wallpaper_blur = settings.ui.wallpaper_blur.clamp(0.0, 12.0);
 
     let stored = context
         .config

@@ -105,6 +105,9 @@ export function LyricsPanel() {
         ? timed.lines
         : [];
   const inKaraoke = mode === "karaoke" && lines.length > 0;
+  // The jump chip makes sense only while karaoke really runs: the setting and
+  // the dock toggle agree, the text is time-synced and auto-scroll is paused.
+  const karaokeActive = inKaraoke && ui.karaokeAutoScroll;
   const positionMs = playbackPosition * 1000;
   const activeIndex = inKaraoke ? activeIndexFor(lines, positionMs) : -1;
   const activeLine = activeIndex >= 0 ? lines[activeIndex] : null;
@@ -118,6 +121,14 @@ export function LyricsPanel() {
     const timer = window.setTimeout(() => setManual(false), 4000);
     return () => window.clearTimeout(timer);
   }, [manual, resumeToken]);
+
+  // Leaving karaoke drops the manual-scroll pause, so the chip cannot come
+  // back from a stale flag once karaoke is switched on again.
+  useEffect(() => {
+    if (karaokeActive) return;
+    manualUntil.current = 0;
+    setManual(false);
+  }, [karaokeActive]);
 
   useEffect(() => {
     if (!inKaraoke || activeIndex < 0 || !ui.karaokeAutoScroll) return;
@@ -150,6 +161,7 @@ export function LyricsPanel() {
   }
 
   const takeOver = () => {
+    if (!karaokeActive) return;
     manualUntil.current = Date.now() + 4000;
     setManual(true);
   };
@@ -213,7 +225,7 @@ export function LyricsPanel() {
         </button>
       </div>
 
-      {manual ? (
+      {manual && karaokeActive ? (
         <button type="button" className="dock-chip" onClick={resume}>
           {t("dock.toCurrent")}
         </button>

@@ -114,12 +114,13 @@ export function ColorPicker({ accent, hex, onAccent, onHex }: Props) {
             }
             style={{ ["--dot" as string]: hex }}
             title={t("settings.customAccent")}
-            aria-label={t("settings.customAccent")}
+            aria-label={`${t("settings.customAccent")} ${hex}`}
             aria-expanded={open}
             onClick={() => setOpen(!open)}
           >
             <span className="accent-dot-ring" />
           </button>
+          {open ? null : <span className="accent-hex">{hex}</span>}
           {open ? (
             <div className="color-pop">
               <div

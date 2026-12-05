@@ -128,10 +128,10 @@ export function SettingsPage() {
     { value: "normal", label: t("settings.densityNormal") },
     { value: "compact", label: t("settings.densityCompact") },
   ];
-  const activeCustom = draft.theme.startsWith("custom:")
-    ? draft.theme.slice("custom:".length)
-    : null;
   const accentHex = draft.accent === "custom" ? draft.customAccent : PRESET_HEX[draft.accent] ?? "#35d17f";
+
+  const baseLabel = (base: string) =>
+    t(BUILTIN_THEMES.find((item) => item.id === base)?.label ?? "settings.themeTerminal");
 
   const importThemeFile = async () => {
     try {
@@ -149,11 +149,10 @@ export function SettingsPage() {
     }
   };
 
-  const deleteTheme = async () => {
-    if (!activeCustom) return;
+  const deleteTheme = async (id: string) => {
     try {
-      await hub.deleteCustomTheme(activeCustom);
-      update({ theme: "terminal" });
+      await hub.deleteCustomTheme(id);
+      if (draft.theme === `custom:${id}`) update({ theme: "terminal" });
       await loadThemes();
       notify(null);
     } catch (err) {
@@ -187,70 +186,79 @@ export function SettingsPage() {
           <div className="srow srow-stack">
             <span className="srow-label faint mono-sm">{t("settings.theme")}</span>
             <div className="theme-grid" role="radiogroup" aria-label={t("settings.theme")}>
-              {BUILTIN_THEMES.map((theme) => (
-                <button
-                  key={theme.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={draft.theme === theme.id}
-                  className={
-                    "theme-card" + (draft.theme === theme.id ? " active" : "")
-                  }
-                  onClick={() => update({ theme: theme.id })}
-                >
-                  <span className="theme-preview" data-preview={theme.id}>
-                    <span className="theme-preview-bar" />
-                    <span className="theme-preview-side" />
-                    <span className="theme-preview-panel" />
-                    <span className="theme-preview-accent" style={{ background: accentHex }} />
-                  </span>
-                  <span className="theme-card-text">
-                    <span className="theme-card-name">{t(theme.label)}</span>
-                    <span className="theme-card-note faint">{t(theme.note)}</span>
-                  </span>
-                </button>
-              ))}
+              {BUILTIN_THEMES.map((theme) => {
+                const active = draft.theme === theme.id;
+                return (
+                  <button
+                    key={theme.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    className={"theme-card" + (active ? " active" : "")}
+                    onClick={() => update({ theme: theme.id })}
+                  >
+                    {active ? <span className="theme-card-badge" aria-hidden>✓</span> : null}
+                    <span className="theme-preview" data-preview={theme.id}>
+                      <span className="theme-preview-bar" />
+                      <span className="theme-preview-side" />
+                      <span className="theme-preview-panel" />
+                      <span className="theme-preview-accent" style={{ background: accentHex }} />
+                    </span>
+                    <span className="theme-card-text">
+                      <span className="theme-card-name">{t(theme.label)}</span>
+                      <span className="theme-card-note faint">{t(theme.note)}</span>
+                    </span>
+                  </button>
+                );
+              })}
+              {themes.map((theme) => {
+                const id = `custom:${theme.id}`;
+                const active = draft.theme === id;
+                return (
+                  <div key={id} className="theme-card-wrap">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      className={"theme-card" + (active ? " active" : "")}
+                      onClick={() => update({ theme: id })}
+                    >
+                      {active ? <span className="theme-card-badge" aria-hidden>✓</span> : null}
+                      <span className="theme-preview" data-preview={theme.base}>
+                        <span className="theme-preview-bar" />
+                        <span className="theme-preview-side" />
+                        <span className="theme-preview-panel" />
+                        <span className="theme-preview-accent" style={{ background: accentHex }} />
+                      </span>
+                      <span className="theme-card-text">
+                        <span className="theme-card-name" title={theme.name}>{theme.name}</span>
+                        <span className="theme-card-note faint">{baseLabel(theme.base)}</span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="theme-card-del"
+                      title={`${t("settings.deleteTheme")}: ${theme.name}`}
+                      aria-label={`${t("settings.deleteTheme")}: ${theme.name}`}
+                      onClick={() => void deleteTheme(theme.id)}
+                    >
+                      x
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           </div>
 
-          <div className="srow srow-stack">
+          <div className="srow">
             <span className="srow-label faint mono-sm">{t("settings.themeCustom")}</span>
-            <div className="theme-custom-row">
-              {themes.length > 0 ? (
-                <div className="theme-chips">
-                  {themes.map((theme) => (
-                    <button
-                      key={theme.id}
-                      type="button"
-                      className={
-                        "theme-chip" + (activeCustom === theme.id ? " active" : "")
-                      }
-                      title={t(
-                        BUILTIN_THEMES.find((item) => item.id === theme.base)?.label ??
-                          "settings.themeTerminal",
-                      )}
-                      onClick={() => update({ theme: `custom:${theme.id}` })}
-                    >
-                      {theme.name}
-                    </button>
-                  ))}
-                </div>
-              ) : (
+            <div className="srow-ctl">
+              {themes.length === 0 ? (
                 <span className="faint mono-sm">{t("settings.noCustomThemes")}</span>
-              )}
-              <div className="row">
-                <button type="button" className="btn btn-sm" onClick={importThemeFile}>
-                  {t("settings.importTheme")}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-danger"
-                  disabled={!activeCustom}
-                  onClick={deleteTheme}
-                >
-                  {t("settings.deleteTheme")}
-                </button>
-              </div>
+              ) : null}
+              <button type="button" className="btn btn-sm" onClick={importThemeFile}>
+                {t("settings.importTheme")}
+              </button>
             </div>
           </div>
 
@@ -307,6 +315,22 @@ export function SettingsPage() {
               <Slider className="ctl-range" value={ui.wallpaperOpacity} min={0.05} max={0.8} step={0.01}
                 onChange={(value) => updateUi({ wallpaperOpacity: value })} />
               <span className="ctl-value mono-sm">{Math.round(ui.wallpaperOpacity * 100)}%</span>
+            </div>
+          </div>
+          <div className="srow">
+            <span className="srow-label faint mono-sm">{t("settings.wallpaperDim")}</span>
+            <div className="srow-ctl">
+              <Slider className="ctl-range" value={ui.wallpaperDim} min={0} max={0.7} step={0.01}
+                onChange={(value) => updateUi({ wallpaperDim: value })} />
+              <span className="ctl-value mono-sm">{Math.round(ui.wallpaperDim * 100)}%</span>
+            </div>
+          </div>
+          <div className="srow">
+            <span className="srow-label faint mono-sm">{t("settings.wallpaperBlur")}</span>
+            <div className="srow-ctl">
+              <Slider className="ctl-range" value={ui.wallpaperBlur} min={0} max={12} step={1}
+                onChange={(value) => updateUi({ wallpaperBlur: value })} />
+              <span className="ctl-value mono-sm">{Math.round(ui.wallpaperBlur)}{t("settings.px")}</span>
             </div>
           </div>
         </Panel>

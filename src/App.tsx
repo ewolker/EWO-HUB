@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 
 import { CommandPalette } from "./components/CommandPalette";
 import { RightDock } from "./components/RightDock";
@@ -240,10 +240,14 @@ function Shell() {
         <div
           className="wallpaper-layer"
           aria-hidden
-          style={{
-            backgroundImage: `url(${wallpaperUrl})`,
-            opacity: settings?.ui?.wallpaperOpacity ?? 0.18,
-          }}
+          style={
+            {
+              "--wp-image": `url(${wallpaperUrl})`,
+              "--wp-opacity": String(settings?.ui?.wallpaperOpacity ?? 0.18),
+              "--wp-dim": String(settings?.ui?.wallpaperDim ?? 0.35),
+              "--wp-blur": `${settings?.ui?.wallpaperBlur ?? 0}px`,
+            } as CSSProperties
+          }
         />
       ) : null}
       <div className="app">
