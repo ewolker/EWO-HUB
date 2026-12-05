@@ -15,10 +15,34 @@ use serde_json::{json, Map, Value};
 const MUSIC: &str = "music:yandex";
 const AUDIO: &str = "audio:play";
 const SEARCH_TRACKS: usize = 25;
-const LIKED_LIMIT: usize = 100;
+const LIKED_LIMIT: usize = 200;
+const LIKED_PAGE: usize = 100;
 const DETAIL_LIMIT: usize = 200;
 const HOME_CARDS: usize = 12;
 const WAVE_STATION: &str = "user:onyourwave";
+const WAVE_BATCH_LIMIT: usize = 12;
+const HISTORY_LIMIT: usize = 120;
+
+/// Genre stations of the rotor. The labels are localized by the module.
+const GENRES: &[(&str, &str, &str)] = &[
+    ("genre:pop", "pop", "поп"),
+    ("genre:rock", "rock", "рок"),
+    ("genre:rap", "rap", "рэп"),
+    ("genre:electronic", "electronic", "электроника"),
+    ("genre:indie", "indie", "инди"),
+    ("genre:metal", "metal", "метал"),
+    ("genre:jazz", "jazz", "джаз"),
+    ("genre:classical", "classical", "классика"),
+    ("genre:rnb", "r&b", "r&b"),
+    ("genre:reggae", "reggae", "регги"),
+    ("genre:folk", "folk", "фолк"),
+    ("genre:soundtrack", "soundtrack", "саундтреки"),
+    ("genre:shanson", "chanson", "шансон"),
+    ("genre:estrada", "pop classics", "эстрада"),
+    ("genre:rusrap", "russian rap", "русский рэп"),
+    ("genre:ruspop", "russian pop", "русская поп-музыка"),
+    ("genre:rusrock", "russian rock", "русский рок"),
+];
 
 /// Entry point required by the host: hands the request to the module logic.
 #[no_mangle]
@@ -57,9 +81,22 @@ fn handle(request: &Request) -> Value {
 
     if request.op == "describe" {
         if request.can(MUSIC) {
-            refresh_status(request, &mut state);
-            if bool_of(&state, "connected") && text_of(&state, "view") == "wave" {
-                sync_wave_cache(request, &mut state);
+            refresh_status(request, &mut state, false);
+            if bool_of(&state, "connected") {
+                // The player bar shows the like state of the current track, so
+                // the identifier set has to exist before any playback starts.
+                if cache(&state).get("likedIds").is_none() && liked_load_due(&state, request.now) {
+                    load_liked_ids(&mut state);
+                    if request.now > 0 {
+                        state.insert("liked_checked_at".to_string(), json!(request.now));
+                    }
+                }
+                sync_liked_from_media(request, &mut state);
+                match text_of(&state, "view") {
+                    "wave" => sync_wave_cache(request, &mut state),
+                    "history" => sync_history(request, &mut state),
+                    _ => {}
+                }
             }
         }
     } else if request.event_type() == Some("action") {
@@ -162,6 +199,48 @@ fn set_view(state: &mut Map<String, Value>, view: &str) {
     state.insert("view".to_string(), json!(view));
 }
 
+/// Pushes the current view onto the navigation stack before a detail page.
+fn push_back(state: &mut Map<String, Value>) {
+    let current = text_of(state, "view").to_string();
+    if current.is_empty() || current == "auth" {
+        return;
+    }
+    let mut stack: Vec<String> = state
+        .get("back_stack")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if stack.last().map(String::as_str) == Some(current.as_str()) {
+        return;
+    }
+    stack.push(current);
+    if stack.len() > 24 {
+        stack.remove(0);
+    }
+    state.insert("back_stack".to_string(), json!(stack));
+}
+
+fn pop_back(state: &mut Map<String, Value>) -> String {
+    let mut stack: Vec<String> = state
+        .get("back_stack")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    stack.pop().unwrap_or_else(|| "home".to_string())
+}
+
 fn is_liked(state: &Map<String, Value>, id: &str) -> bool {
     cache(state)
         .get("likedIds")
@@ -170,11 +249,74 @@ fn is_liked(state: &Map<String, Value>, id: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Finds full metadata of a track in the module caches or in the player.
+fn track_by_id(state: &Map<String, Value>, id: &str) -> Option<Value> {
+    let cache = cache(state);
+    let history_tracks = cache
+        .get("history")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            Value::Array(
+                entries
+                    .iter()
+                    .filter_map(|entry| entry.get("track").cloned())
+                    .collect(),
+            )
+        });
+    let arrays = [
+        cache.get("likedTracks"),
+        cache.get("tracks"),
+        cache.get("wave").and_then(|wave| wave.get("tracks")),
+        cache.get("album").and_then(|value| value.get("tracks")),
+        cache.get("artist").and_then(|value| value.get("tracks")),
+        cache.get("playlist").and_then(|value| value.get("tracks")),
+        history_tracks.as_ref(),
+    ];
+    for array in arrays.into_iter().flatten() {
+        if let Some(track) = array
+            .as_array()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|track| track.get("id").and_then(Value::as_str) == Some(id))
+            })
+            .cloned()
+        {
+            return Some(track);
+        }
+    }
+    media("state", json!({}))
+        .ok()
+        .and_then(|snapshot| snapshot.get("track").cloned())
+        .filter(|track| track.get("id").and_then(Value::as_str) == Some(id))
+        .map(|track| track_from_media(&track))
+}
+
+fn track_from_media(track: &Value) -> Value {
+    json!({
+        "id": track.get("id").cloned().unwrap_or(Value::Null),
+        "title": track.get("title").cloned().unwrap_or(Value::Null),
+        "artists": track.get("artists").cloned().unwrap_or_else(|| json!([])),
+        "artistIds": track.get("artistIds").cloned().unwrap_or_else(|| json!([])),
+        "albumTitle": track.get("album").cloned().unwrap_or(Value::Null),
+        "albumId": track.get("albumId").cloned().unwrap_or(Value::Null),
+        "coverUrl": track.get("coverUrl").cloned().unwrap_or(Value::Null),
+        "durationMs": track.get("durationMs").cloned().unwrap_or(Value::Null),
+        "available": true,
+        "preview": false,
+    })
+}
+
 /* ------------------------------------------------------------------ *
  * Account
  * ------------------------------------------------------------------ */
 
-fn refresh_status(request: &Request, state: &mut Map<String, Value>) {
+fn refresh_status(request: &Request, state: &mut Map<String, Value>, force: bool) {
+    let now = request.now;
+    let checked = number_of(state, "status_checked_at");
+    if !force && now > 0 && checked > 0 && now >= checked && now - checked < 30_000 {
+        return;
+    }
     match music("status", json!({})) {
         Ok(data) => {
             let connected = data
@@ -190,6 +332,9 @@ fn refresh_status(request: &Request, state: &mut Map<String, Value>) {
                 "warning".to_string(),
                 data.get("warning").cloned().unwrap_or(Value::Null),
             );
+            if now > 0 {
+                state.insert("status_checked_at".to_string(), json!(now));
+            }
             if connected {
                 if text_of(state, "view").is_empty() || text_of(state, "view") == "auth" {
                     set_view(state, "home");
@@ -234,7 +379,7 @@ fn poll_auth(state: &mut Map<String, Value>) {
                     state.insert("auth".to_string(), Value::Null);
                     state.insert("connected".to_string(), json!(true));
                     set_view(state, "home");
-                    refresh_status(&Request::default(), state);
+                    refresh_status(&Request::default(), state, true);
                 }
                 "pending" => {
                     state.insert("auth".to_string(), data);
@@ -329,20 +474,101 @@ fn run_search(state: &mut Map<String, Value>) {
     }
 }
 
+/// Loads every liked identifier and the first page of full metadata.
 fn load_liked(state: &mut Map<String, Value>) {
     match music("liked", json!({})) {
         Ok(data) => {
             let tracks = take(data.get("tracks"), LIKED_LIMIT);
             let ids = take(data.get("ids"), 4000);
-            let total = data
-                .get("ids")
-                .and_then(Value::as_array)
-                .map(Vec::len)
-                .unwrap_or(0);
+            let total = ids.len();
             let cache = cache_mut(state);
             cache.insert("likedTracks".to_string(), json!(tracks));
             cache.insert("likedIds".to_string(), json!(ids));
             state.insert("liked_total".to_string(), json!(total));
+        }
+        Err(err) => set_error(state, err),
+    }
+}
+
+/// Loads only the liked identifiers. Used before playback so the like button
+/// of the shared player is correct even when the library page was never opened.
+fn load_liked_ids(state: &mut Map<String, Value>) {
+    match music("likedIds", json!({})) {
+        Ok(data) => {
+            let ids = take(data.get("ids"), 4000);
+            let total = ids.len();
+            cache_mut(state).insert("likedIds".to_string(), json!(ids));
+            state.insert("liked_total".to_string(), json!(total));
+        }
+        Err(err) => set_error(state, err),
+    }
+}
+
+/// Retries the light like load at most once every five minutes, so a failed
+/// request does not block every interface rebuild.
+fn liked_load_due(state: &Map<String, Value>, now: u64) -> bool {
+    if now == 0 {
+        return true;
+    }
+    let checked = number_of(state, "liked_checked_at");
+    checked == 0 || now < checked || now - checked >= 300_000
+}
+
+/// Appends the next page of liked tracks to the collection view.
+fn load_liked_more(state: &mut Map<String, Value>) {
+    let ids: Vec<String> = cache(state)
+        .get("likedIds")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if ids.is_empty() {
+        load_liked(state);
+        return;
+    }
+    let loaded: Vec<String> = cache(state)
+        .get("likedTracks")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|track| track.get("id").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let start = ids
+        .iter()
+        .position(|id| !loaded.iter().any(|known| known == id))
+        .unwrap_or(ids.len());
+    if start >= ids.len() {
+        return;
+    }
+    let page: Vec<String> = ids[start..ids.len().min(start + LIKED_PAGE)].to_vec();
+    match music("tracks", json!({ "ids": page })) {
+        Ok(data) => {
+            let mut tracks: Vec<Value> = cache(state)
+                .get("likedTracks")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for track in take(data.get("tracks"), LIKED_PAGE) {
+                if let Some(id) = track.get("id").and_then(Value::as_str) {
+                    if tracks
+                        .iter()
+                        .any(|known| known.get("id").and_then(Value::as_str) == Some(id))
+                    {
+                        continue;
+                    }
+                }
+                tracks.push(track);
+            }
+            cache_mut(state).insert("likedTracks".to_string(), json!(tracks));
         }
         Err(err) => set_error(state, err),
     }
@@ -360,7 +586,9 @@ fn load_playlists(state: &mut Map<String, Value>) {
 
 /// Loads the shelves of the home and library views once per session.
 fn ensure_library(state: &mut Map<String, Value>) {
-    if cache(state).get("likedIds").is_none() {
+    // `likedIds` may already be present from the light load before playback,
+    // so the full page is keyed on the hydrated tracks instead.
+    if cache(state).get("likedTracks").is_none() {
         load_liked(state);
     }
     if cache(state).get("playlists").is_none() {
@@ -371,10 +599,7 @@ fn ensure_library(state: &mut Map<String, Value>) {
 fn open_album(state: &mut Map<String, Value>, id: &str) {
     match music("album", json!({ "id": id })) {
         Ok(data) => {
-            state.insert(
-                "back".to_string(),
-                json!(text_of(state, "view").to_string()),
-            );
+            push_back(state);
             cache_mut(state).insert("album".to_string(), take_tracks(data));
             set_view(state, "album");
         }
@@ -392,10 +617,7 @@ fn open_artist(state: &mut Map<String, Value>, id: &str) {
             if let Some(albums) = data.get_mut("albums").and_then(Value::as_array_mut) {
                 albums.truncate(60);
             }
-            state.insert(
-                "back".to_string(),
-                json!(text_of(state, "view").to_string()),
-            );
+            push_back(state);
             cache_mut(state).insert("artist".to_string(), data);
             set_view(state, "artist");
         }
@@ -406,10 +628,7 @@ fn open_artist(state: &mut Map<String, Value>, id: &str) {
 fn open_playlist(state: &mut Map<String, Value>, uid: &str, kind: &str) {
     match music("playlist", json!({ "uid": uid, "kind": kind })) {
         Ok(data) => {
-            state.insert(
-                "back".to_string(),
-                json!(text_of(state, "view").to_string()),
-            );
+            push_back(state);
             cache_mut(state).insert("playlist".to_string(), take_tracks(data));
             set_view(state, "playlist");
         }
@@ -435,8 +654,23 @@ fn toggle_like(state: &mut Map<String, Value>, id: &str, liked: bool) {
             if liked {
                 ids.insert(0, id.to_string());
             }
+            let total = ids.len();
             cache_mut(state).insert("likedIds".to_string(), json!(ids));
-            if !liked {
+            state.insert("liked_total".to_string(), json!(total));
+            if liked {
+                // The "liked" view is a live list: a new like has to appear
+                // immediately, not only after the next full refresh.
+                if let Some(track) = track_by_id(state, id) {
+                    let mut tracks: Vec<Value> = cache(state)
+                        .get("likedTracks")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    tracks.retain(|item| item.get("id").and_then(Value::as_str) != Some(id));
+                    tracks.insert(0, track);
+                    cache_mut(state).insert("likedTracks".to_string(), json!(tracks));
+                }
+            } else {
                 // The "liked" view drops a track as soon as it is unliked, so
                 // the list on screen matches the account.
                 if let Some(tracks) = cache_mut(state)
@@ -446,8 +680,66 @@ fn toggle_like(state: &mut Map<String, Value>, id: &str, liked: bool) {
                     tracks.retain(|track| track.get("id").and_then(Value::as_str) != Some(id));
                 }
             }
+            // Keep the like button of the shared player in step with the
+            // account without making the player talk to the music service.
+            let _ = media("setLiked", json!({ "trackId": id, "liked": liked }));
         }
         Err(err) => set_error(state, err),
+    }
+}
+
+/// Copies the like flag of the current player track into the module caches.
+fn sync_liked_from_media(request: &Request, state: &mut Map<String, Value>) {
+    let Some(snapshot) = media_state(request) else {
+        return;
+    };
+    let Some(track) = snapshot.get("track").filter(|track| !track.is_null()) else {
+        return;
+    };
+    let Some(id) = track.get("id").and_then(Value::as_str) else {
+        return;
+    };
+    let liked = track.get("liked").and_then(Value::as_bool).unwrap_or(false);
+    let mut ids: Vec<String> = cache(state)
+        .get("likedIds")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let known = ids.iter().any(|item| item == id);
+    if liked && !known {
+        ids.insert(0, id.to_string());
+        let total = ids.len();
+        cache_mut(state).insert("likedIds".to_string(), json!(ids));
+        state.insert("liked_total".to_string(), json!(total));
+        let mut tracks: Vec<Value> = cache(state)
+            .get("likedTracks")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if !tracks
+            .iter()
+            .any(|item| item.get("id").and_then(Value::as_str) == Some(id))
+        {
+            tracks.insert(0, track_from_media(track));
+            cache_mut(state).insert("likedTracks".to_string(), json!(tracks));
+        }
+    } else if !liked && known {
+        ids.retain(|item| item != id);
+        let total = ids.len();
+        cache_mut(state).insert("likedIds".to_string(), json!(ids));
+        state.insert("liked_total".to_string(), json!(total));
+        if let Some(tracks) = cache_mut(state)
+            .get_mut("likedTracks")
+            .and_then(Value::as_array_mut)
+        {
+            tracks.retain(|item| item.get("id").and_then(Value::as_str) != Some(id));
+        }
     }
 }
 
@@ -486,7 +778,13 @@ fn start_session(
     station: Option<&str>,
     batch_id: Option<&str>,
 ) {
-    let queue: Vec<Value> = tracks.iter().map(media_track).collect();
+    let queue: Vec<Value> = tracks
+        .iter()
+        .map(|track| {
+            let id = track.get("id").and_then(Value::as_str).unwrap_or_default();
+            media_track(track, is_liked(state, id))
+        })
+        .collect();
     let Some(track) = queue.get(index).cloned() else {
         set_error(state, "the track is no longer in the current list");
         return;
@@ -531,8 +829,8 @@ fn start_session(
     }
 }
 
-/// Fetches a fresh batch of the personal radio and starts it.
-fn start_wave(request: &Request, state: &mut Map<String, Value>) {
+/// Fetches a fresh batch of a radio station and starts it.
+fn start_wave(request: &Request, state: &mut Map<String, Value>, station: Option<&str>) {
     if !request.can(AUDIO) {
         set_error(
             state,
@@ -540,7 +838,8 @@ fn start_wave(request: &Request, state: &mut Map<String, Value>) {
         );
         return;
     }
-    let data = match music("wave", json!({ "station": WAVE_STATION })) {
+    let station = station.unwrap_or(WAVE_STATION);
+    let data = match music("wave", json!({ "station": station })) {
         Ok(data) => data,
         Err(err) => {
             set_error(state, err);
@@ -559,20 +858,89 @@ fn start_wave(request: &Request, state: &mut Map<String, Value>) {
     let station = data
         .get("station")
         .and_then(Value::as_str)
-        .unwrap_or(WAVE_STATION)
+        .unwrap_or(station)
         .to_string();
     let batch = data.get("batchId").cloned().unwrap_or(Value::Null);
 
+    push_wave_batch(state);
     cache_mut(state).insert(
         "wave".to_string(),
         json!({
             "station": station,
             "batchId": batch,
             "tracks": tracks,
+            "startedAt": request.now,
         }),
     );
+    cache_mut(state).insert("waveForward".to_string(), json!([]));
+    state.insert("wave_station".to_string(), json!(station));
     set_view(state, "wave");
     start_session(state, &tracks, 0, Some(&station), batch.as_str());
+}
+
+/// Moves the current wave batch into the batch history.
+fn push_wave_batch(state: &mut Map<String, Value>) {
+    let Some(current) = cache(state).get("wave").cloned() else {
+        return;
+    };
+    if current
+        .get("tracks")
+        .and_then(Value::as_array)
+        .map(Vec::is_empty)
+        .unwrap_or(true)
+    {
+        return;
+    }
+    let mut batches: Vec<Value> = cache(state)
+        .get("waveBatches")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    batches.insert(0, current);
+    batches.truncate(WAVE_BATCH_LIMIT);
+    cache_mut(state).insert("waveBatches".to_string(), json!(batches));
+}
+
+/// Requests the next batch when the forward stack is empty.
+fn wave_forward_batch(request: &Request, state: &mut Map<String, Value>) {
+    let mut forward: Vec<Value> = cache(state)
+        .get("waveForward")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(next) = forward.first().cloned() {
+        forward.remove(0);
+        cache_mut(state).insert("waveForward".to_string(), json!(forward));
+        push_wave_batch(state);
+        cache_mut(state).insert("wave".to_string(), next.clone());
+        let station = next
+            .get("station")
+            .and_then(Value::as_str)
+            .unwrap_or(WAVE_STATION)
+            .to_string();
+        let tracks = next
+            .get("tracks")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        state.insert("wave_station".to_string(), json!(station));
+        set_view(state, "wave");
+        if let Some(first) = tracks
+            .first()
+            .and_then(|track| track.get("id"))
+            .and_then(Value::as_str)
+        {
+            play_track(request, state, Some("wave"), first);
+        }
+        return;
+    }
+    let station = text_of(state, "wave_station").to_string();
+    let station = if station.is_empty() {
+        WAVE_STATION.to_string()
+    } else {
+        station
+    };
+    start_wave(request, state, Some(&station));
 }
 
 /// Current station and batch marker of the wave session, if a batch is cached.
@@ -630,13 +998,28 @@ fn wave_feedback(request: &Request, state: &mut Map<String, Value>, kind: &str) 
         );
         return;
     }
-    let Some(track_id) = media_state(request)
-        .and_then(|snapshot| snapshot.get("track").cloned())
-        .and_then(|track| track.get("id").and_then(Value::as_str).map(str::to_string))
+    let snapshot = media_state(request);
+    let track = snapshot
+        .as_ref()
+        .and_then(|value| value.get("track").cloned())
+        .unwrap_or(Value::Null);
+    let Some(track_id) = track
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
     else {
         set_error(state, "start the wave first");
         return;
     };
+    if kind == "dislike" {
+        cache_mut(state).insert(
+            "waveLastDislike".to_string(),
+            json!({
+                "id": track_id,
+                "title": track.get("title").and_then(Value::as_str).unwrap_or_default(),
+            }),
+        );
+    }
     if kind == "like" && is_liked(state, &track_id) {
         toggle_like(state, &track_id, false);
         // Rotor knows the unlike event, but the shared player only reports
@@ -675,6 +1058,7 @@ fn sync_media(state: &mut Map<String, Value>, snapshot: &Value) {
         .and_then(Value::as_str)
     {
         state.insert("now_playing".to_string(), json!(id));
+        sync_timed_lyrics(state, snapshot);
     }
     if snapshot
         .get("preview")
@@ -687,6 +1071,72 @@ fn sync_media(state: &mut Map<String, Value>, snapshot: &Value) {
         );
     }
     sync_wave_from_snapshot(state, snapshot);
+}
+
+/// Restores the like changed by the last dislike. Station feedback is already
+/// sent, but the visible account state can be corrected by the user.
+fn undo_dislike(state: &mut Map<String, Value>) {
+    let Some(item) = cache(state).get("waveLastDislike").cloned() else {
+        return;
+    };
+    let id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if id.is_empty() {
+        return;
+    }
+    let _ = call_service("music", "like", json!({ "trackId": id, "liked": true }));
+    let _ = call_service("media", "setLiked", json!({ "trackId": id, "liked": true }));
+    toggle_like(state, &id, true);
+    cache_mut(state).remove("waveLastDislike");
+}
+
+/// Adds an optional timed-lyrics node for the shell dock. Modules that do not
+/// implement this node simply never send it; older shells ignore unknown types.
+fn sync_timed_lyrics(state: &mut Map<String, Value>, snapshot: &Value) {
+    let Some(track) = snapshot.get("track").filter(|value| !value.is_null()) else {
+        return;
+    };
+    let id = track.get("id").and_then(Value::as_str).unwrap_or_default();
+    if id.is_empty()
+        || cache(state)
+            .get("timedLyrics")
+            .and_then(|value| value.get("trackId"))
+            .and_then(Value::as_str)
+            == Some(id)
+    {
+        return;
+    }
+    let args = json!({
+        "trackId": id,
+        "title": track.get("title").and_then(Value::as_str).unwrap_or_default(),
+        "artist": track.get("artists").and_then(Value::as_array).map(|items| {
+            items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
+        }).unwrap_or_default(),
+        "album": track.get("album").and_then(Value::as_str),
+        "durationMs": track.get("durationMs").and_then(Value::as_i64),
+    });
+    let Ok(data) = call_service("music", "timedLyrics", args) else {
+        return;
+    };
+    let Some(lines) = data.get("lines").and_then(Value::as_array) else {
+        return;
+    };
+    if lines.is_empty() {
+        return;
+    }
+    cache_mut(state).insert(
+        "timedLyrics".to_string(),
+        json!({
+            "type": "timedLyrics",
+            "trackId": id,
+            "sync": true,
+            "source": data.get("source").cloned().unwrap_or(Value::Null),
+            "lines": lines,
+        }),
+    );
 }
 
 /// Keeps the wave list in step with the queue the host is actually playing.
@@ -727,14 +1177,17 @@ fn sync_wave_from_snapshot(state: &mut Map<String, Value>, snapshot: &Value) {
     if known {
         return;
     }
+    push_wave_batch(state);
     cache_mut(state).insert(
         "wave".to_string(),
         json!({
             "station": station,
             "batchId": Value::Null,
             "tracks": queue,
+            "startedAt": Value::Null,
         }),
     );
+    cache_mut(state).insert("waveForward".to_string(), json!([]));
 }
 
 fn sync_wave_cache(request: &Request, state: &mut Map<String, Value>) {
@@ -743,10 +1196,30 @@ fn sync_wave_cache(request: &Request, state: &mut Map<String, Value>) {
     }
 }
 
+fn sync_history(request: &Request, state: &mut Map<String, Value>) {
+    if !request.can(AUDIO) {
+        return;
+    }
+    if let Ok(data) = media("history", json!({})) {
+        let entries = data
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .take(HISTORY_LIMIT)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        cache_mut(state).insert("history".to_string(), json!(entries));
+    }
+}
+
 fn current_source(state: &Map<String, Value>) -> &'static str {
     match text_of(state, "view") {
         "liked" => "liked",
         "wave" => "wave",
+        "history" => "history",
         "album" => "album",
         "artist" => "artist",
         "playlist" => "playlist",
@@ -763,6 +1236,14 @@ fn source_tracks(state: &Map<String, Value>, source: &str) -> Vec<Value> {
             .and_then(|wave| wave.get("tracks"))
             .cloned()
             .unwrap_or(Value::Null),
+        "history" => json!(cache
+            .get("history")
+            .and_then(Value::as_array)
+            .map(|entries| entries
+                .iter()
+                .filter_map(|entry| entry.get("track").cloned())
+                .collect::<Vec<_>>())
+            .unwrap_or_default()),
         "album" | "artist" | "playlist" => cache
             .get(source)
             .and_then(|value| value.get("tracks"))
@@ -773,9 +1254,20 @@ fn source_tracks(state: &Map<String, Value>, source: &str) -> Vec<Value> {
     node.as_array().cloned().unwrap_or_default()
 }
 
-fn media_track(track: &Value) -> Value {
+fn media_track(track: &Value, liked: bool) -> Value {
     let artists: Vec<String> = track
         .get("artists")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let artist_ids: Vec<String> = track
+        .get("artistIds")
         .and_then(Value::as_array)
         .map(|items| {
             items
@@ -789,9 +1281,12 @@ fn media_track(track: &Value) -> Value {
         "id": track.get("id").cloned().unwrap_or(Value::Null),
         "title": track.get("title").cloned().unwrap_or(Value::Null),
         "artists": artists,
+        "artistIds": artist_ids,
         "album": track.get("albumTitle").cloned().unwrap_or(Value::Null),
+        "albumId": track.get("albumId").cloned().unwrap_or(Value::Null),
         "coverUrl": track.get("coverUrl").cloned().unwrap_or(Value::Null),
         "durationMs": track.get("durationMs").cloned().unwrap_or(Value::Null),
+        "liked": liked,
     })
 }
 
@@ -811,7 +1306,14 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
     state.insert("auth_note".to_string(), Value::Null);
 
     if !request.can(MUSIC) {
-        set_error(state, "grant 'music:yandex' to use this module");
+        set_error(
+            state,
+            tr(
+                request.locale(),
+                "grant 'music:yandex' to use this module",
+                "выдайте разрешение «music:yandex», чтобы пользоваться модулем",
+            ),
+        );
         return;
     }
 
@@ -828,16 +1330,19 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
         return;
     }
     if action == "refresh" {
-        refresh_status(request, state);
+        refresh_status(request, state, true);
         if bool_of(state, "connected") {
             load_liked(state);
             load_playlists(state);
+            if text_of(state, "view") == "history" {
+                sync_history(request, state);
+            }
         }
         return;
     }
 
     if !bool_of(state, "connected") {
-        refresh_status(request, state);
+        refresh_status(request, state, true);
         if !bool_of(state, "connected") {
             return;
         }
@@ -872,40 +1377,85 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
         return;
     }
     if action == "tab:home" {
+        state.insert("back_stack".to_string(), json!([]));
         set_view(state, "home");
         ensure_library(state);
         return;
     }
     if action == "tab:search" {
+        state.insert("back_stack".to_string(), json!([]));
         set_view(state, "search");
         return;
     }
     if action == "tab:wave" {
+        state.insert("back_stack".to_string(), json!([]));
         set_view(state, "wave");
         sync_wave_cache(request, state);
         return;
     }
     if action == "tab:library" {
+        state.insert("back_stack".to_string(), json!([]));
         set_view(state, "library");
         ensure_library(state);
         return;
     }
     if action == "tab:liked" {
+        state.insert("back_stack".to_string(), json!([]));
         set_view(state, "liked");
-        if cache(state).get("likedIds").is_none() {
+        if cache(state).get("likedTracks").is_none() {
             load_liked(state);
         }
         return;
     }
+    if action == "liked:more" {
+        load_liked_more(state);
+        return;
+    }
     if action == "tab:playlists" {
+        state.insert("back_stack".to_string(), json!([]));
         set_view(state, "playlists");
         if cache(state).get("playlists").is_none() {
             load_playlists(state);
         }
         return;
     }
+    if action == "tab:history" {
+        state.insert("back_stack".to_string(), json!([]));
+        set_view(state, "history");
+        sync_history(request, state);
+        return;
+    }
     if action == "wave:play" {
-        start_wave(request, state);
+        start_wave(request, state, None);
+        return;
+    }
+    if action == "wave:restart" {
+        let station = text_of(state, "wave_station").to_string();
+        let station = if station.is_empty() {
+            WAVE_STATION.to_string()
+        } else {
+            station
+        };
+        start_wave(request, state, Some(&station));
+        return;
+    }
+    if action == "wave:settings" {
+        push_back(state);
+        set_view(state, "wave-settings");
+        return;
+    }
+    if let Some(station) = action.strip_prefix("wave:station:") {
+        start_wave(request, state, Some(station));
+        return;
+    }
+    if let Some(id) = action.strip_prefix("wave:track:") {
+        if !id.is_empty() {
+            start_wave(request, state, Some(&format!("track:{id}")));
+        }
+        return;
+    }
+    if action == "wave:forward" {
+        wave_forward_batch(request, state);
         return;
     }
     if action == "wave:next" {
@@ -924,9 +1474,13 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
         wave_feedback(request, state, "dislike");
         return;
     }
+    if action == "wave:dislikeUndo" {
+        undo_dislike(state);
+        return;
+    }
     if action == "back" {
-        let back = text_of(state, "back").to_string();
-        set_view(state, if back.is_empty() { "home" } else { &back });
+        let back = pop_back(state);
+        set_view(state, &back);
         return;
     }
     if let Some(id) = action.strip_prefix("open:album:") {
@@ -952,7 +1506,7 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
                 if !id.is_empty()
                     && matches!(
                         source,
-                        "tracks" | "liked" | "wave" | "album" | "artist" | "playlist"
+                        "tracks" | "liked" | "wave" | "history" | "album" | "artist" | "playlist"
                     ) =>
             {
                 play_track(request, state, Some(source), id);
@@ -1011,6 +1565,9 @@ fn build_ui(request: &Request, state: &Map<String, Value>) -> Value {
     }
 
     children.push(header(request, state));
+    if let Some(node) = state.get("timedLyrics").cloned() {
+        children.push(node);
+    }
     if !request.can(AUDIO) {
         children.push(json!({
             "type": "permission",
@@ -1036,9 +1593,11 @@ fn build_ui(request: &Request, state: &Map<String, Value>) -> Value {
     match text_of(state, "view") {
         "home" => children.push(home_panel(request, state)),
         "wave" => children.push(wave_panel(request, state)),
+        "wave-settings" => children.push(wave_settings_panel(request, state)),
         "library" => children.push(library_panel(request, state)),
         "liked" => children.push(liked_panel(request, state)),
         "playlists" => children.push(playlists_panel(request, state)),
+        "history" => children.push(history_panel(request, state)),
         "album" => children.push(detail_panel(request, state, "album")),
         "artist" => children.push(detail_panel(request, state, "artist")),
         "playlist" => children.push(detail_panel(request, state, "playlist")),
@@ -1071,36 +1630,34 @@ fn header(request: &Request, state: &Map<String, Value>) -> Value {
         "items": [
             tab_item(tr(lang, "home", "главная"), "tab:home", view == "home"),
             tab_item(tr(lang, "search", "поиск"), "tab:search", view == "search"),
-            tab_item(tr(lang, "my wave", "моя волна"), "tab:wave", view == "wave"),
+            tab_item(tr(lang, "my wave", "моя волна"), "tab:wave", view == "wave" || view == "wave-settings"),
             tab_item(tr(lang, "library", "коллекция"), "tab:library", library_view),
+            tab_item(tr(lang, "history", "история"), "tab:history", view == "history"),
         ],
     });
 
-    let mut row = vec![tabs];
+    // The tabs get a row of their own, so the last tab never disappears into
+    // a horizontal scroll area on a narrow module page.
+    let mut children = vec![tabs];
     if connected {
-        row.push(
-            json!({ "type": "badge", "value": tr(lang, "connected", "подключено"), "tone": "ok" }),
-        );
-        row.push(json!({ "type": "text", "size": "sm", "tone": "muted", "value": login }));
-        row.push(button(
-            "refresh",
-            "refresh",
-            tr(lang, "refresh", "обновить"),
-            "default",
-        ));
-        row.push(button(
-            "auth:logout",
-            "auth:logout",
-            tr(lang, "disconnect", "отключить"),
-            "default",
-        ));
+        children.push(json!({
+            "type": "stack",
+            "dir": "horizontal",
+            "gap": 8,
+            "children": [
+                json!({ "type": "badge", "value": tr(lang, "connected", "подключено"), "tone": "ok" }),
+                json!({ "type": "text", "size": "sm", "tone": "muted", "value": login }),
+                button("refresh", "refresh", tr(lang, "refresh", "обновить"), "default"),
+                button("auth:logout", "auth:logout", tr(lang, "disconnect", "отключить"), "default"),
+            ],
+        }));
     }
 
     json!({
         "type": "stack",
-        "dir": "horizontal",
+        "dir": "vertical",
         "gap": 8,
-        "children": row,
+        "children": children,
     })
 }
 
@@ -1134,6 +1691,12 @@ fn home_panel(request: &Request, state: &Map<String, Value>) -> Value {
                 "tab:wave",
                 "tab:wave",
                 tr(lang, "open the station", "открыть станцию"),
+                "default",
+            ),
+            button(
+                "tab:history",
+                "tab:history",
+                tr(lang, "history", "история"),
                 "default",
             ),
         ],
@@ -1301,10 +1864,37 @@ fn wave_panel(request: &Request, state: &Map<String, Value>) -> Value {
             tr(lang, "dislike", "не нравится"),
             "danger",
         ));
+        if let Some(item) = cache(state).get("waveLastDislike") {
+            let title = item.get("title").and_then(Value::as_str).unwrap_or_default();
+            actions.push(button(
+                "wave:dislikeUndo",
+                "wave:dislikeUndo",
+                &format!(
+                    "{}: {}",
+                    tr(lang, "undo dislike", "отменить дизлайк"),
+                    title
+                ),
+                "default",
+            ));
+        }
         actions.push(button(
             "wave:play",
             "wave:play",
             tr(lang, "restart", "заново"),
+            "default",
+        ));
+        if has_wave_forward(state) {
+            actions.push(button(
+                "wave:forward",
+                "wave:forward",
+                tr(lang, ">l next batch", ">l следующая партия"),
+                "default",
+            ));
+        }
+        actions.push(button(
+            "wave:settings",
+            "wave:settings",
+            tr(lang, "settings", "настройки"),
             "default",
         ));
     } else {
@@ -1316,6 +1906,12 @@ fn wave_panel(request: &Request, state: &Map<String, Value>) -> Value {
             "wave:play",
             tr(lang, "start the wave", "включить волну"),
             "accent",
+        ));
+        actions.push(button(
+            "wave:settings",
+            "wave:settings",
+            tr(lang, "settings", "настройки"),
+            "default",
         ));
     }
 
@@ -1358,6 +1954,223 @@ fn wave_panel(request: &Request, state: &Map<String, Value>) -> Value {
         "wave",
     ));
 
+    vertical(children)
+}
+
+fn has_wave_forward(state: &Map<String, Value>) -> bool {
+    cache(state)
+        .get("waveForward")
+        .and_then(Value::as_array)
+        .map(|items| !items.is_empty())
+        .unwrap_or(false)
+}
+
+/// Station settings: genre stations and a station built from the current track.
+fn wave_settings_panel(request: &Request, state: &Map<String, Value>) -> Value {
+    let lang = request.locale();
+    let current = text_of(state, "wave_station");
+    let mut children = vec![hero(
+        tr(lang, "personal radio", "персональное радио"),
+        tr(lang, "Wave settings", "Настройки волны"),
+        tr(
+            lang,
+            "pick a genre or start a station from a track",
+            "выберите жанр или запустите станцию от трека",
+        ),
+        tr(lang,
+            "A genre station is a normal rotor station: skips, likes and dislikes train it the same way as My Wave. A track station keeps the mood of that track and moves outwards from it.",
+            "Жанровая станция — обычная станция ротора: пропуски, лайки и дизлайки обучают её так же, как «Мою волну». Станция от трека держит настроение трека и постепенно расширяет его."),
+        None,
+        None,
+        vec![
+            button(
+                "back",
+                "back",
+                tr(lang, "l< back to the wave", "l< назад к волне"),
+                "default",
+            ),
+            button(
+                "wave:restart",
+                "wave:restart",
+                tr(lang, "restart my wave", "перезапустить мою волну"),
+                "accent",
+            ),
+        ],
+    )];
+
+    if let Some(snapshot) = media_state(request) {
+        let track = snapshot.get("track").filter(|value| !value.is_null());
+        if let Some(track) = track {
+            if let Some(id) = track.get("id").and_then(Value::as_str) {
+                let title = track.get("title").and_then(Value::as_str).unwrap_or(tr(
+                    lang,
+                    "current track",
+                    "текущий трек",
+                ));
+                let artists = track
+                    .get("artists")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                children.push(panel(
+                    tr(lang, "from a track", "от трека"),
+                    None,
+                    vec![
+                        json!({
+                            "type": "text",
+                            "size": "sm",
+                            "value": format!("{title} — {artists}"),
+                        }),
+                        button(
+                            "wave:from-track",
+                            &format!("wave:track:{id}"),
+                            tr(
+                                lang,
+                                "start a station from this track",
+                                "запустить станцию от этого трека",
+                            ),
+                            "accent",
+                        ),
+                    ],
+                ));
+            }
+        }
+    }
+
+    let genres: Vec<Value> = GENRES
+        .iter()
+        .map(|(station, en, ru)| {
+            button(
+                &format!("wave:genre:{station}"),
+                &format!("wave:station:{station}"),
+                tr(lang, en, ru),
+                if current == *station {
+                    "accent"
+                } else {
+                    "default"
+                },
+            )
+        })
+        .collect();
+    children.push(section_title(tr(
+        lang,
+        "genre stations",
+        "станции по жанрам",
+    )));
+    children.push(json!({ "type": "grid", "columns": 3, "children": genres }));
+    children.push(json!({
+        "type": "text",
+        "size": "sm",
+        "tone": "muted",
+        "value": tr(lang,
+            "The station id is shown in the player as a wave badge. Switching a station replaces the current queue; the listening history is kept.",
+            "Идентификатор станции виден в плеере как значок волны. Смена станции заменяет очередь, история прослушиваний сохраняется."),
+    }));
+
+    vertical(children)
+}
+
+/// Listening history kept by the shared player, newest first.
+fn history_panel(request: &Request, state: &Map<String, Value>) -> Value {
+    let lang = request.locale();
+    let entries = cache(state)
+        .get("history")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    if entries.is_empty() {
+        return vertical(vec![
+            hero(
+                tr(lang, "listening history", "история прослушиваний"),
+                tr(lang, "Nothing played yet", "Пока ничего не играло"),
+                tr(
+                    lang,
+                    "the shared player writes every started track here",
+                    "общий плеер записывает сюда каждый запущенный трек",
+                ),
+                "",
+                None,
+                None,
+                vec![button(
+                    "wave:play",
+                    "wave:play",
+                    tr(lang, "start the wave", "включить волну"),
+                    "accent",
+                )],
+            ),
+            json!({
+                "type": "text",
+                "size": "sm",
+                "tone": "muted",
+                "value": tr(lang,
+                    "History is kept by the hub, not by the module, so it survives a module restart and stays available after a crash.",
+                    "Историю хранит хаб, а не модуль: она переживает перезапуск модуля и остаётся доступной после сбоя."),
+            }),
+        ]);
+    }
+
+    let now = now_playing(request);
+    let liked = |id: &str| is_liked(state, id);
+    let mut children = vec![hero(
+        tr(lang, "listening history", "история прослушиваний"),
+        tr(lang, "Recently played", "Недавно играли"),
+        &format!("{} {}", entries.len(), tr(lang, "entries", "записей")),
+        tr(
+            lang,
+            "Newest first. The time is shown in the local time of this computer.",
+            "Сначала новые. Время показано по часовому поясу этого компьютера.",
+        ),
+        None,
+        None,
+        vec![
+            button(
+                "history:play",
+                &format!(
+                    "play:history:{}",
+                    entries
+                        .first()
+                        .and_then(|entry| entry.get("track"))
+                        .and_then(|track| track.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                ),
+                tr(lang, "play the last track", "играть последний трек"),
+                "accent",
+            ),
+            button(
+                "tab:wave",
+                "tab:wave",
+                tr(lang, "open the wave", "открыть волну"),
+                "default",
+            ),
+        ],
+    )];
+
+    let rows: Vec<Value> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let track = entry.get("track")?;
+            let mut row = track_row(track, &liked, now.as_deref(), "history", "history", index);
+            if let Some(object) = row.as_object_mut() {
+                if let Some(played_at) = entry.get("playedAt").and_then(Value::as_i64) {
+                    object.insert("playedAt".to_string(), json!(played_at));
+                }
+                if let Some(station) = entry.get("station").and_then(Value::as_str) {
+                    object.insert("station".to_string(), json!(station));
+                }
+            }
+            Some(row)
+        })
+        .collect();
+    children.push(track_block_rows(rows));
     vertical(children)
 }
 
@@ -1743,10 +2556,12 @@ fn liked_panel(request: &Request, state: &Map<String, Value>) -> Value {
         .and_then(|track| track.get("id"))
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let loaded = tracks.len();
+    let total = total.max(loaded as u64);
     let mut children = vec![hero(
         tr(lang, "library", "коллекция"),
         tr(lang, "liked tracks", "мне нравится"),
-        &format!("{} {}", tracks.len(), tr(lang, "tracks", "треков")),
+        &format!("{} {} / {}", tr(lang, "showing", "показано"), loaded, total),
         "",
         None,
         None,
@@ -1767,7 +2582,7 @@ fn liked_panel(request: &Request, state: &Map<String, Value>) -> Value {
         "liked",
         "liked",
     ));
-    if total as usize > tracks.len() {
+    if total as usize > loaded {
         children.push(json!({
             "type": "text",
             "size": "sm",
@@ -1775,10 +2590,16 @@ fn liked_panel(request: &Request, state: &Map<String, Value>) -> Value {
             "value": format!(
                 "{} {} / {}",
                 tr(lang, "showing", "показано"),
-                tracks.len(),
+                loaded,
                 total
             ),
         }));
+        children.push(horizontal(vec![button(
+            "liked:more",
+            "liked:more",
+            tr(lang, "show more", "показать ещё"),
+            "default",
+        )]));
     }
     vertical(children)
 }
@@ -1953,6 +2774,10 @@ fn track_block(
     )
 }
 
+fn track_block_rows(rows: Vec<Value>) -> Value {
+    vertical(rows)
+}
+
 fn track_row(
     track: &Value,
     liked: &dyn Fn(&str) -> bool,
@@ -1995,6 +2820,7 @@ fn track_row(
         "unavailable": !available,
         "playAction": format!("play:{source}:{id}"),
         "likeAction": format!("like:{id}:{}", if is_liked { 0 } else { 1 }),
+        "waveAction": format!("wave:track:{id}"),
     })
 }
 

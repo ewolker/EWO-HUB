@@ -1,10 +1,14 @@
-import { useEffect } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 
+import { CommandPalette } from "./components/CommandPalette";
+import { RightDock } from "./components/RightDock";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 import { PlayerBar } from "./components/PlayerBar";
 import { Toast } from "./components/Toast";
 import { I18nProvider } from "./i18n";
+import { hub } from "./lib/ipc";
+import { rgba } from "./lib/color";
 import { HomePage } from "./pages/HomePage";
 import { ModulePage } from "./pages/ModulePage";
 import { ModulesPage } from "./pages/ModulesPage";
@@ -12,49 +16,242 @@ import { SettingsPage } from "./pages/SettingsPage";
 import { StorePage } from "./pages/StorePage";
 import { AppProvider, useHub } from "./state/app-state";
 
-function Shell() {
-  const { route, navigate, settings, info } = useHub();
+const PAGES = ["home", "modules", "store", "settings"] as const;
 
-  // Theme and motion preferences are applied to the document root.
+function isTyping(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
+function Shell() {
+  const {
+    route,
+    media,
+    navigate,
+    settings,
+    info,
+    ui,
+    overlay,
+    setOverlay,
+    setSidebarCollapsed,
+    setDockOpen,
+    setDockTab,
+    playbackPosition,
+    volume,
+    setVolume,
+    seek,
+    controlMedia,
+  } = useHub();
+  const [wallpaperUrl, setWallpaperUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    const name = settings?.ui?.wallpaper ?? "";
+    if (!name) {
+      setWallpaperUrl(null);
+      document.documentElement.dataset.wallpaper = "off";
+      return;
+    }
+    let cancelled = false;
+    void hub
+      .readWallpaper(name)
+      .then((result) => {
+        if (cancelled) return;
+        setWallpaperUrl(result ? `data:${result[0]};base64,${result[1]}` : null);
+        document.documentElement.dataset.wallpaper = result ? "on" : "off";
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setWallpaperUrl(null);
+        document.documentElement.dataset.wallpaper = "off";
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [settings?.ui?.wallpaper]);
+
+  // Theme tokens live in their own stylesheet. The accent stays a separate
+  // setting, so a theme cannot silently override the user's colour choice.
   useEffect(() => {
     const root = document.documentElement;
-    root.dataset.accent = settings?.accent ?? "green";
-    root.dataset.motion = settings?.reducedMotion ? "reduced" : "full";
-    root.style.setProperty("--fs", `${(13 * (settings?.fontScale ?? 1)).toFixed(2)}px`);
-  }, [settings]);
+    const theme = settings?.theme ?? "terminal";
+    let cancelled = false;
 
-  // Keyboard navigation: Ctrl+1..4 switches pages, Escape returns home.
+    let themeStyle = document.getElementById("hub-theme-tokens") as HTMLStyleElement | null;
+    if (!themeStyle) {
+      themeStyle = document.createElement("style");
+      themeStyle.id = "hub-theme-tokens";
+      document.head.appendChild(themeStyle);
+    }
+
+    themeStyle.textContent = "";
+    root.dataset.theme = theme.startsWith("custom:") ? "terminal" : theme;
+    if (!theme.startsWith("custom:")) return;
+
+    const id = theme.slice("custom:".length);
+    void hub
+      .readCustomTheme(id)
+      .then((custom) => {
+        if (cancelled) return;
+        root.dataset.theme = custom.base;
+        const declarations = Object.entries(custom.tokens)
+          .filter(([key]) => !key.startsWith("--accent"))
+          .map(([key, value]) => `${key}:${value}`)
+          .join(";");
+        // `:root:root` outranks the `html[data-theme]` blocks, so a custom
+        // theme really replaces the base palette instead of being ignored.
+        themeStyle.textContent = declarations ? `:root:root{${declarations}}` : "";
+      })
+      .catch(() => {
+        if (cancelled) return;
+        root.dataset.theme = "terminal";
+        themeStyle.textContent = "";
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [settings?.theme]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    const accent = settings?.accent ?? "green";
+    root.dataset.accent = accent;
+    if (accent === "custom") {
+      const hex = settings?.customAccent ?? "#35d17f";
+      root.style.setProperty("--accent", hex);
+      root.style.setProperty("--accent-soft", rgba(hex, 0.14));
+      root.style.setProperty("--accent-line", rgba(hex, 0.34));
+      root.style.setProperty("--accent-dim", rgba(hex, 0.5));
+    } else {
+      ["--accent", "--accent-soft", "--accent-line", "--accent-dim"].forEach((key) =>
+        root.style.removeProperty(key),
+      );
+    }
+  }, [settings?.accent, settings?.customAccent]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.dataset.motion = settings?.reducedMotion ? "reduced" : "full";
+    root.dataset.density = ui.density;
+    root.style.setProperty("--fs", `${(13 * (settings?.fontScale ?? 1)).toFixed(2)}px`);
+  }, [settings?.reducedMotion, settings?.fontScale, ui.density]);
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (!event.ctrlKey || event.altKey || event.metaKey) return;
-      const pages = [
-        { name: "home" },
-        { name: "modules" },
-        { name: "store" },
-        { name: "settings" },
-      ] as const;
-      const index = Number(event.key) - 1;
-      if (index >= 0 && index < pages.length) {
-        event.preventDefault();
-        navigate(pages[index]);
+      if (event.key === "Escape") {
+        if (overlay === "palette") {
+          event.preventDefault();
+          setOverlay(null);
+        } else if (ui.dockOpen) {
+          event.preventDefault();
+          setDockOpen(false);
+        } else if (route.name !== "home") {
+          event.preventDefault();
+          navigate({ name: "home" });
+        }
+        return;
+      }
+
+      if (event.ctrlKey && !event.altKey && !event.metaKey) {
+        const match = /^Digit([1-4])$/.exec(event.code);
+        if (match) {
+          event.preventDefault();
+          navigate({ name: PAGES[Number(match[1]) - 1] });
+          return;
+        }
+        if (event.code === "KeyK") {
+          event.preventDefault();
+          setOverlay("palette");
+        }
+        return;
+      }
+      if (event.ctrlKey || event.altKey || event.metaKey) return;
+      if (isTyping(event.target)) return;
+      const focusedButton =
+        event.target instanceof HTMLElement &&
+        (event.target.tagName === "BUTTON" || event.target.getAttribute("role") === "button");
+
+      switch (event.code) {
+        case "Space":
+          if (focusedButton) return;
+          event.preventDefault();
+          void controlMedia("toggle");
+          break;
+        case "ArrowLeft":
+          event.preventDefault();
+          seek(media?.track?.id ?? "", playbackPosition - (event.shiftKey ? 30 : 5));
+          break;
+        case "ArrowRight":
+          event.preventDefault();
+          seek(media?.track?.id ?? "", playbackPosition + (event.shiftKey ? 30 : 5));
+          break;
+        case "ArrowUp":
+          event.preventDefault();
+          setVolume(volume + 0.05);
+          break;
+        case "ArrowDown":
+          event.preventDefault();
+          setVolume(volume - 0.05);
+          break;
+        case "KeyL":
+          event.preventDefault();
+          setDockTab("text");
+          break;
+        case "KeyQ":
+          event.preventDefault();
+          setDockTab("queue");
+          break;
+        case "BracketLeft":
+          event.preventDefault();
+          setSidebarCollapsed(!ui.sidebarCollapsed);
+          break;
+        case "Slash":
+          event.preventDefault();
+          setOverlay("palette");
+          break;
+        default:
+          break;
       }
     };
-
-    const onEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") navigate({ name: "home" });
-    };
-
     window.addEventListener("keydown", onKey);
-    window.addEventListener("keydown", onEscape);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("keydown", onEscape);
-    };
-  }, [navigate]);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [
+    overlay,
+    setOverlay,
+    ui.dockOpen,
+    ui.sidebarCollapsed,
+    route.name,
+    navigate,
+    setDockOpen,
+    setDockTab,
+    setSidebarCollapsed,
+    playbackPosition,
+    volume,
+    setVolume,
+    seek,
+    media?.track?.id,
+    controlMedia,
+  ]);
 
   return (
-    <div className="app">
-      <header className="titlebar">
+    <>
+      {wallpaperUrl ? (
+        <div
+          className="wallpaper-layer"
+          aria-hidden
+          style={
+            {
+              "--wp-image": `url(${wallpaperUrl})`,
+              "--wp-opacity": String(settings?.ui?.wallpaperOpacity ?? 0.18),
+              "--wp-dim": String(settings?.ui?.wallpaperDim ?? 0.35),
+              "--wp-blur": `${settings?.ui?.wallpaperBlur ?? 0}px`,
+            } as CSSProperties
+          }
+        />
+      ) : null}
+      <div className="app">
+        <header className="titlebar">
         <span className="titlebar-mark">[HUB]</span>
         <span className="titlebar-name">EWO HUB</span>
         <span className="titlebar-sep">|</span>
@@ -73,12 +270,15 @@ function Shell() {
           {route.name === "settings" ? <SettingsPage /> : null}
           {route.name === "module" ? <ModulePage id={route.id} /> : null}
         </main>
+        <RightDock />
       </div>
 
       <PlayerBar />
+      <CommandPalette />
       <StatusBar />
       <Toast />
-    </div>
+      </div>
+    </>
   );
 }
 

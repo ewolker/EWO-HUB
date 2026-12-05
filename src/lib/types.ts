@@ -14,10 +14,26 @@ export interface AppInfo {
   accent: string;
 }
 
+export interface UiSettings {
+  sidebarWidth: number;
+  sidebarCollapsed: boolean;
+  dockWidth: number;
+  dockOpen: boolean;
+  dockTab: "text" | "queue";
+  miniLyrics: boolean;
+  karaokeAutoScroll: boolean;
+  density: "normal" | "compact";
+  wallpaper: string;
+  wallpaperOpacity: number;
+  wallpaperDim: number;
+  wallpaperBlur: number;
+}
+
 export interface Settings {
   locale: string;
   theme: string;
   accent: string;
+  customAccent: string;
   startupPage: string;
   reducedMotion: boolean;
   fontScale: number;
@@ -25,6 +41,19 @@ export interface Settings {
   logLevel: string;
   maxLogEntries: number;
   showInternalLogs: boolean;
+  ui?: UiSettings;
+}
+
+export interface ThemeMeta {
+  id: string;
+  name: string;
+  base: string;
+}
+
+export interface CustomTheme {
+  name: string;
+  base: string;
+  tokens: Record<string, string>;
 }
 
 export interface PermissionSpec {
@@ -138,9 +167,65 @@ export interface MediaTrack {
   id: string;
   title: string;
   artists: string[];
+  /** Identifiers of the artists in the same order as their names. */
+  artistIds?: string[];
   album?: string | null;
+  albumId?: string | null;
   coverUrl?: string | null;
   durationMs?: number | null;
+  /** Mirrors the like state of the account. */
+  liked?: boolean;
+}
+
+export interface TrackLyrics {
+  trackId: string;
+  source: "yandex" | "genius" | "lyricsovh" | null;
+  text: string | null;
+  note: string | null;
+}
+
+export interface TimedWord {
+  text: string;
+  startMs: number;
+  endMs: number;
+}
+
+export interface TimedLine {
+  text: string;
+  startMs: number;
+  endMs: number;
+  words: TimedWord[];
+}
+
+export interface TrackTimedLyrics {
+  trackId: string;
+  source: "betterlyrics" | "lrclib" | "unison" | null;
+  lines: TimedLine[];
+  creditUrl?: string | null;
+  submitterLabel?: string | null;
+  submitterUrl?: string | null;
+}
+
+export interface UiTimedWord {
+  text: string;
+  startMs: number;
+  endMs: number;
+}
+
+export interface UiTimedLine {
+  text: string;
+  startMs: number;
+  endMs?: number;
+  words?: UiTimedWord[];
+}
+
+/** Additive node: a module may hand real time-coded lyrics to the shell dock. */
+export interface UiTimedLyrics extends UiBase {
+  type: "timedLyrics";
+  lines: UiTimedLine[];
+  source?: string | null;
+  sync?: boolean;
+  trackId?: string | null;
 }
 
 export interface MediaState {
@@ -154,6 +239,8 @@ export interface MediaState {
   error: string | null;
   /** Radio station of the session, for example `user:onyourwave`. */
   station?: string | null;
+  shuffle: boolean;
+  repeat: "off" | "all" | "one" | "";
   revision: number;
 }
 
@@ -354,6 +441,12 @@ export interface UiTrack extends UiBase {
   unavailable?: boolean;
   playAction?: string;
   likeAction?: string;
+  /** Starts a radio station based on this track. */
+  waveAction?: string;
+  /** Unix epoch milliseconds of the play, rendered in the local time zone. */
+  playedAt?: number;
+  /** Station the track was played from, if any. */
+  station?: string;
 }
 
 export type UiNode =
@@ -380,4 +473,5 @@ export type UiNode =
   | UiHero
   | UiShelf
   | UiCard
-  | UiTrack;
+  | UiTrack
+  | UiTimedLyrics;

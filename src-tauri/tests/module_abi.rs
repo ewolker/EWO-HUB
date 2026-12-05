@@ -38,7 +38,11 @@ fn host(state_dir: PathBuf) -> ModuleHost {
     let music = Arc::new(
         MusicService::new(state_dir.join("secrets").join("yandex-music.bin")).expect("music"),
     );
-    let media = Arc::new(MediaService::new(bus.clone(), music.clone()));
+    let media = Arc::new(MediaService::new(
+        bus.clone(),
+        music.clone(),
+        state_dir.join("media-history.json"),
+    ));
     let config = Arc::new(ConfigStore::load(&state_dir).expect("config"));
     ModuleHost::new(
         logger,
@@ -100,6 +104,28 @@ fn has_action(node: &Value, action: &str) -> bool {
     node.get("children")
         .and_then(|children| children.as_array())
         .map(|children| children.iter().any(|child| has_action(child, action)))
+        .unwrap_or(false)
+}
+
+/// Finds a tab by the action it dispatches.
+fn has_tab(node: &Value, action: &str) -> bool {
+    if node.get("type").and_then(|t| t.as_str()) == Some("tabs") {
+        let found = node
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .any(|item| item.get("action").and_then(Value::as_str) == Some(action))
+            })
+            .unwrap_or(false);
+        if found {
+            return true;
+        }
+    }
+    node.get("children")
+        .and_then(Value::as_array)
+        .map(|children| children.iter().any(|child| has_tab(child, action)))
         .unwrap_or(false)
 }
 
@@ -271,5 +297,78 @@ fn music_module_offers_the_account_flow() {
     assert!(
         has_action(ui, "auth:start"),
         "without a stored token the module offers to connect an account"
+    );
+}
+
+#[test]
+fn music_liked_view_pages_and_keeps_the_history_tab() {
+    let Some(binary) = music_binary() else {
+        eprintln!("music module is not built, skipping the test");
+        return;
+    };
+
+    let dir = scratch_dir("music-liked-test");
+    std::fs::create_dir_all(dir.join("state")).expect("state dir");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or_default();
+    let ids: Vec<String> = (0..300).map(|index| format!("{index}")).collect();
+    let tracks: Vec<Value> = (0..200)
+        .map(|index| {
+            serde_json::json!({
+                "id": format!("{index}"),
+                "title": format!("Track {index}"),
+                "artists": ["Artist"],
+                "artistIds": ["1"],
+                "albumTitle": "Album",
+                "albumId": "2",
+                "coverUrl": null,
+                "durationMs": 180000,
+                "available": true,
+                "preview": false,
+            })
+        })
+        .collect();
+    let state = serde_json::json!({
+        "connected": true,
+        "login": "tester",
+        "status_checked_at": now,
+        "view": "liked",
+        "liked_total": 300,
+        "cache": {
+            "likedIds": ids,
+            "likedTracks": tracks,
+        },
+    });
+    std::fs::write(
+        dir.join("state").join("yandex.music.json"),
+        state.to_string(),
+    )
+    .expect("seed state");
+
+    let host = host(dir);
+    let mut grants = PermissionSet::new();
+    grants.insert(permissions::STATE_READ);
+    grants.insert(permissions::STATE_WRITE);
+    grants.insert(permissions::MUSIC_YANDEX);
+    grants.insert(permissions::AUDIO_PLAY);
+
+    let response = host
+        .call(
+            "yandex.music",
+            &binary,
+            &grants,
+            &CallRequest::new("describe"),
+        )
+        .expect("the module answers");
+    let ui = response.get("ui").expect("the response carries a view");
+    assert!(
+        has_tab(ui, "tab:history"),
+        "the history tab is part of the header"
+    );
+    assert!(
+        has_action(ui, "liked:more"),
+        "a collection larger than the first page offers a next page"
     );
 }

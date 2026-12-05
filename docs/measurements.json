@@ -1,13 +1,13 @@
-{
-    "executable":  "C:\\Users\\SystemX\\Documents\\project_hub\\src-tauri\\target\\release\\project-hub.exe",
-    "queueIdleMs":  48.9,
-    "coreReadyMs":  369.3,
-    "firstPaintMs":  66.9,
-    "samples":  77,
-    "workingSetMinMb":  15.87,
-    "workingSetAvgMb":  20.97,
-    "workingSetMaxMb":  21.1,
-    "treeProcesses":  7,
-    "treePrivateMb":  183.08,
+﻿{
+    "executable":  "C:\\Users\\SystemX\\Documents\\GitHub\\project-hub\\src-tauri\\target\\release\\project-hub.exe",
+    "queueIdleMs":  47.1,
+    "coreReadyMs":  109,
+    "firstPaintMs":  57.2,
+    "samples":  76,
+    "workingSetMinMb":  15.89,
+    "workingSetAvgMb":  21.47,
+    "workingSetMaxMb":  21.55,
+    "treeProcesses":  8,
+    "treePrivateMb":  392.3,
     "observedSeconds":  21.3
 }

@@ -3,6 +3,7 @@
 //! The player itself lives in the core so playback survives a module switch.
 //! The window only mirrors the state and forwards user commands.
 
+use serde_json::{json, Value};
 use tauri::State;
 
 use crate::core::app::AppContext;
@@ -45,8 +46,121 @@ pub async fn control_media(
                 .await
                 .map_err(|err| AppError::plugin(format!("player task failed: {err}")))
         }
+        "like" => tauri::async_runtime::spawn_blocking(move || media.toggle_like())
+            .await
+            .map_err(|err| AppError::plugin(format!("player task failed: {err}"))),
+        "shuffle" => Ok(media.set_shuffle(!current.shuffle)),
+        "repeat" => Ok(media.cycle_repeat()),
+        "clearQueue" => Ok(media.clear_queue()),
+        other if other.starts_with("jump:") => {
+            let index = parse_index(other, 1, None)?;
+            tauri::async_runtime::spawn_blocking(move || media.jump(index))
+                .await
+                .map_err(|err| AppError::plugin(format!("player task failed: {err}")))
+        }
+        other if other.starts_with("remove:") => {
+            let index = parse_index(other, 1, None)?;
+            tauri::async_runtime::spawn_blocking(move || media.remove_at(index))
+                .await
+                .map_err(|err| AppError::plugin(format!("player task failed: {err}")))
+        }
+        other if other.starts_with("move:") => {
+            let parts: Vec<&str> = other.split(':').collect();
+            let from = parts
+                .get(1)
+                .and_then(|value| value.parse::<usize>().ok())
+                .ok_or_else(|| AppError::not_found(format!("invalid player command '{other}'")))?;
+            let to = parse_index(other, 2, None)?;
+            tauri::async_runtime::spawn_blocking(move || media.move_track(from, to))
+                .await
+                .map_err(|err| AppError::plugin(format!("player task failed: {err}")))
+        }
         other => Err(AppError::not_found(format!(
             "unknown player command '{other}'"
         ))),
     }
+}
+
+fn parse_index(action: &str, part: usize, max: Option<usize>) -> AppResult<usize> {
+    let value = action
+        .split(':')
+        .nth(part)
+        .and_then(|item| item.parse::<usize>().ok())
+        .ok_or_else(|| AppError::not_found(format!("invalid player command '{action}'")))?;
+    if max.is_some_and(|limit| value > limit) {
+        return Err(AppError::not_found(format!(
+            "invalid player command '{action}'"
+        )));
+    }
+    Ok(value)
+}
+
+/// Restores a queue snapshot after an undo in the shell.
+#[tauri::command]
+pub async fn restore_queue(
+    context: State<'_, AppContext>,
+    queue: Vec<crate::plugin::services::media::MediaTrack>,
+    index: usize,
+) -> AppResult<MediaState> {
+    let media = context.inner().media.clone();
+    tauri::async_runtime::spawn_blocking(move || media.restore_queue(queue, index))
+        .await
+        .map_err(|err| AppError::plugin(format!("player task failed: {err}")))
+}
+
+/// Fetches lyrics for the track that is playing in the shared player.
+///
+/// The text is read by the core so the module sandbox and the window never
+/// receive the account token. Yandex is tried first; the service falls back to
+/// Genius when the track has no Yandex lyrics.
+#[tauri::command]
+pub async fn get_track_lyrics(
+    context: State<'_, AppContext>,
+    track_id: String,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    duration_ms: Option<i64>,
+) -> AppResult<Value> {
+    let music = context.inner().music.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        music
+            .lyrics(&json!({
+                "trackId": track_id,
+                "title": title,
+                "artist": artist,
+                "album": album,
+                "durationMs": duration_ms,
+            }))
+            .map_err(|err| AppError::plugin(err.message))
+    })
+    .await
+    .map_err(|err| AppError::plugin(format!("lyrics task failed: {err}")))?
+}
+
+/// Fetches time-coded lyrics for the karaoke mode. The window only receives
+/// the text and its timings, never the account token or the stream URL.
+#[tauri::command]
+pub async fn get_track_timed_lyrics(
+    context: State<'_, AppContext>,
+    track_id: String,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    duration_ms: Option<i64>,
+) -> AppResult<Value> {
+    let music = context.inner().music.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        music
+            .timed_lyrics(&json!({
+                "trackId": track_id,
+                "title": title,
+                "artist": artist,
+                "album": album,
+                "durationMs": duration_ms,
+            }))
+            .map_err(|err| AppError::plugin(err.message))
+    })
+    .await
+    .map_err(|err| AppError::plugin(format!("lyrics task failed: {err}")))?
 }

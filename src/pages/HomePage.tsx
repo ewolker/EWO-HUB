@@ -34,12 +34,16 @@ export function HomePage() {
             <dd>{formatDuration(info?.startupMs ?? 0)}</dd>
             <dt>{t("home.uptime")}</dt>
             <dd>{formatDuration(info?.uptimeMs ?? 0)}</dd>
-            <dt>{t("home.memory")}</dt>
-            <dd>{diagnostics ? formatBytes(diagnostics.rssBytes) : "-"}</dd>
-            <dt>{t("home.sandboxes")}</dt>
-            <dd>{diagnostics ? diagnostics.wasmInstances : "-"}</dd>
-            <dt>{t("home.pluginCalls")}</dt>
-            <dd>{diagnostics ? diagnostics.pluginCalls : "-"}</dd>
+            {diagnostics ? (
+              <>
+                <dt>{t("home.memory")}</dt>
+                <dd>{formatBytes(diagnostics.rssBytes)}</dd>
+                <dt>{t("home.sandboxes")}</dt>
+                <dd>{diagnostics.wasmInstances}</dd>
+                <dt>{t("home.pluginCalls")}</dt>
+                <dd>{diagnostics.pluginCalls}</dd>
+              </>
+            ) : null}
             <dt>{t("home.dataDir")}</dt>
             <dd className="kv-path">{info?.dataDir ?? "-"}</dd>
           </dl>

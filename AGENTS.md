@@ -84,8 +84,11 @@ Rust (в `src-tauri`): `cargo build`, `cargo clippy -- -D warnings`, `cargo test
 Версия API ядра — semver (`1.0.0`). В манифестах модулей `apiVersion` указывается в том же
 формате; значение `"1.0"` не проходит валидацию и модуль не устанавливается.
 
-Тулчейн в этом окружении: `$env:PATH = 'C:\Users\SystemX\Documents\project_hub\.toolchain\rust\bin;' + $env:PATH`
-(`rustup` на этой машине не работает, Rust установлен официальными MSI).
+Тулчейн в этом окружении: `$env:PATH = 'C:\Users\SystemX\.cargo\bin;' + $env:PATH` —
+`rustup` установлен и работает (`rustup 1.29.3`, активный `rustc 1.100.1`), но его каталога
+нет в `PATH` по умолчанию. Рядом есть MSI-установка
+(`C:\Users\SystemX\Documents\project_hub\.toolchain\rust\bin`) с теми же версиями
+`cargo 1.100.1` и `rustc 1.100.1`.
 
 Скрипты — PowerShell 5.1: `$env:VAR`, `Join-Path`, без `&&`, без `mkdir -p`,
 `python`, а не `python3`.

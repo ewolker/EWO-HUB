@@ -1,6 +1,6 @@
 [package]
 name = "project-hub"
-version = "0.1.0"
+version = "0.2.0"
 description = "Project Hub - modular desktop application hub"
 edition = "2021"
 rust-version = "1.82"
@@ -27,6 +27,8 @@ semver = "1"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 reqwest = { version = "0.12", features = ["blocking", "json"] }
 md-5 = "0.10"
+sha2 = "0.10"
+base64 = "0.22"
 wasmtime = { version = "51", default-features = false, features = [
     "cranelift",
     "runtime",

@@ -22,7 +22,7 @@ fn package_path() -> Option<PathBuf> {
         .join("..")
         .join("artifacts")
         .join("modules")
-        .join("yandex.music-0.1.0.ehub");
+        .join("yandex.music-0.2.4.ehub");
     path.is_file().then_some(path)
 }
 
@@ -41,7 +41,11 @@ fn manager(root: &Path) -> PluginManager {
     let music = Arc::new(
         MusicService::new(root.join("secrets").join("yandex-music.bin")).expect("music service"),
     );
-    let media = Arc::new(MediaService::new(bus.clone(), music.clone()));
+    let media = Arc::new(MediaService::new(
+        bus.clone(),
+        music.clone(),
+        root.join("media-history.json"),
+    ));
     let config = Arc::new(ConfigStore::load(root).expect("config"));
     PluginManager::headless(
         config,

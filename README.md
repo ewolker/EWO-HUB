@@ -34,8 +34,8 @@
 
 ### Готовый установщик
 
-1. Скачайте [ProjectHub_0.1.0_x64-setup.exe](https://github.com/ewolker/project-hub/raw/main/releases/ProjectHub_0.1.0_x64-setup.exe)
-   — 3,2 МБ. Новые сборки публикуются и в разделе
+1. Скачайте [ProjectHub_0.2.0_x64-setup.exe](https://github.com/ewolker/project-hub/raw/main/releases/ProjectHub_0.2.0_x64-setup.exe)
+   — 3,3 МБ. Новые сборки публикуются и в разделе
    [Releases](https://github.com/ewolker/project-hub/releases).
 2. Запустите установщик. Права администратора не нужны: приложение ставится в
    профиль пользователя.
@@ -123,13 +123,28 @@
 
 ### Настройки
 
-* **Оформление** — акцентный цвет, масштаб шрифта, язык интерфейса, уменьшенные
-  анимации. Применяются сразу.
+* **Оформление** — 6 пресетов акцента и пикер своего цвета (квадрат HSV, оттенок,
+  hex), темы terminal / Windows 11 / liquid glass и пользовательские JSON-темы,
+  масштаб шрифта, язык интерфейса, уменьшенные анимации. Применяются сразу.
 * **Поведение** — страница при запуске, интервал обновления метрик, уровень
   журнала, размер буфера журнала.
+* **Раскладка интерфейса** — мини-строка текста, автопрокрутка караоке,
+  плотность, сброс ширин панелей. Ширина левой панели и дока текста сохраняется
+  в `config.json`.
+* **Обои** — изображение хаба (PNG/JPEG/WebP до 8 МБ), прозрачность, затемнение
+  (до 70%, по умолчанию 35%), размытие (до 12 px) и удаление. Файл хранится
+  в `wallpapers/` каталога данных, в конфиге — только имя
+  `current.<ext>`, прозрачность, затемнение и размытие.
 * **Диагностика** — живое время работы, рабочая память, число модулей и
-  песочниц, вызовы модулей, подписчики событий.
+  песочниц, вызовы модулей, подписчики событий (в статус-баре — по тумблеру
+  внутренних журналов).
 * **Журнал** — последние записи журнала, обновление по кнопке.
+
+Новые поля `config.json`: `customAccent`, `theme` (`terminal`/`win11`/`glass`/
+`custom:<id>`), `ui.wallpaper`, `ui.wallpaperOpacity`, `ui.wallpaperDim`,
+`ui.wallpaperBlur`. Старые конфиги читаются
+без миграции: `theme: "dark"` приводится к `terminal`, отсутствующие поля
+получают значения по умолчанию. Пользовательские темы лежат в `themes/<id>.json`.
 
 ### Яндекс Музыка
 
@@ -160,7 +175,17 @@
 | Клавиши | Действие |
 | --- | --- |
 | `Ctrl+1` … `Ctrl+4` | переключение разделов |
-| `Esc` | вернуться на «Главную» |
+| `Space` | play/pause |
+| `←` / `→` | перемотка на 5 с (`Shift` — на 30 с) |
+| `↑` / `↓` | громкость |
+| `L` | панель текста |
+| `Q` | панель очереди |
+| `[` | свернуть/развернуть левую панель |
+| `Ctrl+K` или `/` | палитра команд |
+| `Esc` | закрыть палитру, затем док, затем вернуться на «Главную» |
+
+Горячие клавиши работают на русской раскладке (используются физические коды клавиш) и не
+перехватываются, пока фокус находится в поле ввода.
 
 ### Где хранятся данные
 
@@ -169,6 +194,8 @@
 | Настройки и список модулей | `%APPDATA%\com.projecthub.desktop\config.json` |
 | Установленные модули | `%APPDATA%\com.projecthub.desktop\plugins\` |
 | Состояние модулей | `%APPDATA%\com.projecthub.desktop\state\` |
+| Пользовательские темы | `%APPDATA%\com.projecthub.desktop\themes\` |
+| Файлы обоев | `%APPDATA%\com.projecthub.desktop\wallpapers\` |
 | Токены (DPAPI) | `%APPDATA%\com.projecthub.desktop\secrets\` |
 | Журнал | `%APPDATA%\com.projecthub.desktop\logs\hub.log` |
 | Кэш WebView2 | `%LOCALAPPDATA%\com.projecthub.desktop\EBWebView\` |
@@ -223,7 +250,7 @@ npm run build               # модуль + frontend + tauri build (NSIS)
 
 ```powershell
 npm run plugin:build:music     # plugins/yandex-music/bin/yandex-music.wasm
-npm run plugin:package:music   # artifacts/modules/yandex.music-0.1.0.ehub
+npm run plugin:package:music   # artifacts/modules/yandex.music-0.2.4.ehub
 ```
 
 Пакет `.ehub` устанавливается в разделе **Модули** → «установить пакет .ehub...».

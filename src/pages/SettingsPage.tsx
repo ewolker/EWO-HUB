@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
 
+import { NumberField, Select, Slider, Toggle } from "../components/controls";
+import { ColorPicker, PRESET_HEX } from "../components/ColorPicker";
 import { LocaleSwitch } from "../components/LocaleSwitch";
 import { Panel } from "../components/Panel";
 import { useI18n } from "../i18n";
 import type { StringKey } from "../i18n/strings";
 import { formatBytes, formatDuration, formatTime } from "../lib/format";
 import { hub } from "../lib/ipc";
-import type { LogEntry, Settings } from "../lib/types";
+import type { LogEntry, Settings, ThemeMeta } from "../lib/types";
 import { errorMessage, useHub } from "../state/app-state";
 
-const ACCENTS = ["green", "cyan", "amber", "violet"];
 const LOG_LEVELS = ["error", "warn", "info", "debug", "trace"];
 const PAGES: Array<[string, StringKey]> = [
   ["home", "nav.home"],
@@ -17,25 +19,85 @@ const PAGES: Array<[string, StringKey]> = [
   ["store", "nav.store"],
   ["settings", "nav.settings"],
 ];
-export function SettingsPage() {
-  const { settings, diagnostics, saveSettings, notify } = useHub();
-  const { t } = useI18n();
-  const [draft, setDraft] = useState<Settings | null>(settings);
-  const [logs, setLogs] = useState<LogEntry[]>([]);
+const BUILTIN_THEMES: Array<{ id: string; label: StringKey; note: StringKey }> = [
+  { id: "terminal", label: "settings.themeTerminal", note: "settings.themeTerminalNote" },
+  { id: "win11", label: "settings.themeWin11", note: "settings.themeWin11Note" },
+  { id: "glass", label: "settings.themeGlass", note: "settings.themeGlassNote" },
+];
 
-  useEffect(() => {
-    setDraft(settings);
-  }, [settings]);
+export function SettingsPage() {
+  const { settings, diagnostics, info, patchSettings, notify, ui, updateUi } = useHub();
+  const { t } = useI18n();
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [themes, setThemes] = useState<ThemeMeta[]>([]);
+  const [wallpaperPreview, setWallpaperPreview] = useState<string | null>(null);
+
+  // The page renders straight from the provider state: `patchSettings` applies
+  // changes synchronously and merges into the freshest settings.
+  const draft = settings;
 
   const update = useCallback(
-    (patch: Partial<Settings>) => {
-      if (!draft) return;
-      const next = { ...draft, ...patch };
-      setDraft(next);
-      void saveSettings(next);
-    },
-    [draft, saveSettings],
+    (patch: Partial<Settings>) => patchSettings(patch),
+    [patchSettings],
   );
+
+  const loadThemes = useCallback(async () => {
+    try {
+      setThemes(await hub.listCustomThemes());
+    } catch (err) {
+      notify(errorMessage(err));
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    void loadThemes();
+  }, [loadThemes]);
+
+  useEffect(() => {
+    const name = settings?.ui?.wallpaper ?? "";
+    if (!name) {
+      setWallpaperPreview(null);
+      return;
+    }
+    let cancelled = false;
+    void hub
+      .readWallpaper(name)
+      .then((result) => {
+        if (cancelled) return;
+        setWallpaperPreview(result ? `data:${result[0]};base64,${result[1]}` : null);
+      })
+      .catch(() => {
+        if (!cancelled) setWallpaperPreview(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [settings?.ui?.wallpaper]);
+
+  const chooseWallpaper = async () => {
+    try {
+      const selected = await open({
+        multiple: false,
+        filters: [{ name: t("settings.wallpaperFile"), extensions: ["png", "jpg", "jpeg", "webp"] }],
+      });
+      if (typeof selected !== "string") return;
+      const name = await hub.importWallpaper(selected);
+      updateUi({ wallpaper: name });
+      notify(t("settings.wallpaperImported", { name }));
+    } catch (err) {
+      notify(t("settings.wallpaperError", { message: errorMessage(err) }));
+    }
+  };
+
+  const removeWallpaper = async () => {
+    try {
+      await hub.deleteWallpaper();
+      updateUi({ wallpaper: "" });
+      notify(null);
+    } catch (err) {
+      notify(t("settings.wallpaperError", { message: errorMessage(err) }));
+    }
+  };
 
   const reloadLogs = useCallback(async () => {
     try {
@@ -60,6 +122,44 @@ export function SettingsPage() {
     );
   }
 
+  const levelOptions = LOG_LEVELS.map((value) => ({ value, label: value }));
+  const pageOptions = PAGES.map(([value, label]) => ({ value, label: t(label) }));
+  const densityOptions = [
+    { value: "normal", label: t("settings.densityNormal") },
+    { value: "compact", label: t("settings.densityCompact") },
+  ];
+  const accentHex = draft.accent === "custom" ? draft.customAccent : PRESET_HEX[draft.accent] ?? "#35d17f";
+
+  const baseLabel = (base: string) =>
+    t(BUILTIN_THEMES.find((item) => item.id === base)?.label ?? "settings.themeTerminal");
+
+  const importThemeFile = async () => {
+    try {
+      const selected = await open({
+        multiple: false,
+        filters: [{ name: t("settings.themeCustom"), extensions: ["json"] }],
+      });
+      if (typeof selected !== "string") return;
+      const id = await hub.importTheme(selected);
+      await loadThemes();
+      update({ theme: `custom:${id}` });
+      notify(t("settings.themeImported", { name: id }));
+    } catch (err) {
+      notify(t("settings.themeError", { message: errorMessage(err) }));
+    }
+  };
+
+  const deleteTheme = async (id: string) => {
+    try {
+      await hub.deleteCustomTheme(id);
+      if (draft.theme === `custom:${id}`) update({ theme: "terminal" });
+      await loadThemes();
+      notify(null);
+    } catch (err) {
+      notify(t("settings.themeError", { message: errorMessage(err) }));
+    }
+  };
+
   return (
     <div className="page">
       <div className="page-head">
@@ -69,112 +169,230 @@ export function SettingsPage() {
         </div>
       </div>
 
-      <div className="grid-2">
-        <Panel title={t("settings.appearance")}>
-          <div className="row">
-            <label className="grow">
-              <div className="faint mono-sm">{t("settings.accent")}</div>
-              <select
-                className="select"
-                value={draft.accent}
-                onChange={(event) => update({ accent: event.target.value })}
-              >
-                {ACCENTS.map((accent) => (
-                  <option key={accent} value={accent}>
-                    {accent}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="grow">
-              <div className="faint mono-sm">
-                {t("settings.fontScale", { value: draft.fontScale.toFixed(2) })}
-              </div>
-              <input
-                type="range"
-                min={0.8}
-                max={1.6}
-                step={0.05}
-                value={draft.fontScale}
-                onChange={(event) => update({ fontScale: Number(event.target.value) })}
+      <div className="settings-grid">
+        <Panel title={t("settings.appearance")} className="panel-wide">
+          <div className="srow srow-top">
+            <span className="srow-label faint mono-sm">{t("settings.accent")}</span>
+            <div className="srow-ctl">
+              <ColorPicker
+                accent={draft.accent}
+                hex={accentHex}
+                onAccent={(name) => update({ accent: name })}
+                onHex={(hex) => update({ accent: "custom", customAccent: hex })}
               />
-            </label>
+            </div>
           </div>
 
-          <div className="row">
-            <span className="faint mono-sm grow">{t("settings.language")}</span>
-            <LocaleSwitch />
+          <div className="srow srow-stack">
+            <span className="srow-label faint mono-sm">{t("settings.theme")}</span>
+            <div className="theme-grid" role="radiogroup" aria-label={t("settings.theme")}>
+              {BUILTIN_THEMES.map((theme) => {
+                const active = draft.theme === theme.id;
+                return (
+                  <button
+                    key={theme.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    className={"theme-card" + (active ? " active" : "")}
+                    onClick={() => update({ theme: theme.id })}
+                  >
+                    {active ? <span className="theme-card-badge" aria-hidden>✓</span> : null}
+                    <span className="theme-preview" data-preview={theme.id}>
+                      <span className="theme-preview-bar" />
+                      <span className="theme-preview-side" />
+                      <span className="theme-preview-panel" />
+                      <span className="theme-preview-accent" style={{ background: accentHex }} />
+                    </span>
+                    <span className="theme-card-text">
+                      <span className="theme-card-name">{t(theme.label)}</span>
+                      <span className="theme-card-note faint">{t(theme.note)}</span>
+                    </span>
+                  </button>
+                );
+              })}
+              {themes.map((theme) => {
+                const id = `custom:${theme.id}`;
+                const active = draft.theme === id;
+                return (
+                  <div key={id} className="theme-card-wrap">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      className={"theme-card" + (active ? " active" : "")}
+                      onClick={() => update({ theme: id })}
+                    >
+                      {active ? <span className="theme-card-badge" aria-hidden>✓</span> : null}
+                      <span className="theme-preview" data-preview={theme.base}>
+                        <span className="theme-preview-bar" />
+                        <span className="theme-preview-side" />
+                        <span className="theme-preview-panel" />
+                        <span className="theme-preview-accent" style={{ background: accentHex }} />
+                      </span>
+                      <span className="theme-card-text">
+                        <span className="theme-card-name" title={theme.name}>{theme.name}</span>
+                        <span className="theme-card-note faint">{baseLabel(theme.base)}</span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="theme-card-del"
+                      title={`${t("settings.deleteTheme")}: ${theme.name}`}
+                      aria-label={`${t("settings.deleteTheme")}: ${theme.name}`}
+                      onClick={() => void deleteTheme(theme.id)}
+                    >
+                      x
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
           </div>
 
-          <div className="row">
-            <button
-              type="button"
-              className={`switch ${draft.reducedMotion ? "on" : ""}`}
-              onClick={() => update({ reducedMotion: !draft.reducedMotion })}
-              aria-label={t("settings.reduceAnimations")}
-            />
-            <span className="mono-sm">{t("settings.reduceAnimations")}</span>
+          <div className="srow">
+            <span className="srow-label faint mono-sm">{t("settings.themeCustom")}</span>
+            <div className="srow-ctl">
+              {themes.length === 0 ? (
+                <span className="faint mono-sm">{t("settings.noCustomThemes")}</span>
+              ) : null}
+              <button type="button" className="btn btn-sm" onClick={importThemeFile}>
+                {t("settings.importTheme")}
+              </button>
+            </div>
+          </div>
+
+          <div className="srow">
+            <span className="srow-label faint mono-sm">
+              {t("settings.fontScale", { value: draft.fontScale.toFixed(2) })}
+            </span>
+            <div className="srow-ctl">
+              <Slider className="ctl-range" value={draft.fontScale} min={0.8} max={1.6} step={0.05}
+                onChange={(value) => update({ fontScale: value })} />
+            </div>
+          </div>
+          <div className="srow">
+            <span className="srow-label faint mono-sm">{t("settings.language")}</span>
+            <div className="srow-ctl"><LocaleSwitch /></div>
+          </div>
+          <div className="srow">
+            <span className="srow-label faint mono-sm">{t("settings.reduceAnimations")}</span>
+            <div className="srow-ctl">
+              <Toggle checked={draft.reducedMotion} label={t("settings.reduceAnimations")}
+                onChange={(value) => update({ reducedMotion: value })} />
+            </div>
+          </div>
+        </Panel>
+
+        <Panel title={t("settings.wallpapers")} note={ui.wallpaper || t("settings.wallpaperNone")}>
+          <div className="wallpaper-block">
+            <div
+              className={"wallpaper-shot" + (wallpaperPreview ? "" : " empty")}
+              style={wallpaperPreview ? { backgroundImage: `url(${wallpaperPreview})` } : undefined}
+            >
+              {wallpaperPreview ? null : (
+                <span className="wallpaper-shot-empty">{t("settings.wallpaperEmpty")}</span>
+              )}
+            </div>
+            <div className="wallpaper-actions">
+              <button type="button" className="btn btn-sm btn-accent" onClick={chooseWallpaper}>
+                {t("settings.selectWallpaper")}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={!ui.wallpaper}
+                onClick={removeWallpaper}
+              >
+                {t("settings.removeWallpaper")}
+              </button>
+              <span className="faint mono-sm wallpaper-hint">{t("settings.wallpaperHint")}</span>
+            </div>
+          </div>
+          <div className="srow">
+            <span className="srow-label faint mono-sm">{t("settings.wallpaperOpacity")}</span>
+            <div className="srow-ctl">
+              <Slider className="ctl-range" value={ui.wallpaperOpacity} min={0.05} max={0.8} step={0.01}
+                onChange={(value) => updateUi({ wallpaperOpacity: value })} />
+              <span className="ctl-value mono-sm">{Math.round(ui.wallpaperOpacity * 100)}%</span>
+            </div>
+          </div>
+          <div className="srow">
+            <span className="srow-label faint mono-sm">{t("settings.wallpaperDim")}</span>
+            <div className="srow-ctl">
+              <Slider className="ctl-range" value={ui.wallpaperDim} min={0} max={0.7} step={0.01}
+                onChange={(value) => updateUi({ wallpaperDim: value })} />
+              <span className="ctl-value mono-sm">{Math.round(ui.wallpaperDim * 100)}%</span>
+            </div>
+          </div>
+          <div className="srow">
+            <span className="srow-label faint mono-sm">{t("settings.wallpaperBlur")}</span>
+            <div className="srow-ctl">
+              <Slider className="ctl-range" value={ui.wallpaperBlur} min={0} max={12} step={1}
+                onChange={(value) => updateUi({ wallpaperBlur: value })} />
+              <span className="ctl-value mono-sm">{Math.round(ui.wallpaperBlur)}{t("settings.px")}</span>
+            </div>
+          </div>
+        </Panel>
+
+        <Panel title={t("settings.layout")}>
+          <div className="srow">
+            <span className="srow-label faint mono-sm">{t("settings.miniLyrics")}</span>
+            <div className="srow-ctl">
+              <Toggle checked={ui.miniLyrics} label={t("settings.miniLyrics")}
+                onChange={(value) => updateUi({ miniLyrics: value })} />
+            </div>
+          </div>
+          <div className="srow">
+            <span className="srow-label faint mono-sm">{t("settings.karaokeAutoScroll")}</span>
+            <div className="srow-ctl">
+              <Toggle checked={ui.karaokeAutoScroll} label={t("settings.karaokeAutoScroll")}
+                onChange={(value) => updateUi({ karaokeAutoScroll: value })} />
+            </div>
+          </div>
+          <div className="srow">
+            <span className="srow-label faint mono-sm">{t("settings.density")}</span>
+            <div className="srow-ctl">
+              <Select className="ctl-select" value={ui.density} options={densityOptions}
+                onChange={(value) => updateUi({ density: value as "normal" | "compact" })} />
+            </div>
+          </div>
+          <div className="srow">
+            <span className="srow-label faint mono-sm">{t("settings.resetPanels")}</span>
+            <div className="srow-ctl">
+              <button type="button" className="btn btn-sm"
+                onClick={() => updateUi({ sidebarWidth: 260, dockWidth: 380 })}>
+                {t("settings.resetPanels")}
+              </button>
+            </div>
           </div>
         </Panel>
 
         <Panel title={t("settings.behaviour")}>
-          <label className="row">
-            <span className="faint mono-sm grow">{t("settings.startupPage")}</span>
-            <select
-              className="select"
-              value={draft.startupPage}
-              onChange={(event) => update({ startupPage: event.target.value })}
-            >
-              {PAGES.map(([value, label]) => (
-                <option key={value} value={value}>
-                  {t(label)}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label className="row">
-            <span className="faint mono-sm grow">{t("settings.tickInterval")}</span>
-            <input
-              className="input"
-              type="number"
-              min={250}
-              max={10000}
-              step={250}
-              value={draft.tickIntervalMs}
-              onChange={(event) => update({ tickIntervalMs: Number(event.target.value) })}
-            />
-            <span className="faint mono-sm">{t("settings.ms")}</span>
-          </label>
-
-          <label className="row">
-            <span className="faint mono-sm grow">{t("settings.logLevel")}</span>
-            <select
-              className="select"
-              value={draft.logLevel}
-              onChange={(event) => update({ logLevel: event.target.value })}
-            >
-              {LOG_LEVELS.map((level) => (
-                <option key={level} value={level}>
-                  {level}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label className="row">
-            <span className="faint mono-sm grow">{t("settings.logBuffer")}</span>
-            <input
-              className="input"
-              type="number"
-              min={32}
-              max={4096}
-              step={32}
-              value={draft.maxLogEntries}
-              onChange={(event) => update({ maxLogEntries: Number(event.target.value) })}
-            />
-            <span className="faint mono-sm">{t("settings.entries")}</span>
-          </label>
+          <div className="srow">
+            <span className="srow-label faint mono-sm">{t("settings.startupPage")}</span>
+            <div className="srow-ctl">
+              <Select className="ctl-select" value={draft.startupPage} options={pageOptions}
+                onChange={(value) => update({ startupPage: value })} />
+            </div>
+          </div>
+          <div className="srow">
+            <span className="srow-label faint mono-sm">{t("settings.tickInterval")}</span>
+            <NumberField value={draft.tickIntervalMs} min={250} max={10000}
+              unit={t("settings.ms")} onChange={(value) => update({ tickIntervalMs: value })} />
+          </div>
+          <div className="srow">
+            <span className="srow-label faint mono-sm">{t("settings.logLevel")}</span>
+            <div className="srow-ctl">
+              <Select className="ctl-select" value={draft.logLevel} options={levelOptions}
+                onChange={(value) => update({ logLevel: value })} />
+            </div>
+          </div>
+          <div className="srow">
+            <span className="srow-label faint mono-sm">{t("settings.logBuffer")}</span>
+            <NumberField value={draft.maxLogEntries} min={32} max={4096}
+              unit={t("settings.entries")} onChange={(value) => update({ maxLogEntries: value })} />
+          </div>
         </Panel>
 
         <Panel title={t("settings.diagnostics")} note={t("common.live")}>
@@ -182,15 +400,13 @@ export function SettingsPage() {
             <dt>{t("home.startup")}</dt>
             <dd>{formatDuration(diagnostics?.startupMs ?? 0)}</dd>
             <dt>{t("home.uptime")}</dt>
-            <dd>{formatDuration(diagnostics?.uptimeMs ?? 0)}</dd>
+            <dd>{formatDuration(info?.uptimeMs ?? 0)}</dd>
             <dt>{t("settings.workingSet")}</dt>
             <dd>{formatBytes(diagnostics?.rssBytes ?? 0)}</dd>
             <dt>{t("settings.committed")}</dt>
             <dd>{formatBytes(diagnostics?.virtualBytes ?? 0)}</dd>
             <dt>{t("settings.modules")}</dt>
-            <dd>
-              {diagnostics?.modulesEnabled ?? 0} / {diagnostics?.modulesInstalled ?? 0}
-            </dd>
+            <dd>{diagnostics?.modulesEnabled ?? 0} / {diagnostics?.modulesInstalled ?? 0}</dd>
             <dt>{t("home.sandboxes")}</dt>
             <dd>{diagnostics?.wasmInstances ?? 0}</dd>
             <dt>{t("settings.pluginCalls")}</dt>
@@ -200,11 +416,14 @@ export function SettingsPage() {
           </dl>
         </Panel>
 
-        <Panel title={t("settings.log")} note={t("settings.logEntries", { count: logs.length })}>
-          <div className="row">
-            <button type="button" className="btn btn-sm" onClick={reloadLogs}>
-              {t("settings.refresh")}
-            </button>
+        <Panel title={t("settings.log")} note={t("settings.logEntries", { count: logs.length })} className="panel-wide">
+          <div className="srow">
+            <span className="srow-label faint mono-sm">{t("settings.refresh")}</span>
+            <div className="srow-ctl">
+              <button type="button" className="btn btn-sm" onClick={reloadLogs}>
+                {t("settings.refresh")}
+              </button>
+            </div>
           </div>
           <div className="ui-log">
             {logs.length === 0 ? (
@@ -213,12 +432,9 @@ export function SettingsPage() {
               </div>
             ) : (
               logs.map((entry, index) => (
-                <div
-                  key={index}
-                  className={`ui-log-line level-${entry.level.toLowerCase()}`}
-                >
+                <div key={index} className={`ui-log-line level-${entry.level.toLowerCase()}`}>
                   <span className="ui-log-ts">{formatTime(entry.ts)}</span>
-                  <span className="ui-log-msg">
+                  <span className="ui-log-msg" title={`[${entry.target}] ${entry.message}`}>
                     <span className="faint">[{entry.target}]</span> {entry.message}
                   </span>
                 </div>

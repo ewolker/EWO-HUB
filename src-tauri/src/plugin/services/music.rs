@@ -16,11 +16,13 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine;
 use md5::{Digest, Md5};
 use reqwest::blocking::{Client, Response};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::Sha256;
 
 use crate::core::error::AppResult;
 use crate::plugin::services::secure_store;
@@ -33,10 +35,42 @@ const MUSIC_CLIENT: &str = "YandexMusicDesktopAppWindows/5.95.0";
 /// Name the official clients send as the source of a radio session.
 const WAVE_CLIENT: &str = "YandexMusicDesktopAppWindows";
 const SIGN_SALT: &str = "XGRlBW9FXlekgbPrRHuSiA";
+/// HMAC key of the Android client for the signed lyrics endpoint.
+const LYRICS_SIGN_KEY: &str = "p93jhgh689SBReK6ghtw62";
+/// The lyrics signature is bound to the client that owns the key above.
+const LYRICS_CLIENT: &str = "YandexMusicAndroid/24023621";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Personal radio station of the account ("Моя волна").
 const WAVE_STATION: &str = "user:onyourwave";
 const MAX_WAVE_TRACKS: usize = 20;
+const BETTER_LYRICS_BASE: &str = "https://api.betterlyrics.org";
+const LRCLIB_BASE: &str = "https://lrclib.net";
+/// Community-synced lyrics with required attribution.
+const UNISON_BASE: &str = "https://unison.betterlyrics.org";
+/// LRCLIB asks clients to identify themselves instead of using a generic agent.
+const LYRICS_USER_AGENT: &str = "EWO HUB/1.0 (https://github.com/ewolker/EWO-HUB)";
+/// Below this match confidence a timed text may belong to another recording.
+const MIN_SYNC_SCORE: f64 = 0.6;
+
+/// One word of a time-synced lyric, with timings supplied by the source.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimedWord {
+    pub text: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
+/// One line of a time-synced lyric. `words` is empty for line-only timing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimedLine {
+    pub text: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    #[serde(default)]
+    pub words: Vec<TimedWord>,
+}
 
 /// OAuth client id, overridable by the environment for local builds.
 fn client_id() -> String {
@@ -113,6 +147,8 @@ pub struct MusicTrack {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     pub artists: Vec<String>,
+    /// Identifiers of the artists, used to open an artist page from the player.
+    pub artist_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub album_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -201,9 +237,13 @@ impl MusicService {
             "album" => self.album(args),
             "artist" => self.artist(args),
             "liked" => self.liked(),
+            "likedIds" => self.liked_ids().map(|ids| json!({ "ids": ids })),
+            "tracks" => self.tracks_op(args),
             "playlists" => self.playlists(),
             "playlist" => self.playlist(args),
             "like" => self.like(args),
+            "lyrics" => self.lyrics(args),
+            "timedLyrics" => self.timed_lyrics(args),
             "wave" => self.wave(args),
             "waveFeedback" => self.wave_feedback_op(args),
             other => Err(ServiceError::unsupported(format!(
@@ -731,6 +771,25 @@ impl MusicService {
 
     fn liked(&self) -> Result<Value, ServiceError> {
         let uid = self.current_uid()?;
+        let ids = self.liked_short_ids(&uid)?;
+        // The host answers through a fixed size buffer, so only the first page
+        // of the library is hydrated with full metadata.
+        let slice = &ids[..ids.len().min(200)];
+        let tracks = self.tracks_by_ids(slice)?;
+        Ok(json!({ "uid": uid, "tracks": tracks, "ids": ids }))
+    }
+
+    /// Returns every liked track identifier, newest first.
+    ///
+    /// The shared player needs the whole set to keep the like button of the
+    /// player bar in step with the account, while the catalog view hydrates
+    /// only the page it is about to show.
+    pub fn liked_ids(&self) -> Result<Vec<String>, ServiceError> {
+        let uid = self.current_uid()?;
+        self.liked_short_ids(&uid)
+    }
+
+    fn liked_short_ids(&self, uid: &str) -> Result<Vec<String>, ServiceError> {
         let likes = self.api_get_auth(&format!("/users/{uid}/likes/tracks"), &[])?;
         let library = likes.get("library").unwrap_or(&likes);
         let shorts = library
@@ -738,15 +797,32 @@ impl MusicService {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let ids: Vec<String> = shorts
+        Ok(shorts
             .iter()
             .filter_map(|short| id_value(short, "id").or_else(|| id_value(short, "trackId")))
-            .collect();
-        // The host answers through a fixed size buffer, so only the first page
-        // of the library is hydrated with full metadata.
-        let slice = &ids[..ids.len().min(200)];
-        let tracks = self.tracks_by_ids(slice)?;
-        Ok(json!({ "uid": uid, "tracks": tracks, "ids": ids }))
+            .collect())
+    }
+
+    /// Hydrates a caller supplied page of track identifiers.
+    fn tracks_op(&self, args: &Value) -> Result<Value, ServiceError> {
+        let ids: Vec<String> = args
+            .get("ids")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|id| valid_id(id))
+                    .take(200)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return Ok(json!({ "tracks": [] }));
+        }
+        let tracks = self.tracks_by_ids(&ids)?;
+        Ok(json!({ "tracks": tracks }))
     }
 
     /// Loads full track metadata for a list of identifiers.
@@ -847,6 +923,610 @@ impl MusicService {
             &[("track-ids", track_id)],
         )?;
         Ok(json!({ "liked": liked }))
+    }
+
+    /// Changes the liked state of one track. Used by the shared player, which
+    /// owns the like button of the window but not the account protocol.
+    pub fn set_like(&self, track_id: &str, liked: bool) -> Result<(), ServiceError> {
+        self.like(&json!({ "trackId": track_id, "liked": liked }))
+            .map(|_| ())
+    }
+
+    /// Returns lyrics for a track.
+    ///
+    /// Yandex is tried first, because it is the only source that covers the
+    /// Russian catalog well and it is tied to the track id, not to a name.
+    /// Generic indexes are used only when the track is an unambiguous original:
+    /// a remix, live version or cover would otherwise get someone else's text.
+    /// A missing text is a normal answer, not a broken player.
+    pub fn lyrics(&self, args: &Value) -> Result<Value, ServiceError> {
+        let track_id = require_id(args, "trackId")?;
+        let title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let artist = args
+            .get("artist")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let album = args
+            .get("album")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let duration_ms = args
+            .get("durationMs")
+            .and_then(Value::as_i64)
+            .filter(|value| *value > 0);
+
+        // The signed endpoint is keyed by id, so its text belongs to this very
+        // track even when its title is a remix or a live recording.
+        if let Ok(Some(text)) = self.yandex_lyrics(&track_id) {
+            return Ok(lyrics_result(&track_id, "yandex", text, None));
+        }
+
+        // A short preview or an edited version cannot be told apart in a
+        // name-based index. It is better to show no text than a wrong one.
+        let versioned = !lyrics_version_words(&title).is_empty()
+            || album
+                .as_deref()
+                .map(|value| !lyrics_version_words(value).is_empty())
+                .unwrap_or(false)
+            || duration_ms.is_some_and(|value| value < 15_000);
+        if versioned || title.is_empty() {
+            return Ok(lyrics_result(&track_id, "", String::new(), None));
+        }
+
+        if let Ok(Some(text)) = self.lyrics_ovh(&title, &artist) {
+            return Ok(lyrics_result(&track_id, "lyricsovh", text, None));
+        }
+        if let Ok(Some(text)) = self.genius_lyrics(&title, &artist, album.as_deref(), duration_ms) {
+            return Ok(lyrics_result(&track_id, "genius", text, None));
+        }
+
+        // Source failures are not user-facing: the interface shows its normal
+        // "no lyrics" state instead of an HTTP status from a third-party site.
+        Ok(lyrics_result(&track_id, "", String::new(), None))
+    }
+
+    /// Returns time-coded lyrics for the karaoke mode.
+    ///
+    /// Only sources that provide real timings are used here: Better Lyrics
+    /// (TTML syllables, QQ QRC words, Kugou LRC lines) and LRCLIB (LRC lines).
+    /// A plain text is never turned into fake karaoke.
+    pub fn timed_lyrics(&self, args: &Value) -> Result<Value, ServiceError> {
+        let track_id = require_id(args, "trackId")?;
+        let title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let artist = args
+            .get("artist")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let album = args
+            .get("album")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let duration_ms = args
+            .get("durationMs")
+            .and_then(Value::as_i64)
+            .filter(|value| *value > 0);
+        let empty = json!({ "trackId": track_id, "source": Value::Null, "lines": [] });
+
+        let versioned = !lyrics_version_words(&title).is_empty()
+            || album
+                .as_deref()
+                .map(|value| !lyrics_version_words(value).is_empty())
+                .unwrap_or(false)
+            || duration_ms.is_some_and(|value| value < 15_000);
+        if title.is_empty() || artist.is_empty() || versioned {
+            return Ok(empty);
+        }
+        let seconds = duration_ms.map(|value| (value / 1000).clamp(1, 3600));
+
+        if let Some((text, score)) =
+            self.better_lyrics_get("/getLyrics", &title, &artist, album.as_deref(), seconds)
+        {
+            if score.map(|value| value >= MIN_SYNC_SCORE).unwrap_or(true) {
+                let lines = parse_ttml_lyrics(&text);
+                if validate_timed_lines(&lines, duration_ms) {
+                    return Ok(json!({
+                        "trackId": track_id,
+                        "source": "betterlyrics",
+                        "lines": lines,
+                    }));
+                }
+            }
+        }
+        if let Some((text, _)) =
+            self.better_lyrics_get("/qq/getLyrics", &title, &artist, album.as_deref(), seconds)
+        {
+            let lines = parse_qrc_lyrics(&text);
+            if validate_timed_lines(&lines, duration_ms) {
+                return Ok(json!({
+                    "trackId": track_id,
+                    "source": "betterlyrics",
+                    "lines": lines,
+                }));
+            }
+        }
+        if let Some((text, _)) = self.better_lyrics_get(
+            "/kugou/getLyrics",
+            &title,
+            &artist,
+            album.as_deref(),
+            seconds,
+        ) {
+            let lines = parse_lrc_lyrics(&text);
+            if validate_timed_lines(&lines, duration_ms) {
+                return Ok(json!({
+                    "trackId": track_id,
+                    "source": "betterlyrics",
+                    "lines": lines,
+                }));
+            }
+        }
+
+        if let Some(result) =
+            self.unison_timed(&track_id, &title, &artist, album.as_deref(), duration_ms)
+        {
+            return Ok(result);
+        }
+
+        if let Some(record) = self.lrclib_record(&title, &artist, album.as_deref(), seconds) {
+            let record_title = record
+                .get("trackName")
+                .or_else(|| record.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let record_artist = record
+                .get("artistName")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let record_album = record.get("albumName").and_then(Value::as_str);
+            let record_duration = record.get("duration").and_then(Value::as_f64);
+            let matches = !lyrics_title_matches(record_title, &title)
+                || !lyrics_artist_matches(&artist, record_artist)
+                || record.get("instrumental").and_then(Value::as_bool) == Some(true)
+                || record_album
+                    .map(|value| !lyrics_album_matches(value, album.as_deref().unwrap_or(value)))
+                    .unwrap_or(false)
+                || record_duration
+                    .zip(duration_ms)
+                    .map(|(value, expected)| ((value * 1000.0) - expected as f64).abs() > 3_000.0)
+                    .unwrap_or(false);
+            if !matches {
+                if let Some(file) = record.get("lyricsfile").and_then(Value::as_str) {
+                    let lines = parse_lyricsfile_lyrics(file);
+                    if validate_timed_lines(&lines, duration_ms) {
+                        return Ok(json!({
+                            "trackId": track_id,
+                            "source": "lrclib",
+                            "lines": lines,
+                        }));
+                    }
+                }
+                if let Some(lrc) = record.get("syncedLyrics").and_then(Value::as_str) {
+                    let lines = parse_lrc_lyrics(lrc);
+                    if validate_timed_lines(&lines, duration_ms) {
+                        return Ok(json!({
+                            "trackId": track_id,
+                            "source": "lrclib",
+                            "lines": lines,
+                        }));
+                    }
+                }
+            }
+        }
+
+        Ok(empty)
+    }
+
+    /// Reads a Better Lyrics provider. Cached answers need no API key; a 401
+    /// or 429 simply means this provider has nothing for the track right now.
+    fn better_lyrics_get(
+        &self,
+        path: &str,
+        title: &str,
+        artist: &str,
+        album: Option<&str>,
+        duration: Option<i64>,
+    ) -> Option<(String, Option<f64>)> {
+        let mut params = vec![("s", title.to_string()), ("a", artist.to_string())];
+        if let Some(album) = album {
+            params.push(("al", album.to_string()));
+        }
+        if let Some(duration) = duration {
+            params.push(("d", duration.to_string()));
+        }
+        let response = self
+            .client
+            .get(format!("{BETTER_LYRICS_BASE}{path}"))
+            .query(&params)
+            .header("User-Agent", LYRICS_USER_AGENT)
+            .send()
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let body: Value = response.json().ok()?;
+        let text = body
+            .get("ttml")
+            .or_else(|| body.get("lyrics"))
+            .and_then(Value::as_str)?
+            .to_string();
+        let score = body.get("score").and_then(Value::as_f64);
+        Some((text, score))
+    }
+
+    /// Reads one LRCLIB record. Metadata is checked before its LRC is used.
+    fn lrclib_record(
+        &self,
+        title: &str,
+        artist: &str,
+        album: Option<&str>,
+        duration: Option<i64>,
+    ) -> Option<Value> {
+        let mut params = vec![
+            ("track_name", title.to_string()),
+            ("artist_name", artist.to_string()),
+        ];
+        if let Some(album) = album {
+            params.push(("album_name", album.to_string()));
+        }
+        if let Some(duration) = duration {
+            params.push(("duration", duration.to_string()));
+        }
+        let response = self
+            .client
+            .get(format!("{LRCLIB_BASE}/api/get"))
+            .query(&params)
+            .header("User-Agent", LYRICS_USER_AGENT)
+            .send()
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        response.json().ok()
+    }
+
+    /// Reads a community-synced version from Unison. Its license requires
+    /// crediting both Unison and the submitter, so a result without both links
+    /// is rejected instead of being shown without attribution.
+    fn unison_timed(
+        &self,
+        track_id: &str,
+        title: &str,
+        artist: &str,
+        album: Option<&str>,
+        duration_ms: Option<i64>,
+    ) -> Option<Value> {
+        let mut params = vec![("song", title.to_string()), ("artist", artist.to_string())];
+        if let Some(album) = album {
+            params.push(("album", album.to_string()));
+        }
+        if let Some(duration) = duration_ms {
+            params.push(("duration", (duration / 1000).to_string()));
+        }
+        let response = self
+            .client
+            .get(format!("{UNISON_BASE}/lyrics"))
+            .query(&params)
+            .header("User-Agent", LYRICS_USER_AGENT)
+            .send()
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let body: Value = response.json().ok()?;
+        if body.get("success").and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+        let data = body.get("data")?;
+        let song = data.get("song").and_then(Value::as_str).unwrap_or_default();
+        let artist_name = data
+            .get("artist")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !lyrics_title_matches(song, title) || !lyrics_artist_matches(artist, artist_name) {
+            return None;
+        }
+        if let (Some(record_album), Some(requested)) =
+            (data.get("album").and_then(Value::as_str), album)
+        {
+            if !lyrics_album_matches(record_album, requested) {
+                return None;
+            }
+        }
+        let format = data.get("format").and_then(Value::as_str)?;
+        if format == "plain" {
+            return None;
+        }
+        let text = data.get("lyrics").and_then(Value::as_str)?;
+        let lines = if format == "ttml" {
+            parse_ttml_lyrics(text)
+        } else {
+            parse_lrc_lyrics(text)
+        };
+        if !validate_timed_lines(&lines, duration_ms) {
+            return None;
+        }
+        let submitter = data.get("submitter")?;
+        let submitter_name = submitter.get("displayName").and_then(Value::as_str)?;
+        let submitter_key = submitter.get("keyId").and_then(Value::as_str)?;
+        let video_id = data.get("videoId").and_then(Value::as_str)?;
+        Some(json!({
+            "trackId": track_id,
+            "source": "unison",
+            "lines": lines,
+            "creditUrl": format!("{UNISON_BASE}/song/{video_id}"),
+            "submitterLabel": submitter_name,
+            "submitterUrl": format!("{UNISON_BASE}/curator/{submitter_key}"),
+        }))
+    }
+
+    /// Reads the signed Yandex lyrics endpoint.
+    ///
+    /// The endpoint is protected by an HMAC signature bound to the Android
+    /// client, so this request uses the Android client header even though the
+    /// rest of the service identifies itself as the desktop application. The
+    /// answer carries a temporary download link, not the text itself.
+    fn yandex_lyrics(&self, track_id: &str) -> Result<Option<String>, ServiceError> {
+        let numeric = track_id
+            .split(':')
+            .next()
+            .unwrap_or(track_id)
+            .trim()
+            .to_string();
+        if !valid_id(&numeric) {
+            return Ok(None);
+        }
+        let Some(token) = self.access_token(true).ok().flatten() else {
+            return Ok(None);
+        };
+        let (timestamp, sign) = lyrics_sign(&numeric);
+        let path = format!("/tracks/{numeric}/lyrics");
+        let params = [
+            ("format", "TEXT".to_string()),
+            ("timeStamp", timestamp.to_string()),
+            ("sign", sign),
+        ];
+        let mut response = self.send_lyrics_get(&path, &params, &token)?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            let Some(refreshed) = self.force_refresh()? else {
+                return Ok(None);
+            };
+            response = self.send_lyrics_get(&path, &params, &refreshed)?;
+        }
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(ServiceError::api(format!(
+                "Yandex Music returned HTTP {}",
+                response.status().as_u16()
+            )));
+        }
+        let body: Value = response
+            .json()
+            .map_err(|err| ServiceError::api(format!("invalid Yandex lyrics response: {err}")))?;
+        if let Some(url) = body
+            .pointer("/result/downloadUrl")
+            .and_then(Value::as_str)
+            .filter(|url| url.starts_with("https://"))
+        {
+            let page = self
+                .client
+                .get(url)
+                .header("User-Agent", "Mozilla/5.0")
+                .send()
+                .map_err(|err| ServiceError::network(format!("cannot download lyrics: {err}")))?;
+            if page.status().is_success() {
+                let text = page
+                    .text()
+                    .map_err(|err| ServiceError::network(format!("cannot read lyrics: {err}")))?;
+                return Ok(normalize_lyrics(&text));
+            }
+        }
+        Ok(extract_lyrics(&body, 0).and_then(|text| normalize_lyrics(&text)))
+    }
+
+    fn send_lyrics_get(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+        token: &str,
+    ) -> Result<Response, ServiceError> {
+        self.client
+            .get(format!("{API_BASE}{path}"))
+            .header("X-Yandex-Music-Client", LYRICS_CLIENT)
+            .header("Accept-Language", "ru")
+            .header("Authorization", format!("OAuth {token}"))
+            .query(params)
+            .send()
+            .map_err(|err| ServiceError::network(format!("cannot reach Yandex Music: {err}")))
+    }
+
+    /// Reads the public lyrics.ovh index by artist and title.
+    fn lyrics_ovh(&self, title: &str, artist: &str) -> Result<Option<String>, ServiceError> {
+        if title.is_empty() || artist.is_empty() {
+            return Ok(None);
+        }
+        let url = lyrics_ovh_url(title, artist)?;
+        let response = self
+            .client
+            .get(url)
+            .header("User-Agent", "Mozilla/5.0")
+            .send()
+            .map_err(|err| ServiceError::network(format!("cannot reach lyrics.ovh: {err}")))?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(ServiceError::api(format!(
+                "lyrics.ovh returned HTTP {}",
+                response.status().as_u16()
+            )));
+        }
+        let body: Value = response
+            .json()
+            .map_err(|err| ServiceError::api(format!("invalid lyrics.ovh response: {err}")))?;
+        Ok(body
+            .get("lyrics")
+            .and_then(Value::as_str)
+            .and_then(normalize_lyrics))
+    }
+
+    /// Searches Genius and reads the lyrics of a result that matches the track.
+    ///
+    /// Search results mix covers, translations and edited versions, so a hit is
+    /// accepted only when its artist, title and version markers agree with the
+    /// playing track. The first title-only hit is never used blindly.
+    fn genius_lyrics(
+        &self,
+        title: &str,
+        artist: &str,
+        album: Option<&str>,
+        duration_ms: Option<i64>,
+    ) -> Result<Option<String>, ServiceError> {
+        let mut query = format!("{title} {artist}");
+        if let Some(album) = album {
+            query.push(' ');
+            query.push_str(album);
+        }
+        let response = self
+            .client
+            .get("https://genius.com/api/search/multi")
+            .query(&[("q", query.as_str())])
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .send()
+            .map_err(|err| ServiceError::network(format!("cannot reach Genius: {err}")))?;
+        if !response.status().is_success() {
+            // Genius may refuse a search from this network. That is an absent
+            // source, not an error to expose in the lyrics panel.
+            return Ok(None);
+        }
+        let body: Value = response
+            .json()
+            .map_err(|err| ServiceError::api(format!("invalid Genius response: {err}")))?;
+        let mut song = None;
+        for section in body
+            .pointer("/response/sections")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            for hit in section
+                .get("hits")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                let result = hit.get("result").unwrap_or(hit);
+                if result.get("type").and_then(Value::as_str) != Some("song") {
+                    continue;
+                }
+                if result.get("instrumental") == Some(&Value::Bool(true)) {
+                    continue;
+                }
+                let candidate_artist = result
+                    .get("primary_artist_names")
+                    .or_else(|| result.get("artist_names"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let Some(candidate_title) = result.get("title").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !lyrics_artist_matches(artist, candidate_artist)
+                    || !lyrics_title_matches(title, candidate_title)
+                {
+                    continue;
+                }
+                song = Some(result.clone());
+                break;
+            }
+            if song.is_some() {
+                break;
+            }
+        }
+        let Some(song) = song else {
+            return Ok(None);
+        };
+
+        // A same-name song from a different release is still the wrong text.
+        // Song details also carry the album and, on some responses, duration.
+        if let Some(song_id) = song.get("id").and_then(Value::as_i64) {
+            if let Some(detail) = self.genius_song_detail(song_id) {
+                if let (Some(album), Some(found)) = (
+                    album,
+                    detail
+                        .pointer("/response/song/album/name")
+                        .and_then(Value::as_str),
+                ) {
+                    if !lyrics_album_matches(album, found) {
+                        return Ok(None);
+                    }
+                }
+                if let (Some(expected), Some(actual)) = (
+                    duration_ms,
+                    detail
+                        .pointer("/response/song/duration")
+                        .and_then(Value::as_i64),
+                ) {
+                    if !lyrics_duration_matches(expected, actual) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+
+        let Some(song_url) = song
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|url| url.starts_with("https://genius.com/"))
+        else {
+            return Ok(None);
+        };
+        let page = self
+            .client
+            .get(song_url)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .send()
+            .map_err(|err| ServiceError::network(format!("cannot read Genius: {err}")))?;
+        if !page.status().is_success() {
+            return Ok(None);
+        }
+        let html = page
+            .text()
+            .map_err(|err| ServiceError::network(format!("cannot read Genius: {err}")))?;
+        Ok(genius_lyrics_from_html(&html))
+    }
+
+    /// Best-effort Genius song details. A failed lookup leaves the metadata
+    /// check undecided rather than rejecting an otherwise matching song.
+    fn genius_song_detail(&self, song_id: i64) -> Option<Value> {
+        let response = self
+            .client
+            .get(format!("https://genius.com/api/songs/{song_id}"))
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .send()
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        response.json().ok()
     }
 
     /// Requests the next batch of a radio station.
@@ -1245,6 +1925,823 @@ fn artist_names(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Identifiers of the artists in the same order as their names.
+fn artist_ids(value: &Value) -> Vec<String> {
+    array_value(value, "artists")
+        .map(|artists| {
+            artists
+                .iter()
+                .filter_map(|artist| id_value(artist, "id"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn lyrics_result(track_id: &str, source: &str, text: String, note: Option<String>) -> Value {
+    if text.is_empty() {
+        json!({
+            "trackId": track_id,
+            "source": Value::Null,
+            "text": Value::Null,
+            "note": note,
+        })
+    } else {
+        json!({
+            "trackId": track_id,
+            "source": source,
+            "text": text,
+            "note": note,
+        })
+    }
+}
+
+/// Builds the public lyrics.ovh lookup URL.
+///
+/// The base path has no trailing slash on purpose: `path_segments_mut` keeps
+/// an empty last segment, and a trailing slash would turn the request into
+/// `//artist/title`, which the service answers with 404.
+fn lyrics_ovh_url(title: &str, artist: &str) -> Result<reqwest::Url, ServiceError> {
+    let mut url = reqwest::Url::parse("https://api.lyrics.ovh/v1")
+        .map_err(|err| ServiceError::network(format!("invalid lyrics URL: {err}")))?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| ServiceError::network("invalid lyrics URL"))?;
+        segments.push(artist);
+        segments.push(title);
+    }
+    Ok(url)
+}
+
+/// Markers that turn a song into a different recording of the same name.
+const LYRICS_VERSION_WORDS: &[&str] = &[
+    "remix",
+    "live",
+    "cover",
+    "acoustic",
+    "karaoke",
+    "instrumental",
+    "demo",
+    "edit",
+    "mix",
+    "version",
+    "unplugged",
+    "tribute",
+    "parody",
+    "sped",
+    "slowed",
+    "remaster",
+    "remastered",
+    "extended",
+    "radio",
+    "session",
+    "performance",
+    "çeviri",
+    "ceviri",
+    "traduction",
+    "translation",
+    "rework",
+    "bootleg",
+    "mashup",
+];
+
+fn normalize_lyric_match(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch.is_alphanumeric() {
+                ch.to_lowercase().next().unwrap_or(ch)
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn strip_lyric_versions(text: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    for ch in text.chars() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn lyrics_version_words(text: &str) -> Vec<&'static str> {
+    let words = normalize_lyric_match(text);
+    let parts: Vec<&str> = words.split_whitespace().collect();
+    LYRICS_VERSION_WORDS
+        .iter()
+        .copied()
+        .filter(|word| parts.contains(word))
+        .collect()
+}
+
+/// Accepts an exact title, or the same plain title with matching version
+/// markers. A plain request never receives a cover, translation or remix.
+fn lyrics_title_matches(candidate_raw: &str, requested_raw: &str) -> bool {
+    let candidate = normalize_lyric_match(candidate_raw);
+    let requested = normalize_lyric_match(requested_raw);
+    if candidate == requested {
+        return true;
+    }
+    let candidate_plain = normalize_lyric_match(&strip_lyric_versions(candidate_raw));
+    let requested_plain = normalize_lyric_match(&strip_lyric_versions(requested_raw));
+    if candidate_plain != requested_plain {
+        return false;
+    }
+    let requested_versions = lyrics_version_words(&requested);
+    let candidate_versions = lyrics_version_words(&candidate);
+    !requested_versions.is_empty()
+        && requested_versions
+            .iter()
+            .all(|word| candidate_versions.contains(word))
+}
+
+fn lyrics_artist_matches(requested: &str, candidate: &str) -> bool {
+    if requested.trim().is_empty() {
+        return true;
+    }
+    let candidate = normalize_lyric_match(candidate);
+    requested
+        .split([',', '/', '&', ';'])
+        .map(normalize_lyric_match)
+        .filter(|name| !name.is_empty())
+        .any(|name| candidate.contains(&name))
+}
+
+fn lyrics_album_matches(requested: &str, candidate: &str) -> bool {
+    let requested = normalize_lyric_match(requested);
+    let candidate = normalize_lyric_match(candidate);
+    requested == candidate
+        || (!requested.is_empty()
+            && !candidate.is_empty()
+            && (requested.contains(&candidate) || candidate.contains(&requested)))
+}
+
+fn lyrics_duration_matches(expected_ms: i64, actual_ms: i64) -> bool {
+    let delta = (expected_ms - actual_ms).abs();
+    delta <= 10_000 || delta * 100 <= expected_ms * 15
+}
+
+fn xml_unescape(text: &str) -> String {
+    text.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn tag_attr(tag: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=");
+    let mut from = 0;
+    while let Some(index) = tag[from..].find(&needle) {
+        let start = from + index + needle.len();
+        let rest = tag[start..].trim_start();
+        if let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
+            let after = &rest[quote.len_utf8()..];
+            if let Some(end) = after.find(quote) {
+                return Some(xml_unescape(&after[..end]));
+            }
+        }
+        from = start;
+    }
+    None
+}
+
+/// TTML clock values: `SS.mmm`, `M:SS.mmm` or `HH:MM:SS.mmm`.
+fn parse_ttml_time(value: &str) -> Option<i64> {
+    let value = value.trim().trim_end_matches('s');
+    let parts: Vec<&str> = value.split(':').collect();
+    let number = |index: usize| parts.get(index)?.trim().parse::<f64>().ok();
+    let seconds = match parts.len() {
+        1 => number(0)?,
+        2 => number(0)? * 60.0 + number(1)?,
+        3 => number(0)? * 3600.0 + number(1)? * 60.0 + number(2)?,
+        _ => return None,
+    };
+    Some((seconds * 1000.0).round() as i64)
+}
+
+fn strip_xml_tags(text: &str) -> String {
+    let mut out = String::new();
+    let mut inside = false;
+    for ch in text.chars() {
+        match ch {
+            '<' => inside = true,
+            '>' => inside = false,
+            _ if !inside => out.push(ch),
+            _ => {}
+        }
+    }
+    xml_unescape(&out)
+}
+
+/// Parses TTML lines and their syllable spans into the shared timed shape.
+fn parse_ttml_lyrics(source: &str) -> Vec<TimedLine> {
+    let mut lines = Vec::new();
+    let mut from = 0;
+    while let Some(index) = source[from..].find("<p") {
+        let start = from + index;
+        let boundary = source.as_bytes().get(start + 2).copied();
+        if !matches!(boundary, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b':')) {
+            from = start + 2;
+            continue;
+        }
+        let Some(open_end) = source[start..].find('>') else {
+            break;
+        };
+        let open = &source[start..=start + open_end];
+        let body_start = start + open_end + 1;
+        let Some(close_end) = source[body_start..].find("</p>") else {
+            break;
+        };
+        let body_end = body_start + close_end;
+        let body = &source[body_start..body_end];
+
+        let mut words: Vec<TimedWord> = Vec::new();
+        let mut word_from = 0;
+        let mut cursor = 0;
+        while let Some(index) = body[word_from..].find("<span") {
+            let word_start = word_from + index;
+            let boundary = body.as_bytes().get(word_start + 5).copied();
+            if !matches!(boundary, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>')) {
+                word_from = word_start + 5;
+                cursor = word_from;
+                continue;
+            }
+            // TTML keeps the spaces between words outside the <span> elements.
+            // Put them back into the preceding word so word rendering does not
+            // glue the words together.
+            let gap = xml_unescape(&body[cursor..word_start]);
+            if !gap.is_empty() {
+                let gap = if gap.chars().all(char::is_whitespace) {
+                    " ".to_string()
+                } else {
+                    gap
+                };
+                if let Some(last) = words.last_mut() {
+                    last.text.push_str(&gap);
+                }
+            }
+            let Some(word_open_end) = body[word_start..].find('>') else {
+                break;
+            };
+            let word_open = &body[word_start..=word_start + word_open_end];
+            let text_start = word_start + word_open_end + 1;
+            let Some(text_end) = body[text_start..].find("</span>") else {
+                break;
+            };
+            let text_end = text_start + text_end;
+            let text = xml_unescape(&body[text_start..text_end]);
+            if let (Some(begin), Some(end)) = (
+                tag_attr(word_open, "begin").and_then(|value| parse_ttml_time(&value)),
+                tag_attr(word_open, "end").and_then(|value| parse_ttml_time(&value)),
+            ) {
+                if !text.trim().is_empty() {
+                    words.push(TimedWord {
+                        text,
+                        start_ms: begin,
+                        end_ms: end,
+                    });
+                }
+            }
+            word_from = text_end + 7;
+            cursor = word_from;
+        }
+        let text = strip_xml_tags(body);
+        let text = text.trim().to_string();
+        if !text.trim().is_empty() {
+            lines.push(TimedLine {
+                text,
+                start_ms: tag_attr(open, "begin")
+                    .and_then(|value| parse_ttml_time(&value))
+                    .unwrap_or(0),
+                end_ms: tag_attr(open, "end")
+                    .and_then(|value| parse_ttml_time(&value))
+                    .unwrap_or(0),
+                words,
+            });
+        }
+        from = body_end + 4;
+    }
+    lines
+}
+
+fn parse_lrc_time(tag: &str) -> Option<i64> {
+    let (minutes, seconds) = tag.split_once(':')?;
+    let minutes = minutes.trim().parse::<f64>().ok()?;
+    let seconds = seconds.trim().parse::<f64>().ok()?;
+    Some(((minutes * 60.0 + seconds) * 1000.0).round() as i64)
+}
+
+/// Parses standard line-timed LRC, including the Kugou provider text.
+fn parse_lrc_lyrics(source: &str) -> Vec<TimedLine> {
+    let mut lines = Vec::new();
+    for raw in source.lines() {
+        let raw = raw.trim();
+        if !raw.starts_with('[') {
+            continue;
+        }
+        let mut from = 0;
+        let mut starts = Vec::new();
+        let mut text_start = 0;
+        while let Some(index) = raw[from..].find('[') {
+            let open = from + index;
+            let Some(close) = raw[open..].find(']') else {
+                break;
+            };
+            let end = open + close + 1;
+            if let Some(time) = parse_lrc_time(&raw[open + 1..open + close]) {
+                starts.push(time);
+                text_start = end;
+            }
+            from = end;
+        }
+        let text = raw.get(text_start..).unwrap_or_default().trim();
+        if text.is_empty() || text.starts_with('[') {
+            continue;
+        }
+        for (index, start) in starts.iter().enumerate() {
+            let end = starts.get(index + 1).copied().unwrap_or(start + 4_000);
+            lines.push(TimedLine {
+                text: text.trim_end().to_string(),
+                start_ms: *start,
+                end_ms: end.max(start + 100),
+                words: Vec::new(),
+            });
+        }
+    }
+    lines.sort_by_key(|line| line.start_ms);
+    for index in 0..lines.len().saturating_sub(1) {
+        let next = lines[index + 1].start_ms;
+        if next > lines[index].start_ms {
+            lines[index].end_ms = next;
+        }
+    }
+    lines
+}
+
+/// Parses QRC word timings returned by the QQ provider.
+fn parse_qrc_lyrics(source: &str) -> Vec<TimedLine> {
+    let body = source
+        .find("LyricContent=\"")
+        .and_then(|index| {
+            let from = index + "LyricContent=\"".len();
+            source[from..]
+                .find('"')
+                .map(|end| &source[from..from + end])
+        })
+        .unwrap_or(source);
+    let body = xml_unescape(body);
+    let mut lines: Vec<TimedLine> = Vec::new();
+    for raw in body.lines() {
+        let raw = raw.trim();
+        if !raw.starts_with('[') {
+            continue;
+        }
+        let Some(close) = raw.find(']') else {
+            continue;
+        };
+        let header = &raw[1..close];
+        let Some((start, duration)) = header.split_once(',') else {
+            continue;
+        };
+        let (Ok(start), Ok(duration)) = (start.parse::<i64>(), duration.parse::<i64>()) else {
+            continue;
+        };
+        let rest = &raw[close + 1..];
+        let mut words = Vec::new();
+        let mut text_from = 0;
+        let mut cursor = 0;
+        while let Some(index) = rest[cursor..].find('(') {
+            let open = cursor + index;
+            let Some(close) = rest[open..].find(')') else {
+                break;
+            };
+            let token = &rest[open + 1..open + close];
+            let Some((begin, length)) = token.split_once(',') else {
+                cursor = open + close + 1;
+                continue;
+            };
+            if let (Ok(begin), Ok(length)) = (begin.parse::<i64>(), length.parse::<i64>()) {
+                let text = rest[text_from..open].to_string();
+                if !text.trim().is_empty() {
+                    words.push(TimedWord {
+                        text,
+                        start_ms: begin,
+                        end_ms: begin + length,
+                    });
+                }
+                text_from = open + close + 1;
+            }
+            cursor = open + close + 1;
+        }
+        let text: String = words.iter().map(|word| word.text.as_str()).collect();
+        let lowered = text.to_lowercase();
+        if lowered.contains("lyrics by")
+            || lowered.contains("composed by")
+            || lowered.contains("arranged by")
+            || lowered.contains("producer")
+            || lowered.contains("作词")
+            || lowered.contains("作曲")
+        {
+            continue;
+        }
+        if text.trim().is_empty() {
+            continue;
+        }
+        lines.push(TimedLine {
+            text: text.trim_end().to_string(),
+            start_ms: start,
+            end_ms: start + duration,
+            words,
+        });
+    }
+    lines.sort_by_key(|line| line.start_ms);
+    lines
+}
+
+fn yaml_scalar(value: &str) -> String {
+    let value = value.trim();
+    if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
+        value[1..value.len() - 1].replace("''", "'")
+    } else if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+        value[1..value.len() - 1].to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+/// Parses the Lyricsfile YAML returned by LRCLIB. Its `words` entries carry
+/// real word timings; lines without them stay line-synced.
+fn parse_lyricsfile_lyrics(source: &str) -> Vec<TimedLine> {
+    let Some(start) = source
+        .lines()
+        .position(|line| line.trim_start().starts_with("lines:"))
+    else {
+        return Vec::new();
+    };
+    let mut lines: Vec<TimedLine> = Vec::new();
+    let mut in_words = false;
+    for raw in source.lines().skip(start + 1) {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start().len();
+        let text = raw.trim_start();
+        if indent == 0 && !text.starts_with('-') {
+            break;
+        }
+        if text == "words:" {
+            in_words = true;
+            continue;
+        }
+        if let Some(value) = text.strip_prefix("- text:") {
+            if indent == 0 {
+                lines.push(TimedLine {
+                    text: yaml_scalar(value),
+                    start_ms: 0,
+                    end_ms: 0,
+                    words: Vec::new(),
+                });
+                in_words = false;
+            } else if in_words {
+                if let Some(line) = lines.last_mut() {
+                    line.words.push(TimedWord {
+                        text: yaml_scalar(value),
+                        start_ms: 0,
+                        end_ms: 0,
+                    });
+                }
+            }
+            continue;
+        }
+        let (value, field) = if let Some(value) = text.strip_prefix("start_ms:") {
+            (value, "start")
+        } else if let Some(value) = text.strip_prefix("end_ms:") {
+            (value, "end")
+        } else {
+            continue;
+        };
+        let Ok(ms) = value.trim().parse::<i64>() else {
+            continue;
+        };
+        if in_words && indent >= 4 {
+            if let Some(word) = lines.last_mut().and_then(|line| line.words.last_mut()) {
+                if field == "start" {
+                    word.start_ms = ms;
+                } else {
+                    word.end_ms = ms;
+                }
+            }
+        } else if !in_words && indent == 2 {
+            if let Some(line) = lines.last_mut() {
+                if field == "start" {
+                    line.start_ms = ms;
+                } else {
+                    line.end_ms = ms;
+                }
+            }
+        }
+    }
+    for line in &mut lines {
+        for index in 0..line.words.len() {
+            let start = line.words[index].start_ms;
+            if line.words[index].end_ms <= start {
+                let next = line
+                    .words
+                    .get(index + 1)
+                    .map(|word| word.start_ms)
+                    .unwrap_or(line.end_ms);
+                line.words[index].end_ms = if next > start { next } else { start + 100 };
+            }
+        }
+    }
+    lines.sort_by_key(|line| line.start_ms);
+    lines
+}
+
+/// Refuses empty, unsorted or out-of-range data: it is not usable karaoke.
+fn validate_timed_lines(lines: &[TimedLine], duration_ms: Option<i64>) -> bool {
+    if lines.len() < 2 {
+        return false;
+    }
+    let mut previous = -1;
+    for line in lines {
+        if line.text.trim().is_empty()
+            || line.start_ms < 0
+            || line.end_ms <= line.start_ms
+            || line.start_ms < previous
+        {
+            return false;
+        }
+        previous = line.start_ms;
+        if line
+            .words
+            .iter()
+            .any(|word| word.start_ms < line.start_ms - 200 || word.end_ms <= word.start_ms)
+        {
+            return false;
+        }
+        if duration_ms.is_some_and(|duration| line.start_ms > duration + 5_000) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Builds the timestamp and HMAC signature of the signed lyrics request.
+fn lyrics_sign(track_id: &str) -> (i64, String) {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let message = format!("{track_id}{timestamp}");
+    let signature = hmac_sha256(LYRICS_SIGN_KEY.as_bytes(), message.as_bytes());
+    (
+        timestamp,
+        base64::engine::general_purpose::STANDARD.encode(signature),
+    )
+}
+
+/// Minimal HMAC-SHA256 so the service does not pull in another dependency.
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut key_block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        let digest = Sha256::digest(key);
+        key_block[..digest.len()].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner_pad = [0x36u8; BLOCK];
+    let mut outer_pad = [0x5cu8; BLOCK];
+    for index in 0..BLOCK {
+        inner_pad[index] ^= key_block[index];
+        outer_pad[index] ^= key_block[index];
+    }
+    let mut inner = Sha256::new();
+    inner.update(inner_pad);
+    inner.update(data);
+    let inner = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(outer_pad);
+    outer.update(inner);
+    let digest = outer.finalize();
+    let mut result = [0u8; 32];
+    result.copy_from_slice(&digest);
+    result
+}
+
+/// Normalizes line endings and keeps at most one blank line between stanzas.
+fn normalize_lyrics(text: &str) -> Option<String> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<&str> = Vec::new();
+    let mut blank = 0;
+    for line in text.lines() {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            blank += 1;
+            if blank > 1 {
+                continue;
+            }
+        } else {
+            blank = 0;
+        }
+        lines.push(line);
+    }
+    let text = lines.join("\n");
+    let text = text.trim();
+    if text.len() < 8 {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+/// Finds a lyrics string inside the Yandex response.
+///
+/// The endpoint has changed shape several times: the text may be a direct
+/// field, a nested object or an array of lines. The search is therefore
+/// limited to the known keys and to values that look like a lyric text.
+fn extract_lyrics(value: &Value, depth: usize) -> Option<String> {
+    if depth > 5 {
+        return None;
+    }
+    match value {
+        Value::String(text) => {
+            let text = text.trim();
+            if looks_like_lyrics(text) {
+                Some(text.to_string())
+            } else {
+                None
+            }
+        }
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| extract_lyrics(item, depth + 1)),
+        Value::Object(map) => {
+            for key in ["lyrics", "text", "full", "body", "content", "result"] {
+                if let Some(found) = map
+                    .get(key)
+                    .and_then(|item| extract_lyrics(item, depth + 1))
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn looks_like_lyrics(text: &str) -> bool {
+    text.len() >= 24
+        && !text.starts_with("http")
+        && !text.starts_with('{')
+        && text.chars().any(char::is_whitespace)
+        && text.chars().any(|c| c.is_alphabetic())
+}
+
+/// Extracts the lyric blocks of a Genius song page.
+fn genius_lyrics_from_html(html: &str) -> Option<String> {
+    const MARKER: &str = "data-lyrics-container=\"true\"";
+    let mut blocks: Vec<String> = Vec::new();
+    let mut search_from = 0;
+    while let Some(offset) = html[search_from..].find(MARKER) {
+        let marker = search_from + offset;
+        let Some(open) = html[marker..].find('>') else {
+            break;
+        };
+        let content_start = marker + open + 1;
+        let Some(content_end) = matching_div_end(html, content_start) else {
+            break;
+        };
+        let block = clean_html_block(&html[content_start..content_end]);
+        if !block.is_empty() {
+            blocks.push(block);
+        }
+        search_from = content_end.saturating_add(6);
+        if search_from >= html.len() {
+            break;
+        }
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    let mut text = blocks.join("\n\n");
+    while text.contains("\n\n\n") {
+        text = text.replace("\n\n\n", "\n\n");
+    }
+    let text = text.trim();
+    if text.len() < 8 {
+        return None;
+    }
+    Some(text.chars().take(24_000).collect())
+}
+
+/// Finds the closing `</div>` of a block whose content starts at `start`.
+fn matching_div_end(html: &str, start: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut index = start;
+    while index < html.len() {
+        let rest = &html[index..];
+        if rest.starts_with("</div") {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(index);
+            }
+            index += 5;
+        } else if rest.starts_with("<div") {
+            depth += 1;
+            index += 4;
+        } else {
+            index += rest.chars().next().map(char::len_utf8).unwrap_or(1);
+        }
+    }
+    None
+}
+
+/// Turns a Genius HTML block into readable text.
+fn clean_html_block(block: &str) -> String {
+    let mut text = String::with_capacity(block.len());
+    let mut index = 0;
+    while index < block.len() {
+        let rest = &block[index..];
+        if rest.starts_with("<br") {
+            text.push('\n');
+            index += rest.find('>').map(|end| end + 1).unwrap_or(3);
+        } else if rest.starts_with("</p") || rest.starts_with("</div") {
+            text.push('\n');
+            index += rest.find('>').map(|end| end + 1).unwrap_or(3);
+        } else if rest.starts_with('<') {
+            index += rest.find('>').map(|end| end + 1).unwrap_or(1);
+        } else {
+            let next = rest.find('<').unwrap_or(rest.len());
+            text.push_str(&decode_entities(&rest[..next]));
+            index += next;
+        }
+    }
+    text.lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// Decodes the small set of HTML entities that appears in Genius lyrics.
+fn decode_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < text.len() {
+        let rest = &text[index..];
+        if rest.starts_with('&') {
+            if let Some(end) = rest.find(';').filter(|end| *end <= 10) {
+                let entity = &rest[1..end];
+                let decoded = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                        u32::from_str_radix(&entity[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                    }
+                    _ if entity.starts_with('#') => {
+                        entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                    }
+                    _ => None,
+                };
+                if let Some(character) = decoded {
+                    out.push(character);
+                    index += end + 1;
+                    continue;
+                }
+            }
+        }
+        let character = rest.chars().next().unwrap_or('&');
+        out.push(character);
+        index += character.len_utf8();
+    }
+    out
+}
+
 fn track_from_value(value: &Value) -> Option<MusicTrack> {
     let value = value.get("track").unwrap_or(value);
     let id = id_value(value, "realId")
@@ -1259,6 +2756,7 @@ fn track_from_value(value: &Value) -> Option<MusicTrack> {
         title: string_value(value, "title").unwrap_or_else(|| "Untitled".to_string()),
         version: string_value(value, "version"),
         artists: artist_names(value),
+        artist_ids: artist_ids(value),
         album_id: album.and_then(|album| id_value(album, "id")),
         album_title: album.and_then(|album| string_value(album, "title")),
         cover_url: cover,
@@ -1491,5 +2989,167 @@ mod tests {
             ]
         });
         assert_eq!(track_ids_from_value(&value), vec!["1", "2", "3"]);
+    }
+
+    #[test]
+    fn genius_lyrics_keep_cyrillic_text() {
+        let html = r#"<div data-lyrics-container="true"><p>Первый куплет<br/>Второй &amp; третий</p><div>Припев</div></div>"#;
+        let text = genius_lyrics_from_html(html).expect("lyrics are found");
+        assert!(text.contains("Первый куплет"));
+        assert!(text.contains("Второй & третий"));
+        assert!(text.contains("Припев"));
+    }
+
+    #[test]
+    fn hmac_sha256_matches_the_rfc_vector() {
+        // RFC 4231, test case 1.
+        let key = [0x0b_u8; 20];
+        let digest = hmac_sha256(&key, b"Hi There");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD.encode(digest),
+            "sDRMYdjbOFNcqK/OrwvxK4gdwgDJgz2nJuk3bC4yz/c="
+        );
+    }
+
+    #[test]
+    fn lyrics_are_normalized_and_collapsed() {
+        let text =
+            normalize_lyrics("first\r\nsecond\r\n\r\n\r\nthird  \r\n").expect("lyrics are kept");
+        assert_eq!(text, "first\nsecond\n\nthird");
+    }
+
+    #[test]
+    fn lyrics_ovh_url_has_no_double_slash() {
+        let url = lyrics_ovh_url("Hysteria", "Muse").expect("a valid URL");
+        assert_eq!(url.as_str(), "https://api.lyrics.ovh/v1/Muse/Hysteria");
+        let url = lyrics_ovh_url("A/B", "C D").expect("a valid URL");
+        assert_eq!(url.as_str(), "https://api.lyrics.ovh/v1/C%20D/A%2FB");
+    }
+
+    #[test]
+    fn lyrics_match_only_the_same_song_version() {
+        assert!(lyrics_title_matches("Hysteria", "Hysteria"));
+        assert!(lyrics_title_matches(
+            "Hysteria (Demo 2002)",
+            "Hysteria (Demo 2002)"
+        ));
+        assert!(!lyrics_title_matches("Hysteria (Demo 2002)", "Hysteria"));
+        assert!(!lyrics_title_matches("Hysteria", "Hysteria (Demo 2002)"));
+        assert!(!lyrics_title_matches(
+            "Muse - Hysteria (Türkçe Çeviri)",
+            "Hysteria"
+        ));
+        assert!(!lyrics_title_matches("Hysteria (Remix)", "Hysteria"));
+    }
+
+    #[test]
+    fn lyrics_match_the_artist_and_release() {
+        assert!(lyrics_artist_matches("Muse", "Muse"));
+        assert!(!lyrics_artist_matches("Muse", "Genius Türkçe Çeviriler"));
+        assert!(!lyrics_artist_matches("Кино", "Другой Исполнитель"));
+        assert!(lyrics_album_matches("Absolution", "Absolution"));
+        assert!(!lyrics_album_matches("Absolution", "Hysteria - Single"));
+        assert!(lyrics_duration_matches(240_000, 246_000));
+        assert!(!lyrics_duration_matches(240_000, 120_000));
+    }
+
+    #[test]
+    fn version_markers_block_a_generic_fallback() {
+        assert!(lyrics_version_words("Hysteria").is_empty());
+        assert!(!lyrics_version_words("Hysteria (Live)").is_empty());
+        assert!(!lyrics_version_words("Hysteria (Remix)").is_empty());
+    }
+
+    #[test]
+    fn ttml_lyrics_keep_word_timings() {
+        let ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+            <p begin="41.020" end="46.039"><span begin="41.020" end="41.384">It's</span> <span begin="41.384" end="46.039">bugging me</span></p>
+            <p begin="46.220" end="50.428"><span begin="46.220" end="50.428">twisting</span></p>
+            </div></body></tt>"#;
+        let lines = parse_ttml_lyrics(ttml);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].start_ms, 41_020);
+        assert_eq!(lines[0].text, "It's bugging me");
+        assert_eq!(lines[0].words.len(), 2);
+        assert_eq!(lines[0].words[0].end_ms, 41_384);
+        assert_eq!(
+            lines[0]
+                .words
+                .iter()
+                .map(|word| word.text.as_str())
+                .collect::<String>(),
+            lines[0].text
+        );
+        assert!(validate_timed_lines(&lines, Some(60_000)));
+    }
+
+    #[test]
+    fn lrc_lyrics_use_real_timestamps() {
+        let lrc = "[00:41.16] First line\n[00:43.62] Second line\n";
+        let lines = parse_lrc_lyrics(lrc);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].start_ms, 41_160);
+        assert_eq!(lines[0].end_ms, 43_620);
+        assert!(lines[0].words.is_empty());
+        assert!(validate_timed_lines(&lines, Some(60_000)));
+    }
+
+    #[test]
+    fn qrc_lyrics_keep_word_timings() {
+        let qrc = "<QrcInfos><LyricInfo><Lyric_1 LyricContent=\"[ti:Song]\n\
+[5767,324]Wanderlust - (5767,109)Wander (5876,106)lust\n\
+[292333,1910]Let (292333,136)it (292469,97)go\n\"/>\"></LyricInfo></QrcInfos>";
+        let lines = parse_qrc_lyrics(qrc);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].start_ms, 5_767);
+        assert_eq!(lines[0].words.len(), 2);
+        assert_eq!(lines[1].words[0].text, "Let ");
+        assert!(validate_timed_lines(&lines, Some(300_000)));
+    }
+
+    #[test]
+    fn lyricsfile_words_use_source_timings() {
+        let yaml = r#"version: '1.0'
+metadata:
+  title: Song
+lines:
+- text: Yeah
+  start_ms: 14280
+  end_ms: 15711
+  words:
+  - text: Yeah
+    start_ms: 14319
+- text: 'I''ve been tryna call'
+  start_ms: 27880
+  end_ms: 28978
+  words:
+  - text: 'I''ve '
+    start_ms: 27919
+  - text: call
+    start_ms: 28910
+plain: |-
+  Yeah
+"#;
+        let lines = parse_lyricsfile_lyrics(yaml);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].start_ms, 14_280);
+        assert_eq!(lines[0].words[0].text, "Yeah");
+        assert_eq!(lines[0].words[0].end_ms, 15_711);
+        assert_eq!(lines[1].text, "I've been tryna call");
+        assert_eq!(lines[1].words.len(), 2);
+        assert_eq!(lines[1].words[1].end_ms, 28_978);
+        assert!(validate_timed_lines(&lines, Some(40_000)));
+    }
+
+    #[test]
+    fn plain_text_is_not_accepted_as_karaoke() {
+        assert!(parse_lrc_lyrics("just a plain lyric line").is_empty());
+        let lines = vec![TimedLine {
+            text: "one line".to_string(),
+            start_ms: 0,
+            end_ms: 4_000,
+            words: Vec::new(),
+        }];
+        assert!(!validate_timed_lines(&lines, None));
     }
 }

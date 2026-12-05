@@ -30,7 +30,7 @@ function systemLocale(): Locale {
 }
 
 export function I18nProvider({ children }: { children: ReactNode }) {
-  const { settings, saveSettings } = useHub();
+  const { settings, patchSettings } = useHub();
   const locale = normalize(settings?.locale ?? systemLocale());
 
   useEffect(() => {
@@ -39,10 +39,9 @@ export function I18nProvider({ children }: { children: ReactNode }) {
 
   const setLocale = useCallback(
     (next: Locale) => {
-      if (!settings) return;
-      void saveSettings({ ...settings, locale: next });
+      patchSettings({ locale: next });
     },
-    [settings, saveSettings],
+    [patchSettings],
   );
 
   const t = useCallback(

@@ -1,7 +1,7 @@
 {
   "id": "yandex.music",
   "name": "Yandex Music",
-  "version": "0.1.0",
+  "version": "0.2.4",
   "description": "Search, library and playback for Yandex Music, rendered by EWO HUB. Uses an unofficial community documented API, so catalog calls may break when Yandex changes the service.",
   "author": "EWO HUB",
   "apiVersion": "1.0.0",
