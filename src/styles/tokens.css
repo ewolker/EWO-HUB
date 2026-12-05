@@ -54,6 +54,7 @@
   --focus-color: var(--accent);
   --focus-blur: 0px;
   --focus-offset: 2px;
+  --focus-rim: 0 0 0 0 transparent;
 
   --input-radius: 2px;
   --btn-radius: var(--radius);
@@ -164,6 +165,7 @@ html[data-theme="win11"] {
   --focus-color: var(--accent);
   --focus-blur: 6px;
   --focus-offset: 2px;
+  --focus-rim: 0 0 0 0 transparent;
 
   --input-radius: 5px;
   --btn-radius: 5px;
@@ -242,6 +244,8 @@ html[data-theme="glass"] {
   --focus-color: rgba(255, 255, 255, 0.78);
   --focus-blur: 10px;
   --focus-offset: 2px;
+  /* A dark rim keeps the ring readable over a bright wallpaper. */
+  --focus-rim: 0 0 0 2px rgba(5, 7, 10, 0.65);
 
   --input-radius: 10px;
   --btn-radius: 10px;

@@ -2364,7 +2364,7 @@ input.ctl-num:focus { border-color: var(--accent-line); }
 html[data-theme] :is(a, button, input, select, textarea, [tabindex]):focus-visible {
   outline: var(--focus-width) var(--focus-style) var(--focus-color);
   outline-offset: var(--focus-offset);
-  box-shadow: 0 0 var(--focus-blur) var(--focus-color);
+  box-shadow: 0 0 var(--focus-blur) var(--focus-color), var(--focus-rim);
 }
 
 /* Controls. */
