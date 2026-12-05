@@ -101,7 +101,7 @@ export function Sidebar() {
           <button
             type="button"
             className="rail-button rail-toggle"
-            title={t("sidebar.expand")}
+            data-tip={t("sidebar.expand")}
             aria-label={t("sidebar.expand")}
             aria-expanded={false}
             onClick={() => setSidebarCollapsed(false)}
@@ -144,7 +144,7 @@ export function Sidebar() {
             <button
               type="button"
               className="sidebar-collapse"
-              title={t("sidebar.toggle")}
+              data-tip={t("sidebar.toggle")}
               aria-label={t("sidebar.toggle")}
               aria-expanded={true}
               onClick={() => setSidebarCollapsed(true)}

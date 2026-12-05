@@ -203,7 +203,7 @@ export function LyricsPanel() {
           type="button"
           className={`dock-tool${mode === "karaoke" ? " active" : ""}`}
           disabled={lines.length === 0}
-          title={lines.length > 0 ? t("dock.karaoke") : t("player.karaokeUnavailable")}
+          data-tip={lines.length > 0 ? t("dock.karaoke") : t("player.karaokeUnavailable")}
           aria-label={lines.length > 0 ? t("dock.karaoke") : t("player.karaokeUnavailable")}
           onClick={() => setMode((value) => (value === "karaoke" ? "text" : "karaoke"))}
         >
@@ -212,7 +212,8 @@ export function LyricsPanel() {
         <button
           type="button"
           className="dock-tool"
-          title={t("dock.fontSmaller")}
+          data-tip={t("dock.fontSmaller")}
+          aria-label={t("dock.fontSmaller")}
           onClick={() => setFontSize((value) => Math.max(10, value - 1))}
         >
           A-
@@ -220,7 +221,8 @@ export function LyricsPanel() {
         <button
           type="button"
           className="dock-tool"
-          title={t("dock.fontLarger")}
+          data-tip={t("dock.fontLarger")}
+          aria-label={t("dock.fontLarger")}
           onClick={() => setFontSize((value) => Math.min(18, value + 1))}
         >
           A+

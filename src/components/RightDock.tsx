@@ -67,7 +67,7 @@ export function RightDock() {
           type="button"
           className={`dock-tab${ui.dockTab === "text" ? " active" : ""}`}
           onClick={() => setDockTab("text")}
-          title={t("dock.text")}
+          data-tip={t("dock.text")}
           aria-label={t("dock.text")}
         >
           <Icon name="lyrics" />
@@ -76,7 +76,7 @@ export function RightDock() {
           type="button"
           className={`dock-tab${ui.dockTab === "queue" ? " active" : ""}`}
           onClick={() => setDockTab("queue")}
-          title={t("dock.queue")}
+          data-tip={t("dock.queue")}
           aria-label={t("dock.queue")}
         >
           <Icon name="queue" />
@@ -85,7 +85,7 @@ export function RightDock() {
         <button
           type="button"
           className="dock-tool"
-          title={t("dock.close")}
+          data-tip={t("dock.close")}
           aria-label={t("dock.close")}
           onClick={() => setDockOpen(false)}
         >

@@ -41,6 +41,61 @@
   --icon-size: 16px;
   --icon-size-sm: 13px;
   --icon-size-lg: 20px;
+
+  /* Shape of the theme: the terminal theme is square, sharp and quiet. */
+  --scrollbar-width: 8px;
+  --scrollbar-radius: 0px;
+  --scrollbar-thumb: var(--border-strong);
+  --scrollbar-thumb-hover: var(--accent-line);
+  --scrollbar-track: transparent;
+
+  --focus-width: 1px;
+  --focus-style: solid;
+  --focus-color: var(--accent);
+  --focus-blur: 0px;
+  --focus-offset: 2px;
+
+  --input-radius: 2px;
+  --btn-radius: var(--radius);
+  --input-shadow: none;
+  --btn-shadow: none;
+
+  --divider-height: 1px;
+  --divider-color: var(--border);
+  --divider-bg: var(--border);
+
+  --badge-radius: 2px;
+  --badge-padding: 1px 5px;
+  --badge-font: var(--font-mono);
+  --badge-shadow: none;
+
+  --toggle-width: 32px;
+  --toggle-height: 17px;
+  --toggle-radius: 9px;
+  --toggle-knob-size: 11px;
+  --toggle-knob-radius: 50%;
+  --toggle-knob-offset: 2px;
+  --toggle-shift: 15px;
+
+  --modal-duration: 0ms;
+  --modal-ease: linear;
+  --modal-transform: none;
+
+  --tooltip-radius: 2px;
+  --tooltip-shadow: none;
+  --tooltip-font: var(--font-mono);
+  --tooltip-bg: var(--bg-raised);
+  --tooltip-fg: var(--text);
+  --tooltip-size: 10px;
+
+  --progress-height: 6px;
+  --progress-radius: 0px;
+  --progress-bg: var(--bg-well);
+  --progress-thumb: 10px;
+  --progress-fill: var(--accent);
+
+  --cover-radius: 0px;
+  --avatar-radius: 0px;
   --panel-shadow: none;
   --panel-blur: none;
   --sidebar-w: 240px;
@@ -97,6 +152,52 @@
 /* ---------------- theme: Windows 11 ---------------- */
 
 html[data-theme="win11"] {
+  /* Windows 11: soft surfaces, rounded corners, a quiet scrollbar. */
+  --scrollbar-width: 10px;
+  --scrollbar-radius: 6px;
+  --scrollbar-thumb: rgba(255, 255, 255, 0.22);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.38);
+  --scrollbar-track: transparent;
+
+  --focus-width: 2px;
+  --focus-style: solid;
+  --focus-color: var(--accent);
+  --focus-blur: 6px;
+  --focus-offset: 2px;
+
+  --input-radius: 5px;
+  --btn-radius: 5px;
+  --input-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --btn-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+
+  --divider-height: 1px;
+  --divider-color: var(--border-strong);
+  --divider-bg: var(--border-strong);
+
+  --badge-radius: 8px;
+  --badge-padding: 2px 8px;
+  --badge-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+
+  --toggle-width: 34px;
+  --toggle-height: 19px;
+  --toggle-radius: 10px;
+  --toggle-knob-size: 13px;
+  --toggle-knob-offset: 2px;
+  --toggle-shift: 17px;
+
+  --modal-duration: 200ms;
+  --modal-ease: cubic-bezier(0.2, 0, 0, 1);
+  --modal-transform: none;
+
+  --tooltip-radius: 6px;
+  --tooltip-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+
+  --progress-height: 6px;
+  --progress-radius: 3px;
+  --progress-fill: var(--accent);
+
+  --cover-radius: 6px;
+  --avatar-radius: 8px;
   --bg-root: #0a0e15;
   --bg-shell: #0e141f;
   --bg-panel: #161f2c;
@@ -129,6 +230,52 @@ html[data-theme="win11"] .panel-head {
 /* ---------------- theme: liquid glass ---------------- */
 
 html[data-theme="glass"] {
+  /* Liquid glass: wide frosted scrollbars, soft glow, floating panels. */
+  --scrollbar-width: 12px;
+  --scrollbar-radius: 8px;
+  --scrollbar-thumb: rgba(255, 255, 255, 0.14);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.28);
+  --scrollbar-track: transparent;
+
+  --focus-width: 2px;
+  --focus-style: solid;
+  --focus-color: rgba(255, 255, 255, 0.78);
+  --focus-blur: 10px;
+  --focus-offset: 2px;
+
+  --input-radius: 10px;
+  --btn-radius: 10px;
+  --input-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --btn-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+
+  --divider-height: 1px;
+  --divider-color: rgba(255, 255, 255, 0.12);
+  --divider-bg: rgba(255, 255, 255, 0.12);
+
+  --badge-radius: 10px;
+  --badge-padding: 2px 9px;
+  --badge-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+
+  --toggle-width: 36px;
+  --toggle-height: 20px;
+  --toggle-radius: 10px;
+  --toggle-knob-size: 16px;
+  --toggle-knob-offset: 1px;
+  --toggle-shift: 19px;
+
+  --modal-duration: 300ms;
+  --modal-ease: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --modal-transform: scale(0.96);
+
+  --tooltip-radius: 10px;
+  --tooltip-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+
+  --progress-height: 7px;
+  --progress-radius: 4px;
+  --progress-fill: var(--accent);
+
+  --cover-radius: 14px;
+  --avatar-radius: 16px;
   --bg-root: #05070a;
   --bg-shell: rgba(12, 16, 24, 0.58);
   --bg-panel: rgba(255, 255, 255, 0.055);

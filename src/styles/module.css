@@ -832,3 +832,38 @@
   box-shadow: inset 2px 0 var(--accent);
 }
 
+
+/* ---------------- theme forms of the module interface ---------------- */
+
+.ui-divider {
+  height: var(--divider-height);
+  background: var(--divider-bg);
+}
+
+.ui-badge {
+  border-radius: var(--badge-radius);
+  padding: var(--badge-padding);
+  font-family: var(--badge-font);
+  box-shadow: var(--badge-shadow);
+}
+
+.ui-bar-track {
+  height: var(--progress-height);
+  border-radius: var(--progress-radius);
+  background: var(--progress-bg);
+}
+
+.ui-bar-fill {
+  border-radius: var(--progress-radius);
+  background: var(--progress-fill);
+}
+
+.ui-hero-cover,
+.ui-card-cover,
+.ui-track-cover {
+  border-radius: var(--cover-radius);
+}
+
+.ui-image {
+  border-radius: var(--avatar-radius);
+}

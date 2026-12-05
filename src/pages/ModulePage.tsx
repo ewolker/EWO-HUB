@@ -162,7 +162,7 @@ export function ModulePage({ id }: { id: string }) {
         <button
           type="button"
           className="crumb-link"
-          title={t("module.back")}
+          data-tip={t("module.back")}
           aria-label={t("module.back")}
           onClick={() => void dispatch({ type: "action", action: "back" })}
         >

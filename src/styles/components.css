@@ -2319,3 +2319,193 @@ input.ctl-num:focus { border-color: var(--accent-line); }
   .wallpaper-block { flex-direction: column; }
   .wallpaper-actions { width: 100%; }
 }
+
+/* ---------------- theme forms ---------------- */
+
+/*
+ * The form of the interface belongs to the theme: the tokens live in
+ * tokens.css, set once for the terminal theme and overridden by the modern
+ * ones. Every rule below only reads them.
+ */
+
+/* Scrollbars. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+::-webkit-scrollbar {
+  width: var(--scrollbar-width);
+  height: var(--scrollbar-width);
+}
+
+::-webkit-scrollbar-track {
+  background: var(--scrollbar-track);
+  border-radius: var(--scrollbar-radius);
+}
+
+::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: var(--scrollbar-radius);
+  background: var(--scrollbar-thumb);
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* Focus ring. */
+html[data-theme] :is(a, button, input, select, textarea, [tabindex]):focus-visible {
+  outline: var(--focus-width) var(--focus-style) var(--focus-color);
+  outline-offset: var(--focus-offset);
+  box-shadow: 0 0 var(--focus-blur) var(--focus-color);
+}
+
+/* Controls. */
+.btn {
+  border-radius: var(--btn-radius);
+  box-shadow: var(--btn-shadow);
+}
+
+.input,
+.select {
+  border-radius: var(--input-radius);
+  box-shadow: var(--input-shadow);
+}
+
+/* Labels. */
+.badge,
+.dock-badge {
+  border-radius: var(--badge-radius);
+  padding: var(--badge-padding);
+  font-family: var(--badge-font);
+  box-shadow: var(--badge-shadow);
+}
+
+/* Toggles. */
+.switch {
+  width: var(--toggle-width);
+  height: var(--toggle-height);
+  border-radius: var(--toggle-radius);
+}
+
+.switch::after {
+  width: var(--toggle-knob-size);
+  height: var(--toggle-knob-size);
+  top: var(--toggle-knob-offset);
+  left: var(--toggle-knob-offset);
+  border-radius: var(--toggle-knob-radius);
+}
+
+.switch.on::after {
+  transform: translateX(var(--toggle-shift));
+}
+
+/* Floating panels. */
+@keyframes hub-panel-in {
+  from {
+    opacity: 0;
+    transform: var(--modal-transform);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes hub-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.palette,
+.right-dock {
+  animation: hub-panel-in var(--modal-duration) var(--modal-ease) both;
+}
+
+.palette-backdrop,
+.toast {
+  animation: hub-fade-in var(--modal-duration) var(--modal-ease) both;
+}
+
+/* Progress of the player. */
+.player-range::-webkit-slider-runnable-track {
+  height: var(--progress-height);
+  border-radius: var(--progress-radius);
+  background: linear-gradient(
+    90deg,
+    var(--progress-fill) 0 var(--range-fill),
+    var(--line2) var(--range-fill) 100%
+  );
+}
+
+.player-range::-webkit-slider-thumb {
+  width: var(--progress-thumb);
+  height: var(--progress-thumb);
+  margin-top: calc((var(--progress-height) - var(--progress-thumb)) / 2);
+  border-radius: var(--progress-radius);
+}
+
+.player-range::-moz-range-track {
+  height: var(--progress-height);
+  border-radius: var(--progress-radius);
+}
+
+.player-range::-moz-range-progress {
+  height: var(--progress-height);
+  border-radius: var(--progress-radius);
+  background: var(--progress-fill);
+}
+
+.player-range::-moz-range-thumb {
+  width: var(--progress-thumb);
+  height: var(--progress-thumb);
+  border-radius: var(--progress-radius);
+}
+
+/* Separators. */
+.crumb-sep {
+  color: var(--divider-color);
+}
+
+/* Tooltips of the shell. */
+[data-tip] {
+  position: relative;
+}
+
+[data-tip]::after {
+  content: attr(data-tip);
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  z-index: 40;
+  transform: translateX(-50%);
+  padding: 3px 7px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--tooltip-radius);
+  background: var(--tooltip-bg);
+  color: var(--tooltip-fg);
+  font-family: var(--tooltip-font);
+  font-size: var(--tooltip-size);
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  box-shadow: var(--tooltip-shadow);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur) var(--ease);
+}
+
+[data-tip]:hover::after,
+[data-tip]:focus-visible::after {
+  opacity: 1;
+}
