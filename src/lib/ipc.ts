@@ -8,6 +8,7 @@ import type {
   Diagnostics,
   LogEntry,
   MediaState,
+  MediaTrack,
   ModuleInfo,
   ModulePackagePreview,
   ModuleView,
@@ -39,6 +40,8 @@ export const hub = {
     invoke<ModuleInfo>("set_module_permission", { id, permission, granted }),
   mediaState: () => invoke<MediaState>("get_media_state"),
   controlMedia: (action: string) => invoke<MediaState>("control_media", { action }),
+  restoreQueue: (queue: MediaTrack[], index: number) =>
+    invoke<MediaState>("restore_queue", { queue, index }),
   trackLyrics: (
     trackId: string,
     title: string,

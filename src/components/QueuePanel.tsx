@@ -1,0 +1,93 @@
+import { useState } from "react";
+
+import { useI18n } from "../i18n";
+import type { MediaTrack } from "../lib/types";
+import { useHub } from "../state/app-state";
+
+export function QueuePanel() {
+  const { t } = useI18n();
+  const { media, controlMedia, restoreQueue, notify } = useHub();
+  const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const queue = media?.queue ?? [];
+  const currentIndex = media?.index ?? 0;
+
+  const clear = () => {
+    if (!media || queue.length <= 1) return;
+    const snapshot = { queue: [...queue], index: currentIndex };
+    void controlMedia("clearQueue").then(() => {
+      notify(t("dock.clear"), {
+        label: t("common.undo"),
+        run: () => void restoreQueue(snapshot.queue, snapshot.index),
+      });
+    });
+  };
+
+  const dropOn = (index: number) => {
+    if (dragIndex === null || dragIndex === index) return;
+    void controlMedia(`move:${dragIndex}:${index}`);
+    setDragIndex(null);
+  };
+
+  const renderTrack = (track: MediaTrack, index: number) => (
+    <div
+      key={`${track.id}-${index}`}
+      className={`dock-track${index === currentIndex ? " active" : ""}`}
+      draggable
+      onDragStart={() => setDragIndex(index)}
+      onDragOver={(event) => event.preventDefault()}
+      onDrop={() => dropOn(index)}
+      onDragEnd={() => setDragIndex(null)}
+      title={t("dock.reorder")}
+    >
+      {track.coverUrl ? (
+        <img className="dock-track-cover" src={track.coverUrl} alt="" draggable={false} />
+      ) : (
+        <div className="dock-track-cover empty">[~]</div>
+      )}
+      <button
+        type="button"
+        className="dock-track-main"
+        onClick={() => void controlMedia(`jump:${index}`)}
+        title={t("dock.play")}
+      >
+        <span className="dock-track-title">{track.title}</span>
+        <span className="dock-track-sub">{track.artists.join(", ")}</span>
+      </button>
+      {media?.preview && index === currentIndex ? (
+        <span className="dock-track-flag" title={t("dock.previewLimit")}>
+          30s
+        </span>
+      ) : null}
+      {track.liked ? <span className="dock-track-liked">&lt;3</span> : null}
+      <button
+        type="button"
+        className="dock-track-remove"
+        onClick={() => void controlMedia(`remove:${index}`)}
+        title={t("dock.remove")}
+      >
+        [x]
+      </button>
+    </div>
+  );
+
+  return (
+    <div className="dock-pane">
+      <div className="dock-subhead">
+        <span className="dock-source">
+          {t("player.trackNumber", { index: currentIndex + 1, total: queue.length })}
+        </span>
+        <span className="grow" />
+        <button type="button" className="dock-tool" onClick={clear} title={t("dock.clear")}>
+          clear
+        </button>
+      </div>
+      <div className="dock-queue">
+        {queue.length === 0 ? (
+          <p className="dock-note">{t("dock.queueEmpty")}</p>
+        ) : (
+          queue.map(renderTrack)
+        )}
+      </div>
+    </div>
+  );
+}

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactElement } from "react";
 
 import { useI18n } from "../i18n";
 import type { StringKey } from "../i18n/strings";
-import type { Tone, UiNode } from "../lib/types";
+import type { Tone, UiNode, UiTimedLyrics } from "../lib/types";
 
 interface Props {
   node: UiNode | null;
@@ -10,6 +10,7 @@ interface Props {
   onInput: (nodeId: string, value: string) => void;
   onGrant: (permission: string) => void;
   onOpenUrl: (url: string) => void;
+  onTimedLyrics: (view: UiTimedLyrics) => void;
 }
 
 function toneClass(tone?: Tone): string {
@@ -37,12 +38,12 @@ function formatPlayedAt(ms?: number): string {
  * language of every module identical and keeps third party code away from
  * the application window.
  */
-export default function ModuleView({ node, onAction, onInput, onGrant, onOpenUrl }: Props) {
+export default function ModuleView({ node, onAction, onInput, onGrant, onOpenUrl, onTimedLyrics }: Props) {
   const { t } = useI18n();
   if (!node) {
     return <div className="ui-empty">{t("module.noView")}</div>;
   }
-  return <>{renderNode(node, { onAction, onInput, onGrant, onOpenUrl, t })}</>;
+  return <>{renderNode(node, { onAction, onInput, onGrant, onOpenUrl, onTimedLyrics, t })}</>;
 }
 
 type Translate = (key: StringKey, params?: Record<string, string | number>) => string;
@@ -52,7 +53,47 @@ interface Handlers {
   onInput: (nodeId: string, value: string) => void;
   onGrant: (permission: string) => void;
   onOpenUrl: (url: string) => void;
+  onTimedLyrics: (view: UiTimedLyrics) => void;
   t: Translate;
+}
+
+function ShelfTrack({ children }: { children: ReactElement[] }) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const scroll = (direction: number) => {
+    const box = ref.current;
+    if (!box) return;
+    const reduced = document.documentElement.dataset.motion === "reduced";
+    box.scrollBy({
+      left: direction * Math.max(240, box.clientWidth / 2),
+      behavior: reduced ? "auto" : "smooth",
+    });
+  };
+  return (
+    <div className="ui-shelf-wrap">
+      <button type="button" className="ui-shelf-arrow" onClick={() => scroll(-1)} aria-label="‹">
+        ‹
+      </button>
+      <div className="ui-shelf-track" ref={ref}>
+        {children}
+      </div>
+      <button type="button" className="ui-shelf-arrow" onClick={() => scroll(1)} aria-label="›">
+        ›
+      </button>
+    </div>
+  );
+}
+
+function TimedLyricsView({
+  node,
+  onTimedLyrics,
+}: {
+  node: UiTimedLyrics;
+  onTimedLyrics: (view: UiTimedLyrics) => void;
+}) {
+  useEffect(() => {
+    onTimedLyrics(node);
+  }, [node, onTimedLyrics]);
+  return null;
 }
 
 function renderNode(node: UiNode, handlers: Handlers): ReactElement {
@@ -341,13 +382,13 @@ function renderNode(node: UiNode, handlers: Handlers): ReactElement {
               </button>
             ) : null}
           </div>
-          <div className="ui-shelf-track">
+          <ShelfTrack>
             {(node.children ?? []).map((child, index) => (
               <div className="ui-shelf-item" key={child.id ?? index}>
                 {renderNode(child, handlers)}
               </div>
             ))}
-          </div>
+          </ShelfTrack>
         </section>
       );
 
@@ -432,6 +473,9 @@ function renderNode(node: UiNode, handlers: Handlers): ReactElement {
           ) : null}
         </div>
       );
+
+    case "timedLyrics":
+      return <TimedLyricsView node={node} onTimedLyrics={handlers.onTimedLyrics} />;
 
     default:
       return <div className="ui-empty">{handlers.t("module.unknownNode")}</div>;

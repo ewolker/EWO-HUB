@@ -176,6 +176,7 @@ extern "C" {
 | `playlist` | `uid`, `kind` | плейлист с первыми 200 треками |
 | `like` | `trackId`, `liked` | `{liked}` |
 | `lyrics` | `trackId`, `title?`, `artist?` | `{trackId, source, text, note}` — текст песни |
+| `timedLyrics` | `trackId`, `title?`, `artist?`, `album?`, `durationMs?` | `{trackId, source, lines}` — текст с таймкодами |
 | `wave` | `station?`, `queue?` | `{station, batchId?, tracks}` — следующая партия персонального радио |
 | `waveFeedback` | `station?`, `type`, `trackId?`, `batchId?`, `totalPlayedSeconds?` | `{accepted: true}` |
 
@@ -310,6 +311,7 @@ LRCLIB дополнительно разбирает `lyricsfile` YAML: если
 | `shelf` | `title`, `subtitle`, `action`, `actionLabel`, `children` | Горизонтальная полка карточек. |
 | `card` | `cover`, `title`, `subtitle`, `badge`, `action` | Карточка обложки; нажатие приходит событием `action`. |
 | `track` | `index`, `cover`, `title`, `subtitle`, `duration`, `active`, `liked`, `preview`, `unavailable`, `playAction`, `likeAction` | Строка трека с воспроизведением и лайком. |
+| `timedLyrics` | `lines: [{text, startMs, endMs?, words?}]`, `source?`, `sync`, `trackId?` | Необязательный узел: синхронизированный текст для дока оболочки. Старые оболочки игнорируют неизвестный тип. |
 | `divider`, `spacer` | — | Разделители. |
 
 Общий для всех узлов атрибут `tone`: `default`, `muted`, `ok`, `warn`, `err`, `accent`.

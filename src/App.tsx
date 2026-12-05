@@ -1,5 +1,7 @@
 import { useEffect } from "react";
 
+import { CommandPalette } from "./components/CommandPalette";
+import { RightDock } from "./components/RightDock";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 import { PlayerBar } from "./components/PlayerBar";
@@ -12,11 +14,33 @@ import { SettingsPage } from "./pages/SettingsPage";
 import { StorePage } from "./pages/StorePage";
 import { AppProvider, useHub } from "./state/app-state";
 
+const PAGES = ["home", "modules", "store", "settings"] as const;
+
+function isTyping(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
 function Shell() {
-  const { route, navigate, settings, info, ui, setSidebarCollapsed } = useHub();
+  const {
+    route,
+    navigate,
+    settings,
+    info,
+    ui,
+    overlay,
+    setOverlay,
+    setSidebarCollapsed,
+    setDockOpen,
+    setDockTab,
+    playbackPosition,
+    volume,
+    setVolume,
+    controlMedia,
+  } = useHub();
   const { t } = useI18n();
 
-  // Theme and motion preferences are applied to the document root.
   useEffect(() => {
     const root = document.documentElement;
     root.dataset.accent = settings?.accent ?? "green";
@@ -25,34 +49,100 @@ function Shell() {
     root.style.setProperty("--fs", `${(13 * (settings?.fontScale ?? 1)).toFixed(2)}px`);
   }, [settings, ui.density]);
 
-  // Keyboard navigation: Ctrl+1..4 switches pages, Escape returns home.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (!event.ctrlKey || event.altKey || event.metaKey) return;
-      const pages = [
-        { name: "home" },
-        { name: "modules" },
-        { name: "store" },
-        { name: "settings" },
-      ] as const;
-      const index = Number(event.key) - 1;
-      if (index >= 0 && index < pages.length) {
-        event.preventDefault();
-        navigate(pages[index]);
+      if (event.key === "Escape") {
+        if (overlay === "palette") {
+          event.preventDefault();
+          setOverlay(null);
+        } else if (ui.dockOpen) {
+          event.preventDefault();
+          setDockOpen(false);
+        } else if (route.name !== "home") {
+          event.preventDefault();
+          navigate({ name: "home" });
+        }
+        return;
+      }
+
+      if (event.ctrlKey && !event.altKey && !event.metaKey) {
+        const match = /^Digit([1-4])$/.exec(event.code);
+        if (match) {
+          event.preventDefault();
+          navigate({ name: PAGES[Number(match[1]) - 1] });
+          return;
+        }
+        if (event.code === "KeyK") {
+          event.preventDefault();
+          setOverlay("palette");
+        }
+        return;
+      }
+      if (event.ctrlKey || event.altKey || event.metaKey) return;
+      if (isTyping(event.target)) return;
+
+      switch (event.code) {
+        case "Space":
+          event.preventDefault();
+          void controlMedia("toggle");
+          break;
+        case "ArrowLeft":
+          event.preventDefault();
+          window.dispatchEvent(
+            new CustomEvent("hub://seek", { detail: playbackPosition - (event.shiftKey ? 30 : 5) }),
+          );
+          break;
+        case "ArrowRight":
+          event.preventDefault();
+          window.dispatchEvent(
+            new CustomEvent("hub://seek", { detail: playbackPosition + (event.shiftKey ? 30 : 5) }),
+          );
+          break;
+        case "ArrowUp":
+          event.preventDefault();
+          setVolume(volume + 0.05);
+          break;
+        case "ArrowDown":
+          event.preventDefault();
+          setVolume(volume - 0.05);
+          break;
+        case "KeyL":
+          event.preventDefault();
+          setDockTab("text");
+          break;
+        case "KeyQ":
+          event.preventDefault();
+          setDockTab("queue");
+          break;
+        case "BracketLeft":
+          event.preventDefault();
+          setSidebarCollapsed(!ui.sidebarCollapsed);
+          break;
+        case "Slash":
+          event.preventDefault();
+          setOverlay("palette");
+          break;
+        default:
+          break;
       }
     };
-
-    const onEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") navigate({ name: "home" });
-    };
-
     window.addEventListener("keydown", onKey);
-    window.addEventListener("keydown", onEscape);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("keydown", onEscape);
-    };
-  }, [navigate]);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [
+    overlay,
+    setOverlay,
+    ui.dockOpen,
+    ui.sidebarCollapsed,
+    route.name,
+    navigate,
+    setDockOpen,
+    setDockTab,
+    setSidebarCollapsed,
+    playbackPosition,
+    volume,
+    setVolume,
+    controlMedia,
+  ]);
 
   return (
     <div className="app">
@@ -84,9 +174,11 @@ function Shell() {
           {route.name === "settings" ? <SettingsPage /> : null}
           {route.name === "module" ? <ModulePage id={route.id} /> : null}
         </main>
+        <RightDock />
       </div>
 
       <PlayerBar />
+      <CommandPalette />
       <StatusBar />
       <Toast />
     </div>

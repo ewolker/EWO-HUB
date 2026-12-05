@@ -90,6 +90,13 @@ pub struct MediaState {
     /// Radio station of the session, for example `user:onyourwave`.
     #[serde(default)]
     pub station: Option<String>,
+    /// Shuffle mode is never enabled for radio sessions in the interface, but
+    /// the flag itself is part of the shared player state.
+    #[serde(default)]
+    pub shuffle: bool,
+    /// `off`, `all` or `one`. An empty value is treated as `off` by old states.
+    #[serde(default)]
+    pub repeat: String,
     /// Batch marker of the current radio batch. Never leaves the host.
     #[serde(default, skip_serializing)]
     pub batch_id: Option<String>,
@@ -566,6 +573,18 @@ impl MediaService {
             }
         }
 
+        if delta > 0 && start.repeat == "one" {
+            return self.jump(start.index);
+        }
+        if delta > 0 && start.shuffle && start.station.is_none() && start.queue.len() > 1 {
+            let seed = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|value| value.subsec_nanos() as usize)
+                .unwrap_or(0);
+            let offset = 1 + seed % (start.queue.len() - 1);
+            return self.jump((start.index + offset) % start.queue.len());
+        }
+
         if delta > 0 && start.index + 1 >= start.queue.len() {
             if let Some(station) = start.station.clone() {
                 if let Some(snapshot) = self.step_forward(&start) {
@@ -834,6 +853,195 @@ impl MediaService {
                 snapshot
             }
         }
+    }
+
+    /// Starts a queue item directly. Used by queue clicks and exact repeats.
+    pub fn jump(&self, index: usize) -> MediaState {
+        let start = self.snapshot();
+        if start.queue.is_empty() {
+            return start;
+        }
+        let index = index.min(start.queue.len() - 1);
+        let mut track = start.queue[index].clone();
+        let mut queue = start.queue.clone();
+        self.apply_cached_likes(&mut track, &mut queue);
+        let resolved = self.music.stream_url(&track.id);
+
+        let mut state = self.lock();
+        if state.revision != start.revision {
+            return state.clone();
+        }
+        match resolved {
+            Ok((url, preview)) => {
+                if let (Some(station), Some(previous)) =
+                    (state.station.clone(), start.track.as_ref())
+                {
+                    if previous.id != track.id {
+                        self.report(
+                            &station,
+                            "skip",
+                            Some(&previous.id),
+                            state.batch_id.as_deref(),
+                            None,
+                        );
+                    }
+                }
+                state.queue = queue;
+                state.index = index;
+                state.track = Some(track.clone());
+                state.url = Some(url);
+                state.playing = true;
+                state.preview = preview;
+                state.error = None;
+                state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+                let snapshot = state.clone();
+                drop(state);
+                self.record_history(&track, snapshot.station.as_deref(), &snapshot.owner);
+                if let Some(station) = snapshot.station.clone() {
+                    self.report(
+                        &station,
+                        "trackStarted",
+                        Some(&track.id),
+                        snapshot.batch_id.as_deref(),
+                        None,
+                    );
+                }
+                self.publish(snapshot.clone());
+                snapshot
+            }
+            Err(err) => {
+                state.error = Some(err.message);
+                state.playing = false;
+                state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+                let snapshot = state.clone();
+                drop(state);
+                self.publish(snapshot.clone());
+                snapshot
+            }
+        }
+    }
+
+    /// Replaces the queue without changing the playing track. Used by undo.
+    pub fn restore_queue(&self, queue: Vec<MediaTrack>, index: usize) -> MediaState {
+        let mut state = self.lock();
+        if queue.is_empty() {
+            return state.clone();
+        }
+        state.queue = queue;
+        state.index = index.min(state.queue.len() - 1);
+        state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let snapshot = state.clone();
+        drop(state);
+        self.publish(snapshot.clone());
+        snapshot
+    }
+
+    /// Removes one queue item. Removing the playing track starts its neighbour.
+    pub fn remove_at(&self, index: usize) -> MediaState {
+        let start = self.snapshot();
+        if index >= start.queue.len() {
+            return start;
+        }
+        let current_id = start.track.as_ref().map(|track| track.id.clone());
+        let mut queue = start.queue.clone();
+        queue.remove(index);
+        let new_index = current_id
+            .as_ref()
+            .and_then(|id| queue.iter().position(|track| &track.id == id))
+            .unwrap_or_else(|| index.min(queue.len().saturating_sub(1)));
+        let current_removed = current_id
+            .as_ref()
+            .map(|id| !queue.iter().any(|track| &track.id == id))
+            .unwrap_or(false);
+        {
+            let mut state = self.lock();
+            if state.revision != start.revision {
+                return state.clone();
+            }
+            state.queue = queue.clone();
+            state.index = new_index;
+            state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+            let snapshot = state.clone();
+            drop(state);
+            self.publish(snapshot.clone());
+            if !current_removed {
+                return snapshot;
+            }
+        }
+        if queue.is_empty() {
+            self.stop()
+        } else {
+            self.jump(new_index)
+        }
+    }
+
+    /// Moves a queue item without interrupting playback.
+    pub fn move_track(&self, from: usize, to: usize) -> MediaState {
+        let start = self.snapshot();
+        if from >= start.queue.len() || to >= start.queue.len() || from == to {
+            return start;
+        }
+        let mut queue = start.queue.clone();
+        let item = queue.remove(from);
+        queue.insert(to, item);
+        let current_id = start.track.as_ref().map(|track| track.id.clone());
+        let index = current_id
+            .as_ref()
+            .and_then(|id| queue.iter().position(|track| &track.id == id))
+            .unwrap_or(start.index);
+        let mut state = self.lock();
+        if state.revision != start.revision {
+            return state.clone();
+        }
+        state.queue = queue;
+        state.index = index;
+        state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let snapshot = state.clone();
+        drop(state);
+        self.publish(snapshot.clone());
+        snapshot
+    }
+
+    /// Leaves only the playing track in the queue; the undo belongs to the UI.
+    pub fn clear_queue(&self) -> MediaState {
+        let start = self.snapshot();
+        let queue = start.track.clone().into_iter().collect::<Vec<_>>();
+        let mut state = self.lock();
+        if state.revision != start.revision {
+            return state.clone();
+        }
+        state.queue = queue;
+        state.index = 0;
+        state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let snapshot = state.clone();
+        drop(state);
+        self.publish(snapshot.clone());
+        snapshot
+    }
+
+    pub fn set_shuffle(&self, enabled: bool) -> MediaState {
+        let mut state = self.lock();
+        state.shuffle = enabled;
+        state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let snapshot = state.clone();
+        drop(state);
+        self.publish(snapshot.clone());
+        snapshot
+    }
+
+    pub fn cycle_repeat(&self) -> MediaState {
+        let mut state = self.lock();
+        let next = match state.repeat.as_str() {
+            "all" => "one",
+            "one" => "off",
+            _ => "all",
+        };
+        state.repeat = next.to_string();
+        state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let snapshot = state.clone();
+        drop(state);
+        self.publish(snapshot.clone());
+        snapshot
     }
 
     fn fail(&self, start: &MediaState, message: String) -> MediaState {

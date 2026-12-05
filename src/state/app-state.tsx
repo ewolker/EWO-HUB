@@ -17,6 +17,9 @@ import type {
   Settings,
   SystemMetrics,
   UiSettings,
+  MediaState,
+  MediaTrack,
+  UiTimedLyrics,
 } from "../lib/types";
 
 export type Route =
@@ -25,10 +28,26 @@ export type Route =
 
 export type ToastAction = { label: string; run: () => void };
 
+const VOLUME_KEY = "ewo.player.volume";
+
+function storedVolume(): number {
+  const raw = window.localStorage.getItem(VOLUME_KEY);
+  if (raw === null) return 0.8;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 && value <= 1 ? value : 0.8;
+}
+
 interface HubContextValue {
   info: AppInfo | null;
   settings: Settings | null;
   modules: ModuleInfo[];
+  media: MediaState | null;
+  playbackPosition: number;
+  playbackDuration: number;
+  seekTarget: { seconds: number; token: number } | null;
+  lyricLine: string | null;
+  moduleLyrics: UiTimedLyrics | null;
+  volume: number;
   diagnostics: Diagnostics | null;
   systemMetrics: SystemMetrics | null;
   route: Route;
@@ -41,6 +60,13 @@ interface HubContextValue {
   refreshDiagnostics: () => Promise<void>;
   refreshSystemMetrics: () => Promise<void>;
   saveSettings: (next: Settings) => Promise<void>;
+  controlMedia: (action: string) => Promise<MediaState | null>;
+  restoreQueue: (queue: MediaTrack[], index: number) => Promise<void>;
+  setPlayback: (position: number, duration: number) => void;
+  seekTo: (seconds: number) => void;
+  setLyricLine: (line: string | null) => void;
+  setModuleLyrics: (view: UiTimedLyrics | null) => void;
+  setVolume: (value: number) => void;
   updateUi: (patch: Partial<UiSettings>) => void;
   notify: (message: string | null, action?: ToastAction) => void;
   setOverlay: (overlay: "palette" | null) => void;
@@ -65,6 +91,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [modules, setModules] = useState<ModuleInfo[]>([]);
+  const [media, setMedia] = useState<MediaState | null>(null);
+  const [playbackPosition, setPlaybackPosition] = useState(0);
+  const [playbackDuration, setPlaybackDuration] = useState(0);
+  const [seekTarget, setSeekTarget] = useState<{ seconds: number; token: number } | null>(null);
+  const [lyricLine, setLyricLineState] = useState<string | null>(null);
+  const [moduleLyrics, setModuleLyricsState] = useState<UiTimedLyrics | null>(null);
+  const [volume, setVolumeState] = useState(storedVolume);
   const [diagnostics, setDiagnostics] = useState<Diagnostics | null>(null);
   const [systemMetrics, setSystemMetrics] = useState<SystemMetrics | null>(null);
   const [route, setRoute] = useState<Route>({ name: "home" });
@@ -110,6 +143,49 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const controlMedia = useCallback(
+    async (action: string): Promise<MediaState | null> => {
+      try {
+        const next = await hub.controlMedia(action);
+        setMedia(next);
+        return next;
+      } catch (err) {
+        notify(errorMessage(err));
+        return null;
+      }
+    },
+    [notify],
+  );
+
+  const restoreQueue = useCallback(
+    async (queue: MediaTrack[], index: number) => {
+      try {
+        setMedia(await hub.restoreQueue(queue, index));
+      } catch (err) {
+        notify(errorMessage(err));
+      }
+    },
+    [notify],
+  );
+
+  const setPlayback = useCallback((position: number, duration: number) => {
+    setPlaybackPosition(position);
+    if (Number.isFinite(duration) && duration > 0) setPlaybackDuration(duration);
+  }, []);
+
+  const seekTo = useCallback((seconds: number) => {
+    setSeekTarget({ seconds, token: Date.now() });
+  }, []);
+
+  const setLyricLine = useCallback((line: string | null) => setLyricLineState(line), []);
+  const setModuleLyrics = useCallback((view: UiTimedLyrics | null) => setModuleLyricsState(view), []);
+
+  const setVolume = useCallback((value: number) => {
+    const next = Math.min(1, Math.max(0, value));
+    setVolumeState(next);
+    window.localStorage.setItem(VOLUME_KEY, String(next));
+  }, []);
+
   const ui = useMemo(() => uiOf(settings), [settings]);
 
   const updateUi = useCallback(
@@ -143,15 +219,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     void (async () => {
       try {
-        const [appInfo, storedSettings, installedModules] = await Promise.all([
+        const [appInfo, storedSettings, installedModules, mediaState] = await Promise.all([
           hub.appInfo(),
           hub.settings(),
           hub.modules(),
+          hub.mediaState(),
         ]);
         if (cancelled) return;
         setInfo(appInfo);
         setSettings(storedSettings);
         setModules(installedModules);
+        setMedia(mediaState);
         const startPage = storedSettings.startupPage as "home" | "modules" | "store" | "settings";
         if (startPage !== "home") {
           setRoute({ name: startPage });
@@ -167,6 +245,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       if (event.kind === "module") {
         void refreshDiagnostics();
+      }
+      if (event.kind === "media" && event.name === "state") {
+        setMedia(event.payload as MediaState);
       }
     });
 
@@ -198,6 +279,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
       info,
       settings,
       modules,
+      media,
+      playbackPosition,
+      playbackDuration,
+      seekTarget,
+      lyricLine,
+      moduleLyrics,
+      volume,
       diagnostics,
       systemMetrics,
       route,
@@ -210,6 +298,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
       refreshDiagnostics,
       refreshSystemMetrics,
       saveSettings,
+      controlMedia,
+      restoreQueue,
+      setPlayback,
+      seekTo,
+      setLyricLine,
+      setModuleLyrics,
+      setVolume,
       updateUi,
       notify,
       setOverlay,
@@ -222,6 +317,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
       info,
       settings,
       modules,
+      media,
+      playbackPosition,
+      playbackDuration,
+      seekTarget,
+      lyricLine,
+      moduleLyrics,
+      volume,
       diagnostics,
       systemMetrics,
       route,
@@ -234,6 +336,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
       refreshDiagnostics,
       refreshSystemMetrics,
       saveSettings,
+      controlMedia,
+      restoreQueue,
+      setPlayback,
+      seekTo,
+      setLyricLine,
+      setModuleLyrics,
+      setVolume,
       updateUi,
       notify,
       setOverlay,

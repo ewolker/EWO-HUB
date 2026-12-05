@@ -1043,6 +1043,7 @@ fn sync_media(state: &mut Map<String, Value>, snapshot: &Value) {
         .and_then(Value::as_str)
     {
         state.insert("now_playing".to_string(), json!(id));
+        sync_timed_lyrics(state, snapshot);
     }
     if snapshot
         .get("preview")
@@ -1055,6 +1056,52 @@ fn sync_media(state: &mut Map<String, Value>, snapshot: &Value) {
         );
     }
     sync_wave_from_snapshot(state, snapshot);
+}
+
+/// Adds an optional timed-lyrics node for the shell dock. Modules that do not
+/// implement this node simply never send it; older shells ignore unknown types.
+fn sync_timed_lyrics(state: &mut Map<String, Value>, snapshot: &Value) {
+    let Some(track) = snapshot.get("track").filter(|value| !value.is_null()) else {
+        return;
+    };
+    let id = track.get("id").and_then(Value::as_str).unwrap_or_default();
+    if id.is_empty()
+        || cache(state)
+            .get("timedLyrics")
+            .and_then(|value| value.get("trackId"))
+            .and_then(Value::as_str)
+            == Some(id)
+    {
+        return;
+    }
+    let args = json!({
+        "trackId": id,
+        "title": track.get("title").and_then(Value::as_str).unwrap_or_default(),
+        "artist": track.get("artists").and_then(Value::as_array).map(|items| {
+            items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
+        }).unwrap_or_default(),
+        "album": track.get("album").and_then(Value::as_str),
+        "durationMs": track.get("durationMs").and_then(Value::as_i64),
+    });
+    let Ok(data) = call_service("music", "timedLyrics", args) else {
+        return;
+    };
+    let Some(lines) = data.get("lines").and_then(Value::as_array) else {
+        return;
+    };
+    if lines.is_empty() {
+        return;
+    }
+    cache_mut(state).insert(
+        "timedLyrics".to_string(),
+        json!({
+            "type": "timedLyrics",
+            "trackId": id,
+            "sync": true,
+            "source": data.get("source").cloned().unwrap_or(Value::Null),
+            "lines": lines,
+        }),
+    );
 }
 
 /// Keeps the wave list in step with the queue the host is actually playing.
@@ -1479,6 +1526,9 @@ fn build_ui(request: &Request, state: &Map<String, Value>) -> Value {
     }
 
     children.push(header(request, state));
+    if let Some(node) = state.get("timedLyrics").cloned() {
+        children.push(node);
+    }
     if !request.can(AUDIO) {
         children.push(json!({
             "type": "permission",

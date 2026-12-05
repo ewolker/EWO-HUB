@@ -243,6 +243,7 @@ impl MusicService {
             "playlist" => self.playlist(args),
             "like" => self.like(args),
             "lyrics" => self.lyrics(args),
+            "timedLyrics" => self.timed_lyrics(args),
             "wave" => self.wave(args),
             "waveFeedback" => self.wave_feedback_op(args),
             other => Err(ServiceError::unsupported(format!(

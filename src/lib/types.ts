@@ -189,6 +189,28 @@ export interface TrackTimedLyrics {
   submitterUrl?: string | null;
 }
 
+export interface UiTimedWord {
+  text: string;
+  startMs: number;
+  endMs: number;
+}
+
+export interface UiTimedLine {
+  text: string;
+  startMs: number;
+  endMs?: number;
+  words?: UiTimedWord[];
+}
+
+/** Additive node: a module may hand real time-coded lyrics to the shell dock. */
+export interface UiTimedLyrics extends UiBase {
+  type: "timedLyrics";
+  lines: UiTimedLine[];
+  source?: string | null;
+  sync?: boolean;
+  trackId?: string | null;
+}
+
 export interface MediaState {
   owner: string;
   track: MediaTrack | null;
@@ -200,6 +222,8 @@ export interface MediaState {
   error: string | null;
   /** Radio station of the session, for example `user:onyourwave`. */
   station?: string | null;
+  shuffle: boolean;
+  repeat: "off" | "all" | "one" | "";
   revision: number;
 }
 
@@ -432,4 +456,5 @@ export type UiNode =
   | UiHero
   | UiShelf
   | UiCard
-  | UiTrack;
+  | UiTrack
+  | UiTimedLyrics;

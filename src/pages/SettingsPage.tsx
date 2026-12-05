@@ -18,7 +18,7 @@ const PAGES: Array<[string, StringKey]> = [
   ["settings", "nav.settings"],
 ];
 export function SettingsPage() {
-  const { settings, diagnostics, saveSettings, notify } = useHub();
+  const { settings, diagnostics, saveSettings, notify, ui, updateUi } = useHub();
   const { t } = useI18n();
   const [draft, setDraft] = useState<Settings | null>(settings);
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -114,6 +114,45 @@ export function SettingsPage() {
               aria-label={t("settings.reduceAnimations")}
             />
             <span className="mono-sm">{t("settings.reduceAnimations")}</span>
+          </div>
+        </Panel>
+
+        <Panel title={t("settings.layout")}>
+          <div className="row">
+            <button
+              type="button"
+              className={`switch ${ui.miniLyrics ? "on" : ""}`}
+              onClick={() => updateUi({ miniLyrics: !ui.miniLyrics })}
+              aria-label={t("settings.miniLyrics")}
+            />
+            <span className="mono-sm">{t("settings.miniLyrics")}</span>
+          </div>
+          <div className="row">
+            <button
+              type="button"
+              className={`switch ${ui.karaokeAutoScroll ? "on" : ""}`}
+              onClick={() => updateUi({ karaokeAutoScroll: !ui.karaokeAutoScroll })}
+              aria-label={t("settings.karaokeAutoScroll")}
+            />
+            <span className="mono-sm">{t("settings.karaokeAutoScroll")}</span>
+          </div>
+          <label className="row">
+            <span className="faint mono-sm grow">{t("settings.density")}</span>
+            <select
+              className="select"
+              value={ui.density}
+              onChange={(event) =>
+                updateUi({ density: event.target.value as "normal" | "compact" })
+              }
+            >
+              <option value="normal">{t("settings.densityNormal")}</option>
+              <option value="compact">{t("settings.densityCompact")}</option>
+            </select>
+          </label>
+          <div className="row">
+            <button type="button" className="btn btn-sm" onClick={() => updateUi({ sidebarWidth: 260, dockWidth: 380 })}>
+              {t("settings.resetPanels")}
+            </button>
           </div>
         </Panel>
 

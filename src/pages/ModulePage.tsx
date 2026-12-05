@@ -10,7 +10,7 @@ import { errorMessage, useHub } from "../state/app-state";
 const ModuleRenderer = lazy(() => import("../module-ui/ModuleView"));
 
 export function ModulePage({ id }: { id: string }) {
-  const { modules, notify, refreshModules, route, navigate } = useHub();
+  const { modules, notify, refreshModules, route, navigate, setModuleLyrics } = useHub();
   const { t } = useI18n();
   const [view, setView] = useState<ModuleView | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
@@ -97,9 +97,10 @@ export function ModulePage({ id }: { id: string }) {
       disposed = true;
       void unlisten.then((off) => off());
       void unlistenMedia.then((off) => off());
+      setModuleLyrics(null);
       void hub.deactivate(id);
     };
-  }, [id, enqueue, notify]);
+  }, [id, enqueue, notify, setModuleLyrics]);
 
   const grant = useCallback(
     async (permission: string) => {
@@ -154,6 +155,7 @@ export function ModulePage({ id }: { id: string }) {
           onOpenUrl={(url) => {
             void hub.openExternal(url).catch((err) => notify(errorMessage(err)));
           }}
+          onTimedLyrics={setModuleLyrics}
         />
       </Suspense>
     </div>
