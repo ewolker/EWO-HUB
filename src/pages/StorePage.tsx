@@ -2,9 +2,19 @@ import { useEffect, useState } from "react";
 
 import { Panel } from "../components/Panel";
 import { useI18n } from "../i18n";
+import type { StringKey } from "../i18n/strings";
 import { hub } from "../lib/ipc";
 import type { CatalogItem } from "../lib/types";
 import { errorMessage, useHub } from "../state/app-state";
+
+const CATALOG_TEXT: Record<string, { summary: StringKey; notes: StringKey }> = {
+  "hub.demo.diagnostics": {
+    summary: "store.summary.diagnostics",
+    notes: "store.notes.diagnostics",
+  },
+  "hub.im.telegram": { summary: "store.summary.telegram", notes: "store.notes.telegram" },
+  "hub.im.yandex-music": { summary: "store.summary.music", notes: "store.notes.music" },
+};
 
 export function StorePage() {
   const { modules, notify } = useHub();
@@ -31,7 +41,17 @@ export function StorePage() {
       </div>
 
       <div className="grid-2">
-        {catalog.map((item) => (
+        {catalog.map((item) => {
+          const text = CATALOG_TEXT[item.id];
+          const status =
+            item.status === "planned"
+              ? t("store.status.planned")
+              : item.status === "available"
+                ? t("store.status.available")
+                : item.status === "installed"
+                  ? t("store.installed")
+                  : item.status;
+          return (
           <section key={item.id} className="panel">
             <header className="panel-head">
               <span className="panel-title">{item.name}</span>
@@ -48,7 +68,7 @@ export function StorePage() {
                         : ""
                   }`}
                 >
-                  {item.status}
+                  {status}
                 </span>
                 {item.tags.map((tag) => (
                   <span key={tag} className="tag">
@@ -56,8 +76,8 @@ export function StorePage() {
                   </span>
                 ))}
               </div>
-              <div className="muted mono-sm">{item.summary}</div>
-              <div className="faint mono-sm">{item.notes}</div>
+              <div className="muted mono-sm">{text ? t(text.summary) : item.summary}</div>
+              <div className="faint mono-sm">{text ? t(text.notes) : item.notes}</div>
               <div className="row">
                 <span className="faint mono-sm">id {item.id}</span>
                 <span className="grow" />
@@ -79,7 +99,8 @@ export function StorePage() {
               </div>
             </div>
           </section>
-        ))}
+          );
+        })}
       </div>
 
       <h2 className="section-title">{t("store.localPackages")}</h2>

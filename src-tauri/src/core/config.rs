@@ -1,7 +1,9 @@
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
+use serde::de::{self, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::core::error::AppResult;
@@ -10,13 +12,48 @@ use crate::core::locale::system_locale;
 const CONFIG_FILE: &str = "config.json";
 const CONFIG_VERSION: u32 = 1;
 
+/// Accepts both integers and floating point pixel values from older clients.
+/// The stored type stays `u32`; `update_settings` applies the final clamp.
+fn len_u32<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct LenVisitor;
+    impl<'de> Visitor<'de> for LenVisitor {
+        type Value = u32;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an integer or float length")
+        }
+
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<u32, E> {
+            Ok(value as u32)
+        }
+
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<u32, E> {
+            Ok(value.max(0) as u32)
+        }
+
+        fn visit_f64<E: de::Error>(self, value: f64) -> Result<u32, E> {
+            Ok(if value.is_finite() {
+                value.round().max(0.0) as u32
+            } else {
+                0
+            })
+        }
+    }
+    deserializer.deserialize_any(LenVisitor)
+}
+
 /// Additive shell layout preferences. Old configs are missing the whole object
 /// and receive these defaults on load.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UiSettings {
+    #[serde(deserialize_with = "len_u32")]
     pub sidebar_width: u32,
     pub sidebar_collapsed: bool,
+    #[serde(deserialize_with = "len_u32")]
     pub dock_width: u32,
     pub dock_open: bool,
     pub dock_tab: String,
@@ -200,5 +237,26 @@ impl ConfigStore {
         self.update(|config| {
             config.modules.retain(|record| record.id != id);
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_widths_accept_fractional_json_values() {
+        let settings: Settings = serde_json::from_str(
+            r#"{
+                "locale": "ru", "theme": "dark", "accent": "green",
+                "startupPage": "home", "reducedMotion": false, "fontScale": 1.0,
+                "tickIntervalMs": 1000, "logLevel": "info", "maxLogEntries": 512,
+                "showInternalLogs": false,
+                "ui": { "sidebarWidth": 327.33, "dockWidth": 380.9 }
+            }"#,
+        )
+        .expect("fractional widths are tolerated");
+        assert_eq!(settings.ui.sidebar_width, 327);
+        assert_eq!(settings.ui.dock_width, 381);
     }
 }

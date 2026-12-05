@@ -62,7 +62,7 @@ export function Sidebar() {
   const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
     if (!drag.current) return;
     const next = clamp(
-      drag.current.width + event.clientX - drag.current.x,
+      Math.round(drag.current.width + event.clientX - drag.current.x),
       SIDEBAR_MIN,
       SIDEBAR_MAX,
     );
@@ -72,7 +72,7 @@ export function Sidebar() {
   const finishDrag = () => {
     if (!drag.current) return;
     drag.current = null;
-    const next = dragWidth ?? SIDEBAR_DEFAULT;
+    const next = Math.round(dragWidth ?? SIDEBAR_DEFAULT);
     setSidebarWidth(next);
     setSidebarCollapsed(false);
     setDragWidth(null);
@@ -100,6 +100,8 @@ export function Sidebar() {
             type="button"
             className="rail-button rail-toggle"
             title={t("sidebar.expand")}
+            aria-label={t("sidebar.expand")}
+            aria-expanded={false}
             onClick={() => setSidebarCollapsed(false)}
           >
             [&gt;]
@@ -135,7 +137,19 @@ export function Sidebar() {
         </nav>
       ) : (
         <>
-          <div className="sidebar-section">{t("sidebar.navigation")}</div>
+          <div className="sidebar-head-row">
+            <div className="sidebar-section">{t("sidebar.navigation")}</div>
+            <button
+              type="button"
+              className="sidebar-collapse"
+              title={t("sidebar.toggle")}
+              aria-label={t("sidebar.toggle")}
+              aria-expanded={true}
+              onClick={() => setSidebarCollapsed(true)}
+            >
+              [&lt;]
+            </button>
+          </div>
           <nav className="sidebar-nav">
             {NAV.map((entry) => (
               <button

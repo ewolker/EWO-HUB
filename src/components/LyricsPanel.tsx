@@ -193,7 +193,7 @@ export function LyricsPanel() {
           title={lines.length > 0 ? t("dock.karaoke") : t("player.karaokeUnavailable")}
           onClick={() => setMode((value) => (value === "karaoke" ? "text" : "karaoke"))}
         >
-          karaoke
+          {t("dock.karaoke")}
         </button>
         <button
           type="button"

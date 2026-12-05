@@ -9,7 +9,7 @@ import {
 } from "react";
 
 import { hub, onCoreEvent } from "../lib/ipc";
-import { uiOf } from "../lib/ui-settings";
+import { uiOf, SIDEBAR_MAX, SIDEBAR_MIN, DOCK_MAX, DOCK_MIN } from "../lib/ui-settings";
 import type {
   AppInfo,
   Diagnostics,
@@ -191,7 +191,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const updateUi = useCallback(
     (patch: Partial<UiSettings>) => {
       if (!settings) return;
-      const next: Settings = { ...settings, ui: { ...uiOf(settings), ...patch } };
+      const patchUi: Partial<UiSettings> = { ...patch };
+      if (typeof patchUi.sidebarWidth === "number") {
+        patchUi.sidebarWidth = Math.round(
+          Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, patchUi.sidebarWidth)),
+        );
+      }
+      if (typeof patchUi.dockWidth === "number") {
+        patchUi.dockWidth = Math.round(
+          Math.min(DOCK_MAX, Math.max(DOCK_MIN, patchUi.dockWidth)),
+        );
+      }
+      const next: Settings = { ...settings, ui: { ...uiOf(settings), ...patchUi } };
       setSettings(next);
       void saveSettings(next);
     },
@@ -261,10 +272,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
   // soon as the page is left, so no background work survives a page switch.
   useEffect(() => {
     if (route.name !== "home") return;
+    void refreshDiagnostics();
     void refreshSystemMetrics();
     const timer = window.setInterval(() => void refreshSystemMetrics(), 3000);
     return () => window.clearInterval(timer);
-  }, [route.name, refreshSystemMetrics]);
+  }, [route.name, refreshSystemMetrics, refreshDiagnostics]);
 
   // The diagnostics page polls deliberately, everything else is event driven.
   useEffect(() => {

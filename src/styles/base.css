@@ -72,21 +72,30 @@ select:focus-visible {
 }
 
 .app {
-  grid-template-rows: var(--titlebar-h) 1fr auto var(--statusbar-h);
-  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
   overflow: hidden;
 }
 
+.titlebar {
+  flex: none;
+}
+
 .app-body {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  display: flex;
+  flex: 1;
+  min-width: 0;
   min-height: 0;
+  overflow: hidden;
 }
 
 .app-main {
+  flex: 1;
   min-width: 0;
   min-height: 0;
-  overflow-y: auto;
+  overflow: auto;
   background:
     linear-gradient(180deg, rgba(255, 255, 255, 0.015), transparent 120px),
     var(--bg-root);

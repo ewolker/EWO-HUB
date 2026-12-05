@@ -28,7 +28,7 @@ export function RightDock() {
   const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
     if (!drag.current) return;
     setDragWidth(
-      clamp(drag.current.width + drag.current.x - event.clientX, DOCK_MIN, DOCK_MAX),
+      Math.round(clamp(drag.current.width + drag.current.x - event.clientX, DOCK_MIN, DOCK_MAX)),
     );
   };
 

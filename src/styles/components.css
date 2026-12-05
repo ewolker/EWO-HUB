@@ -178,6 +178,31 @@
   color: var(--text-faint);
 }
 
+.sidebar-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.sidebar-head-row .sidebar-section {
+  flex: 1;
+}
+
+.sidebar-collapse {
+  margin-right: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 10px;
+  padding: 2px 6px;
+}
+
+.sidebar-collapse:hover {
+  border-color: var(--accent-line);
+  color: var(--accent);
+}
+
 .sidebar-nav {
   display: flex;
   flex-direction: column;
@@ -302,6 +327,7 @@
 
 .statusbar {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 14px;
   padding: 0 14px;
@@ -695,7 +721,7 @@
 .toast {
   position: fixed;
   right: 18px;
-  bottom: 92px;
+  bottom: 108px;
   z-index: 50;
   max-width: 420px;
   padding: 10px 14px;
@@ -734,6 +760,7 @@
 
 .player-shell {
   display: flex;
+  flex: none;
   flex-direction: column;
   border-top: 1px solid var(--border);
   background: var(--bg-shell);
@@ -1114,6 +1141,7 @@
 
 .dock-head {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 6px;
   height: 36px;
@@ -1147,6 +1175,7 @@
 
 .dock-subhead {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 6px;
   padding: 8px 10px;
@@ -1271,6 +1300,7 @@
 }
 
 .dock-credit {
+  display: block;
   flex: none;
   padding: 6px 10px;
   border-top: 1px solid var(--border);
@@ -1289,6 +1319,7 @@
 
 .dock-track {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 8px;
   padding: 5px 4px;
@@ -1358,6 +1389,8 @@
 }
 
 .player-mini-line {
+  display: block;
+  flex: none;
   width: 100%;
   padding: 3px 14px;
   border: 0;
