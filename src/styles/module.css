@@ -87,6 +87,13 @@
   color: var(--text);
 }
 
+/* A text with an icon keeps both in one line. */
+.ui-text.with-icon {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
 .tone-muted {
   color: var(--text-faint);
 }

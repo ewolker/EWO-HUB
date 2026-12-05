@@ -1,3 +1,40 @@
+/* ---------------- icons ---------------- */
+
+/*
+ * An icon is never drawn by the component that uses it: the shell asks the
+ * theme for the glyph of a semantic action. The box keeps the size of the
+ * theme, so a text glyph and a vector path take the same place in a row.
+ */
+.icon {
+  --icon-box: var(--icon-size);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: var(--icon-box);
+  height: var(--icon-box);
+  color: inherit;
+  font-size: 12px;
+  line-height: 1;
+  vertical-align: middle;
+}
+
+.icon svg {
+  display: block;
+  width: var(--icon-box);
+  height: var(--icon-box);
+}
+
+.icon-sm {
+  --icon-box: var(--icon-size-sm);
+  font-size: 10px;
+}
+
+.icon-lg {
+  --icon-box: var(--icon-size-lg);
+  font-size: 15px;
+}
+
 /* ---------------- title bar ---------------- */
 
 .titlebar {
@@ -229,6 +266,18 @@
 .nav-index {
   color: var(--text-faint);
   font-size: 11px;
+}
+
+.nav-icon {
+  color: var(--text-faint);
+}
+
+.nav-item:hover .nav-icon {
+  color: var(--text-dim);
+}
+
+.nav-item.active .nav-icon {
+  color: var(--accent);
 }
 
 .nav-key {
@@ -571,6 +620,21 @@
 .btn-sm {
   padding: 3px 8px;
   font-size: 10px;
+}
+
+/*
+ * A button that shows an icon instead of a label. The label of the module
+ * stays the tooltip and the accessible name of the button.
+ */
+.btn-icon {
+  min-width: 30px;
+  padding: 6px;
+  justify-content: center;
+}
+
+.btn-icon.btn-sm {
+  min-width: 24px;
+  padding: 3px;
 }
 
 .input,
@@ -947,6 +1011,13 @@
   color: var(--accent);
 }
 
+/* A transport button that is on: shuffle and repeat keep their own state. */
+.player-btn.active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 .player-like.active {
   border-color: var(--accent-line);
   background: var(--accent-soft);
@@ -1311,6 +1382,12 @@
   color: var(--accent);
 }
 
+.dock-tool.active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 .dock-tool:disabled {
   opacity: 0.35;
   cursor: not-allowed;
@@ -1649,6 +1726,12 @@
 
 .crumb-link:hover {
   color: var(--accent);
+}
+
+.crumb-with-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 
 .crumb-sep {

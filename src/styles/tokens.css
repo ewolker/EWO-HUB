@@ -37,6 +37,10 @@
   --lh: 1.55;
   --radius: 3px;
   --radius-xs: 2px;
+  /* Size of an icon box. The glyph of the theme is drawn inside it. */
+  --icon-size: 16px;
+  --icon-size-sm: 13px;
+  --icon-size-lg: 20px;
   --panel-shadow: none;
   --panel-blur: none;
   --sidebar-w: 240px;
@@ -262,6 +266,8 @@ html[data-theme="glass"] .palette-head {
 
 [data-density="compact"] {
   --lh: 1.35;
+  --icon-size: 14px;
+  --icon-size-sm: 12px;
 }
 
 [data-density="compact"] .page {

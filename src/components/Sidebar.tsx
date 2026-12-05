@@ -1,5 +1,6 @@
 import { useRef, useState, type PointerEvent } from "react";
 
+import { Icon, type IconName } from "./Icon";
 import { useI18n } from "../i18n";
 import type { StringKey } from "../i18n/strings";
 import {
@@ -13,15 +14,16 @@ import { useHub, type Route } from "../state/app-state";
 interface NavEntry {
   index: string;
   label: StringKey;
+  icon: IconName;
   route: Route;
   key: string;
 }
 
 const NAV: NavEntry[] = [
-  { index: "01", label: "nav.home", route: { name: "home" }, key: "Ctrl+1" },
-  { index: "02", label: "nav.modules", route: { name: "modules" }, key: "Ctrl+2" },
-  { index: "03", label: "nav.store", route: { name: "store" }, key: "Ctrl+3" },
-  { index: "04", label: "nav.settings", route: { name: "settings" }, key: "Ctrl+4" },
+  { index: "01", label: "nav.home", icon: "home", route: { name: "home" }, key: "Ctrl+1" },
+  { index: "02", label: "nav.modules", icon: "modules", route: { name: "modules" }, key: "Ctrl+2" },
+  { index: "03", label: "nav.store", icon: "catalog", route: { name: "store" }, key: "Ctrl+3" },
+  { index: "04", label: "nav.settings", icon: "settings", route: { name: "settings" }, key: "Ctrl+4" },
 ];
 
 function statusDot(status: string): string {
@@ -104,7 +106,7 @@ export function Sidebar() {
             aria-expanded={false}
             onClick={() => setSidebarCollapsed(false)}
           >
-            [&gt;]
+            <Icon name="expand" />
           </button>
           {NAV.map((entry) => (
             <button
@@ -147,7 +149,7 @@ export function Sidebar() {
               aria-expanded={true}
               onClick={() => setSidebarCollapsed(true)}
             >
-              [&lt;]
+              <Icon name="collapse" />
             </button>
           </div>
           <nav className="sidebar-nav">
@@ -158,6 +160,7 @@ export function Sidebar() {
                 className={isActive(entry) ? "nav-item active" : "nav-item"}
                 onClick={() => navigate(entry.route)}
               >
+                <Icon name={entry.icon} className="nav-icon" />
                 <span className="nav-index">[{entry.index}]</span>
                 <span>{t(entry.label)}</span>
                 <span className="nav-key">{entry.key}</span>

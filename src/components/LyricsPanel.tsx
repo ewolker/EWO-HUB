@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
+import { Icon } from "./Icon";
 import { useI18n } from "../i18n";
 import { hub } from "../lib/ipc";
 import type { StringKey } from "../i18n/strings";
@@ -200,12 +201,13 @@ export function LyricsPanel() {
         <span className="grow" />
         <button
           type="button"
-          className="dock-tool"
+          className={`dock-tool${mode === "karaoke" ? " active" : ""}`}
           disabled={lines.length === 0}
           title={lines.length > 0 ? t("dock.karaoke") : t("player.karaokeUnavailable")}
+          aria-label={lines.length > 0 ? t("dock.karaoke") : t("player.karaokeUnavailable")}
           onClick={() => setMode((value) => (value === "karaoke" ? "text" : "karaoke"))}
         >
-          {t("dock.karaoke")}
+          <Icon name="karaoke" />
         </button>
         <button
           type="button"

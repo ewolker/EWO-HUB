@@ -1,5 +1,6 @@
 import { useRef, useState, type PointerEvent } from "react";
 
+import { Icon } from "./Icon";
 import { LyricsPanel } from "./LyricsPanel";
 import { QueuePanel } from "./QueuePanel";
 import { useI18n } from "../i18n";
@@ -66,24 +67,29 @@ export function RightDock() {
           type="button"
           className={`dock-tab${ui.dockTab === "text" ? " active" : ""}`}
           onClick={() => setDockTab("text")}
+          title={t("dock.text")}
+          aria-label={t("dock.text")}
         >
-          {t("dock.text")}
+          <Icon name="lyrics" />
         </button>
         <button
           type="button"
           className={`dock-tab${ui.dockTab === "queue" ? " active" : ""}`}
           onClick={() => setDockTab("queue")}
+          title={t("dock.queue")}
+          aria-label={t("dock.queue")}
         >
-          {t("dock.queue")}
+          <Icon name="queue" />
         </button>
         <span className="grow" />
         <button
           type="button"
           className="dock-tool"
           title={t("dock.close")}
+          aria-label={t("dock.close")}
           onClick={() => setDockOpen(false)}
         >
-          [x]
+          <Icon name="close" />
         </button>
       </div>
       {ui.dockTab === "text" ? <LyricsPanel /> : <QueuePanel />}

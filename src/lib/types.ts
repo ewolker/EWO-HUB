@@ -299,6 +299,11 @@ export interface UiText extends UiBase {
   type: "text";
   value?: string;
   size?: "sm" | "md" | "lg";
+  /**
+   * Semantic name of an icon drawn before the text. The host owns the glyph,
+   * so a module never ships a picture of its own.
+   */
+  icon?: string;
 }
 
 export interface UiHeading extends UiBase {
@@ -338,6 +343,12 @@ export interface UiButton extends UiBase {
   label?: string;
   action?: string;
   variant?: "default" | "accent" | "danger";
+  /**
+   * Semantic name of an icon. When it is set the host draws the icon of the
+   * active theme instead of the label; the label stays the tooltip and the
+   * accessible name of the button. Without it the label is drawn as before.
+   */
+  icon?: string;
 }
 
 export interface UiInput extends UiBase {
