@@ -23,12 +23,15 @@ export interface UiSettings {
   miniLyrics: boolean;
   karaokeAutoScroll: boolean;
   density: "normal" | "compact";
+  wallpaper: string;
+  wallpaperOpacity: number;
 }
 
 export interface Settings {
   locale: string;
   theme: string;
   accent: string;
+  customAccent: string;
   startupPage: string;
   reducedMotion: boolean;
   fontScale: number;
@@ -37,6 +40,18 @@ export interface Settings {
   maxLogEntries: number;
   showInternalLogs: boolean;
   ui?: UiSettings;
+}
+
+export interface ThemeMeta {
+  id: string;
+  name: string;
+  base: string;
+}
+
+export interface CustomTheme {
+  name: string;
+  base: string;
+  tokens: Record<string, string>;
 }
 
 export interface PermissionSpec {

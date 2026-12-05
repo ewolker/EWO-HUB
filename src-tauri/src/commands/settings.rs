@@ -5,7 +5,7 @@ use crate::core::config::Settings;
 use crate::core::error::AppResult;
 use crate::core::logging::LogLevel;
 
-const ACCENTS: &[&str] = &["green", "cyan", "amber", "violet"];
+const ACCENTS: &[&str] = &["green", "cyan", "amber", "violet", "red", "blue"];
 const LOCALES: &[&str] = &["en", "ru"];
 const PAGES: &[&str] = &["home", "modules", "store", "settings"];
 
@@ -14,11 +14,31 @@ pub fn get_settings(context: State<'_, AppContext>) -> Settings {
     context.config.snapshot().settings
 }
 
+fn is_hex_color(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit)
+}
+
 #[tauri::command]
 pub fn update_settings(context: State<'_, AppContext>, settings: Settings) -> AppResult<Settings> {
     let mut settings = settings;
-    settings.theme = "dark".to_string();
-    if !ACCENTS.contains(&settings.accent.as_str()) {
+    if settings.theme == "dark" {
+        settings.theme = "terminal".into();
+    }
+    let ok = matches!(settings.theme.as_str(), "terminal" | "win11" | "glass")
+        || (settings.theme.starts_with("custom:")
+            && settings.theme[7..]
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            && !settings.theme[7..].is_empty());
+    if !ok {
+        settings.theme = "terminal".into();
+    }
+    if settings.accent == "custom" {
+        if !is_hex_color(&settings.custom_accent) {
+            settings.custom_accent = "#f5b942".to_string();
+        }
+    } else if !ACCENTS.contains(&settings.accent.as_str()) {
         settings.accent = "green".to_string();
     }
     if !PAGES.contains(&settings.startup_page.as_str()) {
@@ -41,6 +61,7 @@ pub fn update_settings(context: State<'_, AppContext>, settings: Settings) -> Ap
     if !matches!(settings.ui.density.as_str(), "normal" | "compact") {
         settings.ui.density = "normal".to_string();
     }
+    settings.ui.wallpaper_opacity = settings.ui.wallpaper_opacity.clamp(0.02, 0.8);
 
     let stored = context
         .config

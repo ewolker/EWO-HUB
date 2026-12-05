@@ -9,6 +9,8 @@ export const DEFAULT_UI: UiSettings = {
   miniLyrics: true,
   karaokeAutoScroll: true,
   density: "normal",
+  wallpaper: "",
+  wallpaperOpacity: 0.18,
 };
 
 export const SIDEBAR_MIN = 200;

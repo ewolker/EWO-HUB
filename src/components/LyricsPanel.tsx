@@ -30,7 +30,7 @@ export function LyricsPanel() {
   const {
     media,
     playbackPosition,
-    seekTo,
+    seek,
     ui,
     moduleLyrics,
     notify,
@@ -234,7 +234,7 @@ export function LyricsPanel() {
               type="button"
               key={`${line.startMs}-${index}`}
               className={`dock-lyric${index === activeIndex ? " active" : ""}${index < activeIndex ? " past" : ""}`}
-              onClick={() => seekTo(line.startMs / 1000)}
+              onClick={() => track && seek(track.id, line.startMs / 1000)}
               title={t("player.seek")}
             >
               <span className="dock-lyric-marker" />

@@ -264,7 +264,9 @@
 
 .ui-log-msg {
   color: var(--text-dim);
-  word-break: break-word;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ui-log-line.level-warn .ui-log-msg {

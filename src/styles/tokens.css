@@ -1,19 +1,28 @@
 :root {
+  color-scheme: dark;
+
+  /* terminal (default): near black, hairline borders, sharp corners. */
   --bg-root: #06080b;
   --bg-shell: #080b10;
   --bg-panel: #0c1017;
   --bg-raised: #10151e;
   --bg-hover: #141b26;
   --bg-active: #182130;
+  --bg-well: #04060a;
   --scrim: rgba(6, 8, 11, 0.78);
   --border: #1b2431;
   --border-strong: #273244;
+  --line2: var(--border-strong);
+  --acc: var(--accent);
   --text: #ccd6e3;
   --text-dim: #7e8b9d;
   --text-faint: #55616f;
+
   --accent: #35d17f;
-  --accent-soft: rgba(53, 209, 127, 0.12);
-  --accent-line: rgba(53, 209, 127, 0.32);
+  --accent-soft: rgba(53, 209, 127, 0.14);
+  --accent-line: rgba(53, 209, 127, 0.34);
+  --accent-dim: #1d7a4a;
+
   --cyan: #4cc9f0;
   --amber: #f5b942;
   --red: #f0616d;
@@ -27,6 +36,9 @@
   --fs: 13px;
   --lh: 1.55;
   --radius: 3px;
+  --radius-xs: 2px;
+  --panel-shadow: none;
+  --panel-blur: none;
   --sidebar-w: 240px;
   --titlebar-h: 38px;
   --statusbar-h: 26px;
@@ -34,22 +46,185 @@
   --ease: cubic-bezier(0.4, 0, 0.2, 1);
 }
 
+/* ---------------- accent presets ---------------- */
+
+[data-accent="green"] {
+  --accent: #35d17f;
+  --accent-soft: rgba(53, 209, 127, 0.14);
+  --accent-line: rgba(53, 209, 127, 0.34);
+  --accent-dim: #1d7a4a;
+}
+
 [data-accent="cyan"] {
   --accent: #4cc9f0;
-  --accent-soft: rgba(76, 201, 240, 0.12);
-  --accent-line: rgba(76, 201, 240, 0.32);
+  --accent-soft: rgba(76, 201, 240, 0.14);
+  --accent-line: rgba(76, 201, 240, 0.34);
+  --accent-dim: #1f6f86;
 }
 
 [data-accent="amber"] {
   --accent: #f5b942;
-  --accent-soft: rgba(245, 185, 66, 0.12);
-  --accent-line: rgba(245, 185, 66, 0.32);
+  --accent-soft: rgba(245, 185, 66, 0.14);
+  --accent-line: rgba(245, 185, 66, 0.34);
+  --accent-dim: #8a6415;
 }
 
 [data-accent="violet"] {
   --accent: #a78bfa;
-  --accent-soft: rgba(167, 139, 250, 0.12);
-  --accent-line: rgba(167, 139, 250, 0.32);
+  --accent-soft: rgba(167, 139, 250, 0.14);
+  --accent-line: rgba(167, 139, 250, 0.34);
+  --accent-dim: #5b48a0;
+}
+
+[data-accent="red"] {
+  --accent: #f0616d;
+  --accent-soft: rgba(240, 97, 109, 0.14);
+  --accent-line: rgba(240, 97, 109, 0.34);
+  --accent-dim: #8a2b34;
+}
+
+[data-accent="blue"] {
+  --accent: #58a6ff;
+  --accent-soft: rgba(88, 166, 255, 0.14);
+  --accent-line: rgba(88, 166, 255, 0.34);
+  --accent-dim: #2b5c94;
+}
+
+/* ---------------- theme: Windows 11 ---------------- */
+
+html[data-theme="win11"] {
+  --bg-root: #0a0e15;
+  --bg-shell: #0d121b;
+  --bg-panel: #131a26;
+  --bg-raised: #1a2331;
+  --bg-hover: #212c3e;
+  --bg-active: #28364b;
+  --bg-well: #080c13;
+  --scrim: rgba(10, 14, 21, 0.74);
+  --border: #26303f;
+  --border-strong: #35445c;
+  --text: #dde5f1;
+  --text-dim: #8d99ad;
+  --text-faint: #5f6c80;
+  --radius: 8px;
+  --radius-xs: 4px;
+  --panel-shadow: 0 1px 2px rgba(0, 0, 0, 0.5), 0 12px 30px rgba(0, 0, 0, 0.26);
+}
+
+html[data-theme="win11"] .app-main {
+  background:
+    radial-gradient(1100px 520px at 12% -10%, rgba(255, 255, 255, 0.035), transparent 70%),
+    var(--bg-root);
+}
+
+html[data-theme="win11"] .panel-head {
+  background: rgba(255, 255, 255, 0.025);
+}
+
+/* ---------------- theme: liquid glass ---------------- */
+
+html[data-theme="glass"] {
+  --bg-root: #05070a;
+  --bg-shell: rgba(12, 16, 24, 0.58);
+  --bg-panel: rgba(255, 255, 255, 0.055);
+  --bg-raised: rgba(255, 255, 255, 0.085);
+  --bg-hover: rgba(255, 255, 255, 0.125);
+  --bg-active: rgba(255, 255, 255, 0.17);
+  --bg-well: rgba(0, 0, 0, 0.26);
+  --scrim: rgba(5, 7, 10, 0.62);
+  --border: rgba(255, 255, 255, 0.13);
+  --border-strong: rgba(255, 255, 255, 0.24);
+  --text: #eaf0f8;
+  --text-dim: #a8b4c6;
+  --text-faint: #77859b;
+  --radius: 14px;
+  --radius-xs: 8px;
+  --panel-shadow: 0 14px 40px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --panel-blur: blur(16px) saturate(1.5);
+}
+
+html[data-theme="glass"] body {
+  background:
+    radial-gradient(900px 600px at 15% 8%, var(--accent-soft), transparent 62%),
+    radial-gradient(760px 560px at 88% 92%, rgba(76, 201, 240, 0.1), transparent 60%),
+    var(--bg-root);
+}
+
+html[data-theme="glass"] .app-main {
+  background:
+    radial-gradient(900px 600px at 15% 8%, var(--accent-soft), transparent 62%),
+    radial-gradient(760px 560px at 88% 92%, rgba(76, 201, 240, 0.08), transparent 60%);
+}
+
+html[data-theme="glass"] .panel-head,
+html[data-theme="glass"] .player-shell,
+html[data-theme="glass"] .statusbar,
+html[data-theme="glass"] .titlebar,
+html[data-theme="glass"] .sidebar {
+  backdrop-filter: var(--panel-blur);
+  -webkit-backdrop-filter: var(--panel-blur);
+}
+
+html[data-theme="glass"] .btn,
+html[data-theme="glass"] .sel-btn,
+html[data-theme="glass"] .input,
+html[data-theme="glass"] .select {
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+/* ---------------- wallpaper: see-through shells ---------------- */
+
+html[data-wallpaper="on"] .app-main {
+  background: transparent;
+}
+
+html[data-wallpaper="on"] .titlebar,
+html[data-wallpaper="on"] .sidebar,
+html[data-wallpaper="on"] .statusbar,
+html[data-wallpaper="on"] .player-shell {
+  background: var(--bg-shell);
+  background: color-mix(in srgb, var(--bg-shell) 62%, transparent);
+  backdrop-filter: blur(20px) saturate(1.15);
+  -webkit-backdrop-filter: blur(20px) saturate(1.15);
+}
+
+html[data-wallpaper="on"] .panel {
+  background: var(--bg-panel);
+  background: color-mix(in srgb, var(--bg-panel) 82%, transparent);
+}
+
+html[data-wallpaper="on"] .panel-head {
+  background: color-mix(in srgb, var(--bg-panel) 40%, transparent);
+}
+
+/* ---------------- theme preview swatches ---------------- */
+
+.theme-preview {
+  --pv-radius: 0px;
+  --pv-bg: #04060a;
+  --pv-panel: #0d131c;
+  --pv-line: #2c3849;
+  --pv-text: #ccd6e3;
+}
+
+.theme-preview[data-preview="win11"] {
+  --pv-radius: 5px;
+  --pv-bg: linear-gradient(165deg, #1b2637 0%, #0b111a 62%);
+  --pv-panel: #263449;
+  --pv-line: #475b7a;
+  --pv-text: #dde5f1;
+}
+
+.theme-preview[data-preview="glass"] {
+  --pv-radius: 7px;
+  --pv-bg:
+    radial-gradient(130% 90% at 12% 0%, rgba(76, 201, 240, 0.3), transparent 55%),
+    radial-gradient(120% 100% at 92% 100%, rgba(167, 139, 250, 0.28), transparent 62%),
+    #070a10;
+  --pv-panel: rgba(255, 255, 255, 0.18);
+  --pv-line: rgba(255, 255, 255, 0.34);
+  --pv-text: #eaf0f8;
 }
 
 [data-motion="reduced"] *,

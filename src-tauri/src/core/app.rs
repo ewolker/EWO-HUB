@@ -48,7 +48,15 @@ impl AppContext {
         let plugins_dir = data_dir.join("plugins");
         let state_dir = data_dir.join("state");
         let logs_dir = data_dir.join("logs");
-        for dir in [&plugins_dir, &state_dir, &logs_dir] {
+        let themes_dir = data_dir.join("themes");
+        let wallpapers_dir = data_dir.join("wallpapers");
+        for dir in [
+            &plugins_dir,
+            &state_dir,
+            &logs_dir,
+            &themes_dir,
+            &wallpapers_dir,
+        ] {
             std::fs::create_dir_all(dir)?;
         }
 

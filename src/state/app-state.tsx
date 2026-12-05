@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -44,7 +45,6 @@ interface HubContextValue {
   media: MediaState | null;
   playbackPosition: number;
   playbackDuration: number;
-  seekTarget: { seconds: number; token: number } | null;
   lyricLine: string | null;
   moduleLyrics: UiTimedLyrics | null;
   volume: number;
@@ -60,10 +60,11 @@ interface HubContextValue {
   refreshDiagnostics: () => Promise<void>;
   refreshSystemMetrics: () => Promise<void>;
   saveSettings: (next: Settings) => Promise<void>;
+  patchSettings: (patch: Partial<Settings>) => void;
   controlMedia: (action: string) => Promise<MediaState | null>;
   restoreQueue: (queue: MediaTrack[], index: number) => Promise<void>;
   setPlayback: (position: number, duration: number) => void;
-  seekTo: (seconds: number) => void;
+  seek: (trackId: string, seconds: number) => void;
   setLyricLine: (line: string | null) => void;
   setModuleLyrics: (view: UiTimedLyrics | null) => void;
   setVolume: (value: number) => void;
@@ -94,7 +95,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [media, setMedia] = useState<MediaState | null>(null);
   const [playbackPosition, setPlaybackPosition] = useState(0);
   const [playbackDuration, setPlaybackDuration] = useState(0);
-  const [seekTarget, setSeekTarget] = useState<{ seconds: number; token: number } | null>(null);
   const [lyricLine, setLyricLineState] = useState<string | null>(null);
   const [moduleLyrics, setModuleLyricsState] = useState<UiTimedLyrics | null>(null);
   const [volume, setVolumeState] = useState(storedVolume);
@@ -104,6 +104,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [toastAction, setToastAction] = useState<ToastAction | null>(null);
   const [overlay, setOverlay] = useState<"palette" | null>(null);
+  const settingsTimer = useRef<number | null>(null);
+  const pendingSettings = useRef<Settings | null>(null);
+  const settingsRef = useRef<Settings | null>(null);
+  const saveInFlight = useRef(false);
+  const flushRef = useRef<() => void>(() => {});
 
   const refreshModules = useCallback(async () => {
     try {
@@ -134,14 +139,74 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setToastAction(action ?? null);
   }, []);
 
-  const saveSettings = useCallback(async (next: Settings) => {
-    try {
-      const stored = await hub.updateSettings(next);
-      setSettings(stored);
-    } catch (err) {
-      setError(errorMessage(err));
-    }
+  const scheduleFlush = useCallback(() => {
+    if (settingsTimer.current !== null) window.clearTimeout(settingsTimer.current);
+    settingsTimer.current = window.setTimeout(() => {
+      settingsTimer.current = null;
+      flushRef.current();
+    }, 180);
   }, []);
+
+  const flushSettings = useCallback(() => {
+    // One request at a time: two concurrent writes can reach the config store
+    // out of order and an older payload would win the last write.
+    if (saveInFlight.current) return;
+    const payload = pendingSettings.current;
+    if (!payload) return;
+    pendingSettings.current = null;
+    saveInFlight.current = true;
+    void hub
+      .updateSettings(payload)
+      .then((stored) => {
+        // Do not overwrite edits that were made while the request was running.
+        if (!pendingSettings.current) {
+          settingsRef.current = stored;
+          setSettings(stored);
+        }
+      })
+      .catch((err) => setError(errorMessage(err)))
+      .finally(() => {
+        saveInFlight.current = false;
+        if (pendingSettings.current && settingsTimer.current === null) scheduleFlush();
+      });
+  }, [scheduleFlush]);
+
+  useEffect(() => {
+    flushRef.current = flushSettings;
+  }, [flushSettings]);
+
+  const commitSettings = useCallback(
+    (next: Settings) => {
+      // Keep the freshest value in a ref: several controls can be changed in one
+      // tick, and each patch must merge into the previous one, not a stale copy.
+      settingsRef.current = next;
+      setSettings(next);
+      pendingSettings.current = next;
+      scheduleFlush();
+    },
+    [scheduleFlush],
+  );
+
+  const saveSettings = useCallback(
+    async (next: Settings) => commitSettings(next),
+    [commitSettings],
+  );
+
+  const patchSettings = useCallback(
+    (patch: Partial<Settings>) => {
+      const current = settingsRef.current;
+      if (!current) return;
+      commitSettings({ ...current, ...patch });
+    },
+    [commitSettings],
+  );
+
+  useEffect(
+    () => () => {
+      if (settingsTimer.current !== null) window.clearTimeout(settingsTimer.current);
+    },
+    [],
+  );
 
   const controlMedia = useCallback(
     async (action: string): Promise<MediaState | null> => {
@@ -173,8 +238,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (Number.isFinite(duration) && duration > 0) setPlaybackDuration(duration);
   }, []);
 
-  const seekTo = useCallback((seconds: number) => {
-    setSeekTarget({ seconds, token: Date.now() });
+  const seek = useCallback((trackId: string, seconds: number) => {
+    window.dispatchEvent(
+      new CustomEvent("hub://seek", { detail: { trackId, seconds } }),
+    );
   }, []);
 
   const setLyricLine = useCallback((line: string | null) => setLyricLineState(line), []);
@@ -190,7 +257,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const updateUi = useCallback(
     (patch: Partial<UiSettings>) => {
-      if (!settings) return;
+      const current = settingsRef.current;
+      if (!current) return;
       const patchUi: Partial<UiSettings> = { ...patch };
       if (typeof patchUi.sidebarWidth === "number") {
         patchUi.sidebarWidth = Math.round(
@@ -202,11 +270,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
           Math.min(DOCK_MAX, Math.max(DOCK_MIN, patchUi.dockWidth)),
         );
       }
-      const next: Settings = { ...settings, ui: { ...uiOf(settings), ...patchUi } };
-      setSettings(next);
-      void saveSettings(next);
+      commitSettings({ ...current, ui: { ...uiOf(current), ...patchUi } });
     },
-    [settings, saveSettings],
+    [commitSettings],
   );
 
   const setDockOpen = useCallback((open: boolean) => updateUi({ dockOpen: open }), [updateUi]);
@@ -238,6 +304,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         ]);
         if (cancelled) return;
         setInfo(appInfo);
+        settingsRef.current = storedSettings;
         setSettings(storedSettings);
         setModules(installedModules);
         setMedia(mediaState);
@@ -294,7 +361,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
       media,
       playbackPosition,
       playbackDuration,
-      seekTarget,
       lyricLine,
       moduleLyrics,
       volume,
@@ -310,10 +376,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       refreshDiagnostics,
       refreshSystemMetrics,
       saveSettings,
+      patchSettings,
       controlMedia,
       restoreQueue,
       setPlayback,
-      seekTo,
+      seek,
       setLyricLine,
       setModuleLyrics,
       setVolume,
@@ -332,7 +399,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
       media,
       playbackPosition,
       playbackDuration,
-      seekTarget,
       lyricLine,
       moduleLyrics,
       volume,
@@ -348,10 +414,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       refreshDiagnostics,
       refreshSystemMetrics,
       saveSettings,
+      patchSettings,
       controlMedia,
       restoreQueue,
       setPlayback,
-      seekTo,
+      seek,
       setLyricLine,
       setModuleLyrics,
       setVolume,

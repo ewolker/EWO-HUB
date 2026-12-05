@@ -71,8 +71,27 @@ select:focus-visible {
   outline-offset: 1px;
 }
 
+.wallpaper-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  transition: opacity var(--dur) var(--ease);
+}
+
+/* The wallpaper lives under the shell; every surface above it turns
+   translucent through `html[data-wallpaper="on"]` rules in tokens.css. */
+html[data-wallpaper="on"] body {
+  background: var(--bg-root);
+}
+
 .app {
   display: flex;
+  position: relative;
+  z-index: 1;
   flex-direction: column;
   height: 100%;
   min-height: 0;

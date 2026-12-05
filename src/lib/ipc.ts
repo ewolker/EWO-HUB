@@ -17,6 +17,8 @@ import type {
   SystemMetrics,
   TrackLyrics,
   TrackTimedLyrics,
+  ThemeMeta,
+  CustomTheme,
 } from "./types";
 
 /** Typed bridge to the Rust core. */
@@ -75,6 +77,13 @@ export const hub = {
   diagnostics: () => invoke<Diagnostics>("get_diagnostics"),
   systemMetrics: () => invoke<SystemMetrics>("get_system_metrics"),
   logs: (limit: number) => invoke<LogEntry[]>("get_logs", { limit }),
+  listCustomThemes: () => invoke<ThemeMeta[]>("list_custom_themes"),
+  readCustomTheme: (id: string) => invoke<CustomTheme>("read_custom_theme", { id }),
+  importTheme: (path: string) => invoke<string>("import_theme", { path }),
+  deleteCustomTheme: (id: string) => invoke<void>("delete_custom_theme", { id }),
+  importWallpaper: (path: string) => invoke<string>("import_wallpaper", { path }),
+  readWallpaper: (name: string) => invoke<[string, string] | null>("read_wallpaper", { name }),
+  deleteWallpaper: () => invoke<void>("delete_wallpaper"),
 };
 
 /** Subscribes to module view updates pushed by the core. */

@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent } from "react";
 
 import { useI18n } from "../i18n";
+import type { MediaTrack } from "../lib/types";
 import { useHub } from "../state/app-state";
 
 const VOLUME_STEP = 0.05;
@@ -22,8 +23,8 @@ export function PlayerBar() {
     media,
     playbackPosition,
     playbackDuration,
-    seekTarget,
     lyricLine,
+    setLyricLine,
     ui,
     volume,
     setVolume,
@@ -47,18 +48,41 @@ export function PlayerBar() {
     volumeValue.current = volume;
   }, [volume]);
 
+  const loadedTrackId = useRef<string | null>(null);
+
+  // One place loads a track. Every caller starts at zero unless explicitly
+  // asked otherwise; no saved seek is ever used as a start position.
+  const loadTrack = useCallback(
+    (nextTrack: MediaTrack | null, src: string, startAt = 0) => {
+      const audio = audioRef.current;
+      if (!audio) return;
+      const id = nextTrack?.id ?? "";
+      const changed = loadedTrackId.current !== id;
+      if (audio.getAttribute("src") !== src) {
+        audio.src = src;
+        audio.load();
+      }
+      if (changed || startAt > 0) {
+        const limit = (nextTrack?.durationMs ?? 0) / 1000;
+        const start = changed ? clamp(startAt, 0, limit || 0) : startAt;
+        audio.currentTime = start;
+        setPlayback(0, limit);
+        setLyricLine(null);
+      }
+      loadedTrackId.current = id;
+    },
+    [setPlayback, setLyricLine],
+  );
+
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
     if (!url) {
       audio.pause();
+      loadedTrackId.current = null;
       return;
     }
-    if (audio.getAttribute("src") !== url) {
-      audio.src = url;
-      audio.load();
-      setPlayback(0, (track?.durationMs ?? 0) / 1000);
-    }
+    loadTrack(track, url, 0);
     if (playing) {
       const attempt = audio.play();
       if (attempt) {
@@ -70,38 +94,28 @@ export function PlayerBar() {
     } else {
       audio.pause();
     }
-  }, [url, playing, track?.durationMs, setPlayback, controlMedia]);
+  }, [url, playing, track, loadTrack, controlMedia]);
 
   useEffect(() => {
     if (audioRef.current) audioRef.current.volume = volume;
   }, [volume]);
 
   useEffect(() => {
-    if (!seekTarget) return;
-    const audio = audioRef.current;
-    if (!audio) return;
-    const limit = media?.preview ? 30 : total > 0 ? total : audio.duration;
-    if (!Number.isFinite(limit) || limit <= 0) return;
-    const next = clamp(seekTarget.seconds, 0, limit);
-    audio.currentTime = next;
-    setPlayback(next, audio.duration);
-  }, [seekTarget, media?.preview, total, setPlayback]);
-
-  useEffect(() => {
     const onSeek = (event: Event) => {
-      const seconds = (event as CustomEvent<number>).detail;
-      if (!Number.isFinite(seconds)) return;
+      const detail = (event as CustomEvent<{ trackId: string; seconds: number }>).detail;
+      if (!detail || !Number.isFinite(detail.seconds)) return;
+      if (!track || detail.trackId !== track.id) return;
       const audio = audioRef.current;
       if (!audio) return;
       const limit = media?.preview ? 30 : total > 0 ? total : audio.duration;
       if (!Number.isFinite(limit) || limit <= 0) return;
-      const next = clamp(seconds, 0, limit);
+      const next = clamp(detail.seconds, 0, limit);
       audio.currentTime = next;
       setPlayback(next, audio.duration);
     };
     window.addEventListener("hub://seek", onSeek);
     return () => window.removeEventListener("hub://seek", onSeek);
-  }, [media?.preview, total, setPlayback]);
+  }, [track, media?.preview, total, setPlayback]);
 
   const changeVolume = (next: number) => {
     const value = clamp(next, 0, 1);
@@ -123,6 +137,13 @@ export function PlayerBar() {
       : media?.repeat === "all"
         ? t("player.repeatAll")
         : t("player.repeatOff");
+
+  const seekMax = Math.max(1, media?.preview ? 30 : total);
+  const seekStyle = {
+    "--range-fill": `${clamp((playbackPosition / seekMax) * 100, 0, 100)}%`,
+  } as CSSProperties;
+  const volumeStyle = { "--range-fill": `${clamp(volume * 100, 0, 100)}%` } as CSSProperties;
+  const muted = volume === 0;
 
   const seekTooltip =
     hoverSeek === null
@@ -311,9 +332,10 @@ export function PlayerBar() {
                 className="player-range"
                 type="range"
                 min={0}
-                max={Math.max(1, media?.preview ? 30 : total)}
+                max={seekMax}
                 step={1}
-                value={Math.min(playbackPosition, media?.preview ? 30 : total || 1)}
+                value={Math.min(playbackPosition, seekMax)}
+                style={seekStyle}
                 onMouseMove={onSeekMove}
                 onMouseLeave={() => setHoverSeek(null)}
                 onChange={(event) => {
@@ -337,17 +359,27 @@ export function PlayerBar() {
                 type="button"
                 className="player-volume-label"
                 onClick={toggleMute}
-                title={volume > 0 ? t("player.mute") : t("player.unmute")}
+                title={muted ? t("player.unmute") : t("player.mute")}
               >
-                {Math.round(volume * 100)}%
+                {t("player.volumeLabel")}
               </button>
+              <span
+                className={`player-volume-value${muted ? " muted" : ""}`}
+                onClick={toggleMute}
+                title={muted ? t("player.unmute") : t("player.mute")}
+              >
+                {muted
+                  ? t("player.muted")
+                  : `${String(Math.round(volume * 100)).padStart(3, "0")}%`}
+              </span>
               <input
-                className="player-range player-range-volume"
+                className={`player-range player-range-volume${muted ? " muted" : ""}`}
                 type="range"
                 min={0}
                 max={1}
                 step={0.01}
                 value={volume}
+                style={volumeStyle}
                 onChange={(event) => changeVolume(Number(event.target.value))}
                 aria-label={t("player.volume")}
               />
