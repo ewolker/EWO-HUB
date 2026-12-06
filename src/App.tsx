@@ -7,8 +7,9 @@ import { StatusBar } from "./components/StatusBar";
 import { PlayerBar } from "./components/PlayerBar";
 import { Toast } from "./components/Toast";
 import { I18nProvider } from "./i18n";
-import { hub } from "./lib/ipc";
+import { applyBaseColor } from "./lib/base-color";
 import { rgba } from "./lib/color";
+import { hub } from "./lib/ipc";
 import { HomePage } from "./pages/HomePage";
 import { ModulePage } from "./pages/ModulePage";
 import { ModulesPage } from "./pages/ModulesPage";
@@ -44,6 +45,7 @@ function Shell() {
     controlMedia,
   } = useHub();
   const [wallpaperUrl, setWallpaperUrl] = useState<string | null>(null);
+  const [customBase, setCustomBase] = useState("terminal");
 
   useEffect(() => {
     const name = settings?.ui?.wallpaper ?? "";
@@ -86,7 +88,10 @@ function Shell() {
 
     themeStyle.textContent = "";
     root.dataset.theme = theme.startsWith("custom:") ? "terminal" : theme;
-    if (!theme.startsWith("custom:")) return;
+    if (!theme.startsWith("custom:")) {
+      setCustomBase(theme);
+      return;
+    }
 
     const id = theme.slice("custom:".length);
     void hub
@@ -94,6 +99,7 @@ function Shell() {
       .then((custom) => {
         if (cancelled) return;
         root.dataset.theme = custom.base;
+        setCustomBase(custom.base);
         const declarations = Object.entries(custom.tokens)
           .filter(([key]) => !key.startsWith("--accent"))
           .map(([key, value]) => `${key}:${value}`)
@@ -105,6 +111,7 @@ function Shell() {
       .catch(() => {
         if (cancelled) return;
         root.dataset.theme = "terminal";
+        setCustomBase("terminal");
         themeStyle.textContent = "";
       });
 
@@ -112,6 +119,15 @@ function Shell() {
       cancelled = true;
     };
   }, [settings?.theme]);
+
+  // The base colour is a separate layer on top of the theme: it recolours the
+  // surfaces and the text but never the accent. A theme switch clears it in the
+  // core, so the next theme starts from its own standard tone.
+  useEffect(() => {
+    const theme = settings?.theme ?? "terminal";
+    const profileTheme = theme.startsWith("custom:") ? customBase : theme;
+    applyBaseColor(document.documentElement, settings?.baseColor, profileTheme);
+  }, [settings?.baseColor, settings?.theme, customBase]);
 
   useEffect(() => {
     const root = document.documentElement;

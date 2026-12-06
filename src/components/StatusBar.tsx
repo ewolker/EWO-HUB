@@ -3,7 +3,7 @@ import { formatBytes, formatDuration } from "../lib/format";
 import { useHub } from "../state/app-state";
 
 export function StatusBar() {
-  const { info, diagnostics, modules, settings } = useHub();
+  const { info, diagnostics, media, modules, settings } = useHub();
   const { t } = useI18n();
   const active = modules.filter((module) => module.enabled).length;
   const detailed = settings?.showInternalLogs ?? false;
@@ -33,6 +33,9 @@ export function StatusBar() {
         </>
       ) : null}
       <span className="grow" />
+      {media?.track ? (
+        <span className="statusbar-item statusbar-hints">{t("status.hints.player")}</span>
+      ) : null}
       <span className="statusbar-item statusbar-hints">{t("status.hints")}</span>
       {info?.version ? <span className="statusbar-item">v{info.version}</span> : null}
     </footer>

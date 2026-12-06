@@ -7,6 +7,7 @@ import { LocaleSwitch } from "../components/LocaleSwitch";
 import { Panel } from "../components/Panel";
 import { useI18n } from "../i18n";
 import type { StringKey } from "../i18n/strings";
+import { BASE_PRESETS, DEFAULT_BASE_COLORS } from "../lib/base-color";
 import { formatBytes, formatDuration, formatTime } from "../lib/format";
 import { hub } from "../lib/ipc";
 import type { LogEntry, Settings, ThemeMeta } from "../lib/types";
@@ -130,6 +131,16 @@ export function SettingsPage() {
   ];
   const accentHex = draft.accent === "custom" ? draft.customAccent : PRESET_HEX[draft.accent] ?? "#35d17f";
 
+  const activeBaseTheme = draft.theme.startsWith("custom:")
+    ? themes.find((theme) => `custom:${theme.id}` === draft.theme)?.base ?? "terminal"
+    : draft.theme;
+  const basePresets = BASE_PRESETS[activeBaseTheme] ?? BASE_PRESETS.terminal;
+  const baseHex =
+    draft.baseColor ?? DEFAULT_BASE_COLORS[activeBaseTheme] ?? DEFAULT_BASE_COLORS.terminal;
+  const basePreset =
+    basePresets.find((preset) => preset.hex.toLowerCase() === baseHex.toLowerCase())?.name ??
+    "custom";
+
   const baseLabel = (base: string) =>
     t(BUILTIN_THEMES.find((item) => item.id === base)?.label ?? "settings.themeTerminal");
 
@@ -142,7 +153,7 @@ export function SettingsPage() {
       if (typeof selected !== "string") return;
       const id = await hub.importTheme(selected);
       await loadThemes();
-      update({ theme: `custom:${id}` });
+      update({ theme: `custom:${id}`, baseColor: undefined });
       notify(t("settings.themeImported", { name: id }));
     } catch (err) {
       notify(t("settings.themeError", { message: errorMessage(err) }));
@@ -152,7 +163,7 @@ export function SettingsPage() {
   const deleteTheme = async (id: string) => {
     try {
       await hub.deleteCustomTheme(id);
-      if (draft.theme === `custom:${id}`) update({ theme: "terminal" });
+      if (draft.theme === `custom:${id}`) update({ theme: "terminal", baseColor: undefined });
       await loadThemes();
       notify(null);
     } catch (err) {
@@ -183,6 +194,36 @@ export function SettingsPage() {
             </div>
           </div>
 
+          <div className="srow srow-top">
+            <span className="srow-label faint mono-sm">{t("settings.baseColor")}</span>
+            <div className="srow-ctl">
+              <ColorPicker
+                variant="base"
+                accent={basePreset}
+                hex={baseHex}
+                presets={basePresets}
+                label="settings.baseColor"
+                customLabel="settings.customBaseColor"
+                maxValue={0.32}
+                onAccent={(name) => {
+                  const preset = basePresets.find((item) => item.name === name);
+                  if (preset) {
+                    update({ baseColor: preset.name === "default" ? undefined : preset.hex });
+                  }
+                }}
+                onHex={(hex) => update({ baseColor: hex })}
+              />
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={!draft.baseColor}
+                onClick={() => update({ baseColor: undefined })}
+              >
+                {t("settings.resetBaseColor")}
+              </button>
+            </div>
+          </div>
+
           <div className="srow srow-stack">
             <span className="srow-label faint mono-sm">{t("settings.theme")}</span>
             <div className="theme-grid" role="radiogroup" aria-label={t("settings.theme")}>
@@ -195,7 +236,7 @@ export function SettingsPage() {
                     role="radio"
                     aria-checked={active}
                     className={"theme-card" + (active ? " active" : "")}
-                    onClick={() => update({ theme: theme.id })}
+                    onClick={() => update({ theme: theme.id, baseColor: undefined })}
                   >
                     {active ? <span className="theme-card-badge" aria-hidden>✓</span> : null}
                     <span className="theme-preview" data-preview={theme.id}>
@@ -221,7 +262,7 @@ export function SettingsPage() {
                       role="radio"
                       aria-checked={active}
                       className={"theme-card" + (active ? " active" : "")}
-                      onClick={() => update({ theme: id })}
+                      onClick={() => update({ theme: id, baseColor: undefined })}
                     >
                       {active ? <span className="theme-card-badge" aria-hidden>✓</span> : null}
                       <span className="theme-preview" data-preview={theme.base}>

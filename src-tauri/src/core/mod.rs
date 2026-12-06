@@ -1,4 +1,5 @@
 pub mod app;
+pub mod catalog;
 pub mod config;
 pub mod diagnostics;
 pub mod error;

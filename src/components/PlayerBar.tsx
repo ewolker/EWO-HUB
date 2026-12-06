@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent } from "react";
 
+import { Icon } from "./Icon";
 import { useI18n } from "../i18n";
 import type { MediaTrack } from "../lib/types";
 import { useHub } from "../state/app-state";
@@ -256,7 +257,7 @@ export function PlayerBar() {
                       type="button"
                       className="player-queue player-link"
                       onClick={() => setDockTab("queue")}
-                      title={t("dock.queue")}
+                      data-tip={t("dock.queue")}
                     >
                       {" · "}
                       {t("player.trackNumber", { index: media.index + 1, total: media.queue.length })}
@@ -275,54 +276,77 @@ export function PlayerBar() {
             </div>
 
             <div className="player-controls">
-              <button type="button" className="player-btn" onClick={() => void controlMedia("previous")} title={t("player.previous")}>
-                |&lt;
+              <button
+                type="button"
+                className="player-btn"
+                onClick={() => void controlMedia("previous")}
+                data-tip={t("player.previous")}
+                aria-label={t("player.previous")}
+              >
+                <Icon name="prev" />
               </button>
               <button
                 type="button"
                 className="player-btn player-btn-main"
                 onClick={() => void controlMedia("toggle")}
-                title={playing ? t("player.pause") : t("player.play")}
+                data-tip={playing ? t("player.pause") : t("player.play")}
+                aria-label={playing ? t("player.pause") : t("player.play")}
               >
-                {playing ? "||" : ">"}
+                <Icon name={playing ? "pause" : "play"} />
               </button>
-              <button type="button" className="player-btn" onClick={() => void controlMedia("next")} title={t("player.next")}>
-                &gt;|
+              <button
+                type="button"
+                className="player-btn"
+                onClick={() => void controlMedia("next")}
+                data-tip={t("player.next")}
+                aria-label={t("player.next")}
+              >
+                <Icon name="next" />
               </button>
               <button
                 type="button"
                 className={`player-btn player-like${track.liked ? " active" : ""}`}
                 onClick={() => void controlMedia("like")}
-                title={track.liked ? t("player.unlike") : t("player.like")}
+                data-tip={track.liked ? t("player.unlike") : t("player.like")}
+                aria-label={track.liked ? t("player.unlike") : t("player.like")}
               >
-                &lt;3
+                <Icon name="like" />
               </button>
-              <button type="button" className="player-btn" onClick={() => void controlMedia("shuffle")} title={t("player.shuffle")}>
-                {media?.shuffle ? "~" : "-"}
+              <button
+                type="button"
+                className={`player-btn${media?.shuffle ? " active" : ""}`}
+                onClick={() => void controlMedia("shuffle")}
+                data-tip={t("player.shuffle")}
+                aria-label={t("player.shuffle")}
+              >
+                <Icon name="shuffle" />
               </button>
               <button
                 type="button"
                 className={`player-btn${media?.repeat && media.repeat !== "off" ? " active" : ""}`}
                 onClick={() => void controlMedia("repeat")}
-                title={repeatLabel}
+                data-tip={repeatLabel}
+                aria-label={repeatLabel}
               >
-                {media?.repeat === "one" ? "1x" : media?.repeat === "all" ? "ax" : "1>"}
+                <Icon name="repeat" />
               </button>
               <button
                 type="button"
                 className={`player-btn${ui.dockOpen && ui.dockTab === "text" ? " player-btn-main" : ""}`}
                 onClick={() => setDockTab("text")}
-                title={t("dock.text")}
+                data-tip={t("dock.text")}
+                aria-label={t("dock.text")}
               >
-                txt
+                <Icon name="lyrics" />
               </button>
               <button
                 type="button"
                 className={`player-btn${ui.dockOpen && ui.dockTab === "queue" ? " player-btn-main" : ""}`}
                 onClick={() => setDockTab("queue")}
-                title={t("dock.queue")}
+                data-tip={t("dock.queue")}
+                aria-label={t("dock.queue")}
               >
-                list
+                <Icon name="queue" />
               </button>
             </div>
 
@@ -357,16 +381,17 @@ export function PlayerBar() {
             >
               <button
                 type="button"
-                className="player-volume-label"
+                className={`player-volume-label${muted ? " muted" : ""}`}
                 onClick={toggleMute}
-                title={muted ? t("player.unmute") : t("player.mute")}
+                data-tip={muted ? t("player.unmute") : t("player.mute")}
+                aria-label={muted ? t("player.unmute") : t("player.mute")}
               >
-                {t("player.volumeLabel")}
+                <Icon name="volume" />
               </button>
               <span
                 className={`player-volume-value${muted ? " muted" : ""}`}
                 onClick={toggleMute}
-                title={muted ? t("player.unmute") : t("player.mute")}
+                data-tip={muted ? t("player.unmute") : t("player.mute")}
               >
                 {muted
                   ? t("player.muted")
@@ -385,8 +410,14 @@ export function PlayerBar() {
               />
             </div>
 
-            <button type="button" className="player-btn" onClick={() => void controlMedia("stop")} title={t("player.close")}>
-              x
+            <button
+              type="button"
+              className="player-btn"
+              onClick={() => void controlMedia("stop")}
+              data-tip={t("player.close")}
+              aria-label={t("player.close")}
+            >
+              <Icon name="close" />
             </button>
           </>
         ) : null}

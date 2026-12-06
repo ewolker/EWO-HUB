@@ -1,7 +1,7 @@
 use tauri::State;
 
 use crate::core::app::AppContext;
-use crate::core::config::Settings;
+use crate::core::config::{is_hex_color, sanitize_base_color, Settings};
 use crate::core::error::AppResult;
 use crate::core::logging::LogLevel;
 
@@ -12,11 +12,6 @@ const PAGES: &[&str] = &["home", "modules", "store", "settings"];
 #[tauri::command]
 pub fn get_settings(context: State<'_, AppContext>) -> Settings {
     context.config.snapshot().settings
-}
-
-fn is_hex_color(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit)
 }
 
 #[tauri::command]
@@ -34,6 +29,12 @@ pub fn update_settings(context: State<'_, AppContext>, settings: Settings) -> Ap
     if !ok {
         settings.theme = "terminal".into();
     }
+    // A theme switch starts from the new theme's standard tone. Keeping the
+    // old base colour would tint a palette the user did not choose.
+    if settings.theme != context.config.snapshot().settings.theme {
+        settings.base_color = None;
+    }
+    settings.base_color = sanitize_base_color(settings.base_color);
     if settings.accent == "custom" {
         if !is_hex_color(&settings.custom_accent) {
             settings.custom_accent = "#f5b942".to_string();
@@ -80,4 +81,20 @@ pub fn update_settings(context: State<'_, AppContext>, settings: Settings) -> Ap
         .info("settings", "settings updated by the user");
 
     Ok(stored)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_color_accepts_only_hex_and_normalises_case() {
+        assert_eq!(
+            sanitize_base_color(Some("#0A1010".into())),
+            Some("#0a1010".into())
+        );
+        assert_eq!(sanitize_base_color(Some("green".into())), None);
+        assert_eq!(sanitize_base_color(Some("#12345".into())), None);
+        assert_eq!(sanitize_base_color(None), None);
+    }
 }

@@ -21,3 +21,10 @@ export function hsvToRgb(c: HSV): RGB {
   return { r: (r + m) * 255, g: (g + m) * 255, b: (b + m) * 255 };
 }
 export const rgba = (hex: string, a: number) => { const { r, g, b } = hexToRgb(hex); return `rgba(${r}, ${g}, ${b}, ${a})`; };
+/** Mixes a colour towards white; `amount` is the white share in 0..1. */
+export function lighten(hex: string, amount: number): string {
+  const { r, g, b } = hexToRgb(hex);
+  const t = clamp(amount, 0, 1);
+  const mix = (v: number) => clamp(Math.round(v + (255 - v) * t), 0, 255);
+  return rgbToHex({ r: mix(r), g: mix(g), b: mix(b) });
+}

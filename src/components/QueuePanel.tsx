@@ -74,7 +74,6 @@ export function QueuePanel() {
           30s
         </span>
       ) : null}
-      {track.liked ? <span className="dock-track-liked">&lt;3</span> : null}
       <button
         type="button"
         className="dock-track-remove"

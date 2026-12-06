@@ -13,11 +13,11 @@ const CATALOG_TEXT: Record<string, { summary: StringKey; notes: StringKey }> = {
     notes: "store.notes.diagnostics",
   },
   "hub.im.telegram": { summary: "store.summary.telegram", notes: "store.notes.telegram" },
-  "hub.im.yandex-music": { summary: "store.summary.music", notes: "store.notes.music" },
+  "yandex.music": { summary: "store.summary.music", notes: "store.notes.music" },
 };
 
 export function StorePage() {
-  const { modules, notify } = useHub();
+  const { modules, navigate, notify } = useHub();
   const { t } = useI18n();
   const [catalog, setCatalog] = useState<CatalogItem[]>([]);
 
@@ -43,62 +43,64 @@ export function StorePage() {
       <div className="grid-2">
         {catalog.map((item) => {
           const text = CATALOG_TEXT[item.id];
-          const status =
-            item.status === "planned"
-              ? t("store.status.planned")
-              : item.status === "available"
-                ? t("store.status.available")
-                : item.status === "installed"
-                  ? t("store.installed")
-                  : item.status;
+          const installed = item.status === "installed";
+          const planned = item.status === "planned";
+          const status = planned
+            ? t("store.status.planned")
+            : item.status === "available"
+              ? t("store.status.available")
+              : installed
+                ? t("store.installed")
+                : item.status;
           return (
-          <section key={item.id} className="panel">
-            <header className="panel-head">
-              <span className="panel-title">{item.name}</span>
-              <span className="panel-note">{item.vendor}</span>
-            </header>
-            <div className="panel-body">
-              <div className="row">
-                <span
-                  className={`badge ${
-                    item.status === "installed"
-                      ? "badge-ok"
-                      : item.status === "planned"
-                        ? "badge-warn"
-                        : ""
-                  }`}
-                >
-                  {status}
-                </span>
-                {item.tags.map((tag) => (
-                  <span key={tag} className="tag">
-                    {tag}
-                  </span>
-                ))}
-              </div>
-              <div className="muted mono-sm">{text ? t(text.summary) : item.summary}</div>
-              <div className="faint mono-sm">{text ? t(text.notes) : item.notes}</div>
-              <div className="row">
-                <span className="faint mono-sm">id {item.id}</span>
-                <span className="grow" />
-                {item.status === "installed" ? (
-                  <span className="badge badge-ok">{t("store.installed")}</span>
-                ) : item.status === "planned" ? (
-                  <span className="badge">{t("store.notAvailable")}</span>
-                ) : (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => {
-                      notify(t("store.hint"));
-                    }}
+            <section key={item.id} className="panel">
+              <header className="panel-head">
+                <span className="panel-title">{item.name}</span>
+                <span className="panel-note">{item.vendor}</span>
+              </header>
+              <div className="panel-body">
+                <div className="row">
+                  <span
+                    className={`badge ${installed ? "badge-ok" : planned ? "badge-warn" : ""}`}
                   >
-                    {t("store.howToInstall")}
-                  </button>
-                )}
+                    {status}
+                  </span>
+                  {!planned ? <span className="faint mono-sm">v{item.version}</span> : null}
+                  {item.tags.map((tag) => (
+                    <span key={tag} className="tag">
+                      {tag}
+                    </span>
+                  ))}
+                </div>
+                <div className="muted mono-sm">{text ? t(text.summary) : item.summary}</div>
+                <div className="faint mono-sm">{text ? t(text.notes) : item.notes}</div>
+                <div className="row">
+                  <span className="faint mono-sm">id {item.id}</span>
+                  <span className="grow" />
+                  {installed ? (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => navigate({ name: "modules" })}
+                    >
+                      {t("store.manage")}
+                    </button>
+                  ) : planned ? (
+                    <span className="badge">{t("store.notAvailable")}</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        notify(t("store.hint"));
+                      }}
+                    >
+                      {t("store.howToInstall")}
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
-          </section>
+            </section>
           );
         })}
       </div>
@@ -107,7 +109,10 @@ export function StorePage() {
       <Panel title={t("store.install")} note={t("store.installNote")}>
         <div className="muted mono-sm">
           {t("store.installText", {
-            list: modules.length === 0 ? t("store.none") : modules.map((module) => module.id).join(", "),
+            list:
+              modules.length === 0
+                ? t("store.none")
+                : modules.map((module) => module.id).join(", "),
           })}
         </div>
       </Panel>

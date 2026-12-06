@@ -12,6 +12,19 @@ use crate::core::locale::system_locale;
 const CONFIG_FILE: &str = "config.json";
 const CONFIG_VERSION: u32 = 1;
 
+/// Returns true when `value` is a `#RRGGBB` colour.
+pub(crate) fn is_hex_color(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit)
+}
+
+/// Keeps an optional base tone only when it is a valid hex colour.
+pub(crate) fn sanitize_base_color(value: Option<String>) -> Option<String> {
+    value
+        .filter(|value| is_hex_color(value))
+        .map(|value| value.to_ascii_lowercase())
+}
+
 /// Accepts both integers and floating point pixel values from older clients.
 /// The stored type stays `u32`; `update_settings` applies the final clamp.
 fn len_u32<'de, D>(deserializer: D) -> Result<u32, D::Error>
@@ -113,6 +126,9 @@ pub struct Settings {
     pub accent: String,
     #[serde(default = "default_custom_accent")]
     pub custom_accent: String,
+    /// Optional base tone of the theme. `None` keeps the theme's own palette.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_color: Option<String>,
     pub startup_page: String,
     pub reduced_motion: bool,
     pub font_scale: f64,
@@ -131,6 +147,7 @@ impl Default for Settings {
             theme: "terminal".to_string(),
             accent: "green".to_string(),
             custom_accent: default_custom_accent(),
+            base_color: None,
             startup_page: "home".to_string(),
             reduced_motion: false,
             font_scale: 1.0,
@@ -206,6 +223,9 @@ impl ConfigStore {
         if config.settings.theme == "dark" {
             config.settings.theme = "terminal".to_string();
         }
+        // A hand-edited or corrupted base tone must not leak into the UI as an
+        // invalid CSS colour; dropping it falls back to the theme palette.
+        config.settings.base_color = sanitize_base_color(config.settings.base_color.take());
 
         Ok(Self {
             path,
@@ -304,10 +324,79 @@ mod tests {
         )
         .expect("old config is still valid");
         assert_eq!(settings.custom_accent, "#f5b942");
+        assert!(settings.base_color.is_none());
         assert_eq!(settings.ui.wallpaper, "");
         assert!((settings.ui.wallpaper_opacity - 0.18).abs() < f64::EPSILON);
         assert!((settings.ui.wallpaper_dim - 0.35).abs() < f64::EPSILON);
         assert!(settings.ui.wallpaper_blur.abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn base_color_is_optional_and_omitted_when_unset() {
+        let settings: Settings = serde_json::from_str(
+            r##"{
+                "locale": "ru", "theme": "glass", "accent": "green",
+                "baseColor": "#0A1010",
+                "startupPage": "home", "reducedMotion": false, "fontScale": 1.0,
+                "tickIntervalMs": 1000, "logLevel": "info", "maxLogEntries": 512,
+                "showInternalLogs": false
+            }"##,
+        )
+        .expect("base colour is accepted");
+        assert_eq!(settings.base_color.as_deref(), Some("#0A1010"));
+
+        let encoded = serde_json::to_value(Settings::default()).expect("settings serialise");
+        assert!(encoded.get("baseColor").is_none());
+    }
+
+    #[test]
+    fn base_color_survives_a_config_store_round_trip() {
+        let dir = std::env::temp_dir().join(format!("ph-config-base-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create config dir");
+
+        let store = ConfigStore::load(&dir).expect("load config");
+        store
+            .update(|config| config.settings.base_color = Some("#120c17".into()))
+            .expect("persist base colour");
+        drop(store);
+
+        let reloaded = ConfigStore::load(&dir).expect("reload config");
+        assert_eq!(
+            reloaded.snapshot().settings.base_color.as_deref(),
+            Some("#120c17")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base_color_is_sanitized_when_the_config_is_loaded() {
+        let dir = std::env::temp_dir().join(format!("ph-config-base-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create config dir");
+
+        let raw = r##"{
+            "version": 1,
+            "settings": { "baseColor": "green" },
+            "modules": []
+        }"##;
+        std::fs::write(dir.join(CONFIG_FILE), raw).expect("seed config");
+        let store = ConfigStore::load(&dir).expect("load config");
+        assert!(store.snapshot().settings.base_color.is_none());
+
+        let raw = r##"{
+            "version": 1,
+            "settings": { "baseColor": "#0A1010" },
+            "modules": []
+        }"##;
+        std::fs::write(dir.join(CONFIG_FILE), raw).expect("seed config");
+        let store = ConfigStore::load(&dir).expect("reload config");
+        assert_eq!(
+            store.snapshot().settings.base_color.as_deref(),
+            Some("#0a1010")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

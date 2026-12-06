@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 
+import { Icon } from "../components/Icon";
 import { useI18n } from "../i18n";
 import { hub, onCoreEvent, onModuleView } from "../lib/ipc";
 import type { MediaState, ModuleView } from "../lib/types";
@@ -147,14 +148,25 @@ export function ModulePage({ id }: { id: string }) {
       {working ? <div className="mono-sm faint">{t("module.working")}</div> : null}
 
       <nav className="module-crumbs" aria-label={t("module.back")}>
-        <button type="button" className="crumb-link" onClick={() => navigate({ name: "modules" })}>
+        <button
+          type="button"
+          className="crumb-link crumb-with-icon"
+          onClick={() => navigate({ name: "modules" })}
+        >
+          <Icon name="modules" className="icon-sm" />
           {t("nav.modules")}
         </button>
         <span className="crumb-sep">/</span>
         <span>{info?.name ?? id}</span>
         <span className="grow" />
-        <button type="button" className="crumb-link" onClick={() => void dispatch({ type: "action", action: "back" })}>
-          {t("module.back")}
+        <button
+          type="button"
+          className="crumb-link"
+          data-tip={t("module.back")}
+          aria-label={t("module.back")}
+          onClick={() => void dispatch({ type: "action", action: "back" })}
+        >
+          <Icon name="back" className="icon-sm" />
         </button>
       </nav>
 

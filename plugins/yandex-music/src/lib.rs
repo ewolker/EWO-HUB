@@ -1636,8 +1636,8 @@ fn header(request: &Request, state: &Map<String, Value>) -> Value {
         ],
     });
 
-    // The tabs get a row of their own, so the last tab never disappears into
-    // a horizontal scroll area on a narrow module page.
+    // The tabs and the block of the account share one header row: the account
+    // no longer takes a line of its own under the tabs.
     let mut children = vec![tabs];
     if connected {
         children.push(json!({
@@ -1646,17 +1646,35 @@ fn header(request: &Request, state: &Map<String, Value>) -> Value {
             "gap": 8,
             "children": [
                 json!({ "type": "badge", "value": tr(lang, "connected", "подключено"), "tone": "ok" }),
-                json!({ "type": "text", "size": "sm", "tone": "muted", "value": login }),
-                button("refresh", "refresh", tr(lang, "refresh", "обновить"), "default"),
-                button("auth:logout", "auth:logout", tr(lang, "disconnect", "отключить"), "default"),
+                json!({
+                    "type": "text",
+                    "size": "sm",
+                    "tone": "muted",
+                    "icon": "account",
+                    "value": login,
+                }),
+                icon_button(
+                    "refresh",
+                    "refresh",
+                    "refresh",
+                    tr(lang, "refresh", "обновить"),
+                    "default",
+                ),
+                icon_button(
+                    "auth:logout",
+                    "auth:logout",
+                    "disconnect",
+                    tr(lang, "disconnect", "отключить"),
+                    "default",
+                ),
             ],
         }));
     }
 
     json!({
         "type": "stack",
-        "dir": "vertical",
-        "gap": 8,
+        "dir": "horizontal",
+        "gap": 12,
         "children": children,
     })
 }
@@ -1832,9 +1850,13 @@ fn wave_panel(request: &Request, state: &Map<String, Value>) -> Value {
 
     let mut actions: Vec<Value> = Vec::new();
     if wave_active {
-        actions.push(button(
+        // The card carries the actions of the station itself: the transport,
+        // the marks that train it and the settings. Skipping and going back
+        // stay in the player of the shell, the batch is listed below.
+        actions.push(icon_button(
             "wave:toggle",
             "wave:toggle",
+            if playing { "pause" } else { "play" },
             if playing {
                 tr(lang, "pause", "пауза")
             } else {
@@ -1842,15 +1864,10 @@ fn wave_panel(request: &Request, state: &Map<String, Value>) -> Value {
             },
             "accent",
         ));
-        actions.push(button(
-            "wave:next",
-            "wave:next",
-            tr(lang, "skip", "пропустить"),
-            "default",
-        ));
-        actions.push(button(
+        actions.push(icon_button(
             "wave:like",
             "wave:like",
+            "like",
             if liked {
                 tr(lang, "liked", "нравится")
             } else {
@@ -1858,17 +1875,19 @@ fn wave_panel(request: &Request, state: &Map<String, Value>) -> Value {
             },
             if liked { "accent" } else { "default" },
         ));
-        actions.push(button(
+        actions.push(icon_button(
             "wave:dislike",
             "wave:dislike",
+            "dislike",
             tr(lang, "dislike", "не нравится"),
             "danger",
         ));
         if let Some(item) = cache(state).get("waveLastDislike") {
             let title = item.get("title").and_then(Value::as_str).unwrap_or_default();
-            actions.push(button(
+            actions.push(icon_button(
                 "wave:dislikeUndo",
                 "wave:dislikeUndo",
+                "undo",
                 &format!(
                     "{}: {}",
                     tr(lang, "undo dislike", "отменить дизлайк"),
@@ -1877,23 +1896,26 @@ fn wave_panel(request: &Request, state: &Map<String, Value>) -> Value {
                 "default",
             ));
         }
-        actions.push(button(
-            "wave:play",
-            "wave:play",
-            tr(lang, "restart", "заново"),
+        actions.push(icon_button(
+            "wave:restart",
+            "wave:restart",
+            "wave",
+            tr(lang, "restart the wave", "заново включить волну"),
             "default",
         ));
         if has_wave_forward(state) {
-            actions.push(button(
+            actions.push(icon_button(
                 "wave:forward",
                 "wave:forward",
-                tr(lang, ">l next batch", ">l следующая партия"),
+                "forward",
+                tr(lang, "next batch", "следующая партия"),
                 "default",
             ));
         }
-        actions.push(button(
+        actions.push(icon_button(
             "wave:settings",
             "wave:settings",
+            "settings",
             tr(lang, "settings", "настройки"),
             "default",
         ));
@@ -1901,15 +1923,17 @@ fn wave_panel(request: &Request, state: &Map<String, Value>) -> Value {
         // The cache may still hold a batch after a restart or after another
         // station took over the player. A fresh session is started instead of
         // toggling a player that is not on the wave.
-        actions.push(button(
+        actions.push(icon_button(
             "wave:play",
             "wave:play",
+            "play",
             tr(lang, "start the wave", "включить волну"),
             "accent",
         ));
-        actions.push(button(
+        actions.push(icon_button(
             "wave:settings",
             "wave:settings",
+            "settings",
             tr(lang, "settings", "настройки"),
             "default",
         ));
@@ -2892,6 +2916,21 @@ fn button(id: &str, action: &str, label: &str, variant: &str) -> Value {
         "type": "button",
         "id": id,
         "action": action,
+        "label": label,
+        "variant": variant,
+    })
+}
+
+/// A button that shows an icon instead of a label.
+///
+/// The label stays the tooltip and the accessible name of the button, so the
+/// action is readable even when the glyph of the theme is unknown.
+fn icon_button(id: &str, action: &str, icon: &str, label: &str, variant: &str) -> Value {
+    json!({
+        "type": "button",
+        "id": id,
+        "action": action,
+        "icon": icon,
         "label": label,
         "variant": variant,
     })

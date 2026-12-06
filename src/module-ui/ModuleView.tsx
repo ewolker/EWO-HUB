@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactElement } from "react";
 
+import { Icon } from "../components/Icon";
 import { useI18n } from "../i18n";
 import type { StringKey } from "../i18n/strings";
 import type { Tone, UiNode, UiTimedLyrics } from "../lib/types";
@@ -154,7 +155,14 @@ function renderNode(node: UiNode, handlers: Handlers): ReactElement {
 
     case "text":
       return (
-        <div className={`ui-text ${node.size ?? "md"} ${toneClass(node.tone)}`}>{node.value}</div>
+        <div
+          className={`ui-text ${node.size ?? "md"} ${toneClass(node.tone)}${
+            node.icon ? " with-icon" : ""
+          }`}
+        >
+          {node.icon ? <Icon name={node.icon} /> : null}
+          {node.value}
+        </div>
       );
 
     case "metric":
@@ -222,16 +230,34 @@ function renderNode(node: UiNode, handlers: Handlers): ReactElement {
     case "divider":
       return <div className="ui-divider" />;
 
-    case "button":
+    case "button": {
+      const variant =
+        node.variant === "accent" ? " btn-accent" : node.variant === "danger" ? " btn-danger" : "";
+      // A button with an icon shows the glyph of the theme; the label of the
+      // module stays the tooltip and the accessible name of the button.
+      if (node.icon) {
+        return (
+          <button
+            type="button"
+            className={`btn btn-icon${variant}`}
+            title={node.label}
+            aria-label={node.label}
+            onClick={() => handlers.onAction(node.action ?? node.id ?? "", node.id)}
+          >
+            <Icon name={node.icon} />
+          </button>
+        );
+      }
       return (
         <button
           type="button"
-          className={`btn ${node.variant === "accent" ? "btn-accent" : ""} ${node.variant === "danger" ? "btn-danger" : ""}`}
+          className={`btn${variant}`}
           onClick={() => handlers.onAction(node.action ?? node.id ?? "", node.id)}
         >
           {node.label}
         </button>
       );
+    }
 
     case "input":
       return <InputField node={node} onInput={handlers.onInput} />;

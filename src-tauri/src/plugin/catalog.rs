@@ -18,8 +18,8 @@ pub struct CatalogItem {
 
 /// Catalog shipped with the core build.
 ///
-/// The store page is a demonstration of the catalog contract; the entries
-/// below describe the intended integrations and their current state.
+/// The registry marks an entry as installed when a module with the same id is
+/// present, so the identifiers here must match `manifest.json`.
 pub fn catalog() -> Vec<CatalogItem> {
     vec![
         CatalogItem {
@@ -37,24 +37,26 @@ pub fn catalog() -> Vec<CatalogItem> {
         CatalogItem {
             id: "hub.im.telegram".to_string(),
             name: "Telegram".to_string(),
-            summary: "Full featured messenger client with conversations and media rendering.".to_string(),
-            vendor: "Planned integration".to_string(),
+            summary: "Telegram client with chats and media rendering.".to_string(),
+            vendor: "EWO HUB".to_string(),
             version: "0.0.0".to_string(),
             kind: "planned".to_string(),
             status: "planned".to_string(),
             tags: vec!["messenger".into(), "media".into()],
-            notes: "Requires a rich UI module type; see docs/ARCHITECTURE.md.".to_string(),
+            notes: "Planned only: needs a rich UI module type, network transport and event delivery; see docs/TELEGRAM.md."
+                .to_string(),
         },
         CatalogItem {
-            id: "hub.im.yandex-music".to_string(),
+            id: "yandex.music".to_string(),
             name: "Yandex Music".to_string(),
-            summary: "Music interface with search, library and playback.".to_string(),
-            vendor: "Planned integration".to_string(),
-            version: "0.0.0".to_string(),
-            kind: "planned".to_string(),
-            status: "planned".to_string(),
+            summary: "Search, library and playback for Yandex Music.".to_string(),
+            vendor: "EWO HUB".to_string(),
+            version: "0.2.4".to_string(),
+            kind: "local".to_string(),
+            status: "available".to_string(),
             tags: vec!["music".into(), "playback".into()],
-            notes: "Requires network and media permissions; see docs/PLUGIN_API.md.".to_string(),
+            notes: "Uses an unofficial community-documented API; requests may break when the service changes."
+                .to_string(),
         },
     ]
 }

@@ -5,10 +5,12 @@
 //! the music module to any other page never interrupts playback.
 //!
 //! A session may belong to a radio station ("Моя волна"). In that case the
-//! queue is endless: when the last batch is finished, the next one is fetched
-//! from the music service and playback continues. Rotor feedback (started,
-//! skipped, finished, liked) is reported from here as well, so the module
-//! never sees the station protocol details.
+//! queue is endless: the next batch is fetched while the last known track is
+//! playing, appended to the queue and becomes both the upcoming list and the
+//! listening history of the wave. Tracks from earlier batches stay in the
+//! queue, so the listener can jump back without stepping through each track.
+//! Rotor feedback (started, skipped, finished, liked) is reported from here as
+//! well, so the module never sees the station protocol details.
 //!
 //! Queue navigation resolves the next stream URL through the host music
 //! service. Modules never receive the URL themselves, so a module that only
@@ -50,6 +52,10 @@ pub struct MediaTrack {
     /// Mirrors the account state of the like button.
     #[serde(default)]
     pub liked: bool,
+    /// Radio batch that produced the track. Host-only: neither the module nor
+    /// the interface receives the protocol marker.
+    #[serde(default, skip_serializing)]
+    pub batch_id: Option<String>,
 }
 
 /// One track start kept by the shared player for the listening history.
@@ -114,32 +120,18 @@ pub enum StepReason {
     Silent,
 }
 
-/// A radio batch left behind by the player, kept so "previous" can cross the
-/// batch border. Storing it in the host means the button works even when the
-/// module interface is closed.
-#[derive(Debug, Clone)]
-struct WaveCheckpoint {
+/// Background request for the next radio batch.
+///
+/// The batch is fetched while the last known track is still playing and is
+/// appended to the queue as soon as it arrives. The marker makes a late answer
+/// harmless: a new session, a different queue tail or a newer request discards
+/// it instead of polluting the player.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrefetchJob {
+    session: u64,
     station: String,
-    batch_id: Option<String>,
-    queue: Vec<MediaTrack>,
+    last_id: String,
 }
-
-impl WaveCheckpoint {
-    fn from_state(state: &MediaState) -> Option<Self> {
-        let station = state.station.clone()?;
-        if state.queue.is_empty() {
-            return None;
-        }
-        Some(Self {
-            station,
-            batch_id: state.batch_id.clone(),
-            queue: state.queue.clone(),
-        })
-    }
-}
-
-/// How many batches the transport remembers in each direction.
-const WAVE_STACK_LIMIT: usize = 12;
 
 /// Stores the active media session and publishes every change on the core bus.
 pub struct MediaService {
@@ -152,10 +144,11 @@ pub struct MediaService {
     /// Account likes copied into the player. Kept briefly so a radio batch
     /// that the host requests on its own still shows the right like state.
     liked_cache: Mutex<Option<(Instant, Vec<String>)>>,
-    /// Batches behind the current one, newest last, for the "previous" button.
-    wave_back: Mutex<Vec<WaveCheckpoint>>,
-    /// Batches ahead of the current one after stepping back, newest first.
-    wave_forward: Mutex<Vec<WaveCheckpoint>>,
+    /// Bumped by every explicit play and stop. A prefetch of an older session
+    /// must not append its tracks to the queue that replaced it.
+    session: AtomicU64,
+    /// The one background batch request that may be in flight.
+    prefetch: Mutex<Option<PrefetchJob>>,
 }
 
 impl MediaService {
@@ -172,8 +165,8 @@ impl MediaService {
             revision: AtomicU64::new(0),
             music,
             liked_cache: Mutex::new(None),
-            wave_back: Mutex::new(Vec::new()),
-            wave_forward: Mutex::new(Vec::new()),
+            session: AtomicU64::new(0),
+            prefetch: Mutex::new(None),
         }
     }
 
@@ -209,6 +202,17 @@ impl MediaService {
     /// Applies the like cache only, without a network request. A module that
     /// starts playback already sends the correct flags, so the host must not
     /// add another round trip just to repeat them.
+    fn apply_cached_like(&self, track: &mut MediaTrack) {
+        let cache = self
+            .liked_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, ids)) = cache.as_ref() {
+            track.liked = ids.iter().any(|id| id == &track.id);
+        }
+    }
+
+    /// Same as [`Self::apply_cached_like`] for a whole module-provided list.
     fn apply_cached_likes(&self, track: &mut MediaTrack, queue: &mut [MediaTrack]) {
         let cache = self
             .liked_cache
@@ -250,29 +254,35 @@ impl MediaService {
         self.lock().clone()
     }
 
-    fn back_stack(&self) -> MutexGuard<'_, Vec<WaveCheckpoint>> {
-        self.wave_back
+    /// Starts a new transport epoch. The queue now describes a different
+    /// listening session, so a batch requested for the previous one is stale.
+    fn begin_session(&self) {
+        self.session.fetch_add(1, Ordering::Relaxed);
+        let mut job = self
+            .prefetch
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *job = None;
     }
 
-    fn forward_stack(&self) -> MutexGuard<'_, Vec<WaveCheckpoint>> {
-        self.wave_forward
+    /// Claims the right to fetch the next batch in the background.
+    fn arm_prefetch(self: &Arc<Self>, station: &str, last_id: &str) {
+        let job = PrefetchJob {
+            session: self.session.load(Ordering::Relaxed),
+            station: station.to_string(),
+            last_id: last_id.to_string(),
+        };
+        let mut current = self
+            .prefetch
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn push_checkpoint(stack: &mut Vec<WaveCheckpoint>, item: WaveCheckpoint) {
-        stack.push(item);
-        if stack.len() > WAVE_STACK_LIMIT {
-            stack.remove(0);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if current.as_ref() == Some(&job) {
+            return;
         }
-    }
-
-    /// Drops the batch history: a new session must not step into an old one.
-    fn forget_batches(&self) {
-        self.back_stack().clear();
-        self.forward_stack().clear();
+        *current = Some(job.clone());
+        drop(current);
+        let media = Arc::clone(self);
+        std::thread::spawn(move || media.prefetch_next_batch(job));
     }
 
     /// Module that owns the current session, if any.
@@ -408,7 +418,7 @@ impl MediaService {
     /// The stream URL is resolved here, on the host side, so a module with
     /// `audio:play` can start a track but never reads or replays the link.
     pub fn play(
-        &self,
+        self: &Arc<Self>,
         owner: &str,
         mut track: MediaTrack,
         mut queue: Vec<MediaTrack>,
@@ -416,8 +426,14 @@ impl MediaService {
         station: Option<String>,
         batch_id: Option<String>,
     ) -> MediaState {
-        // A new explicit play starts a fresh transport history.
-        self.forget_batches();
+        // A new explicit play starts a fresh queue and a fresh transport epoch.
+        self.begin_session();
+        if let Some(batch) = batch_id.clone() {
+            track.batch_id = Some(batch.clone());
+            for item in &mut queue {
+                item.batch_id = Some(batch.clone());
+            }
+        }
         self.apply_cached_likes(&mut track, &mut queue);
         let resolved = self.music.stream_url(&track.id);
 
@@ -426,7 +442,10 @@ impl MediaService {
             Ok((url, preview)) => {
                 let previous = state.track.clone();
                 let previous_station = state.station.clone();
-                let previous_batch = state.batch_id.clone();
+                let previous_batch = previous
+                    .as_ref()
+                    .and_then(|item| item.batch_id.clone())
+                    .or_else(|| state.batch_id.clone());
                 state.owner = owner.to_string();
                 state.track = Some(track.clone());
                 state.url = Some(url);
@@ -471,6 +490,7 @@ impl MediaService {
                     );
                 }
                 self.publish(snapshot.clone());
+                self.maybe_prefetch(&snapshot);
                 snapshot
             }
             Err(err) => {
@@ -510,7 +530,7 @@ impl MediaService {
         };
         let snapshot = state.clone();
         drop(state);
-        self.forget_batches();
+        self.begin_session();
         self.publish_to(&owner, &snapshot);
         snapshot
     }
@@ -527,7 +547,7 @@ impl MediaService {
     /// A dislike also moves to the next track, which is how the Yandex clients
     /// behave. The track itself is not removed from the account library here;
     /// the module decides whether it also wants to change the liked list.
-    pub fn feedback(&self, kind: &str) -> MediaState {
+    pub fn feedback(self: &Arc<Self>, kind: &str) -> MediaState {
         let snapshot = self.snapshot();
         let Some(state) = snapshot.track.as_ref().map(|_| &snapshot) else {
             return snapshot;
@@ -538,39 +558,33 @@ impl MediaService {
         if !matches!(kind, "like" | "dislike") {
             return snapshot;
         }
+        let batch_id = track.batch_id.as_deref().or(snapshot.batch_id.as_deref());
         if kind == "dislike" {
             // The dedicated dislike event is not accepted by every rotor
             // version; a skip still teaches the station that the track was
             // rejected, so it is the fallback.
-            self.report_dislike(&station, &track.id, snapshot.batch_id.as_deref());
+            self.report_dislike(&station, &track.id, batch_id);
             return self.step(1, StepReason::Silent, None);
         }
-        self.report(
-            &station,
-            kind,
-            Some(&track.id),
-            snapshot.batch_id.as_deref(),
-            None,
-        );
+        self.report(&station, kind, Some(&track.id), batch_id, None);
         snapshot
     }
 
     /// Moves through the queue and resolves the stream URL of the next track.
     ///
-    /// A radio session that reaches the end of the current batch receives the
-    /// next one from the music service instead of wrapping around. Going back
-    /// from the first track restores the previous batch, so "previous" at 1/5
-    /// lands on 5/5 of the batch before it.
-    pub fn step(&self, delta: i32, reason: StepReason, played_seconds: Option<i64>) -> MediaState {
+    /// The wave queue keeps every batch of the session, so crossing a batch
+    /// border is a normal step. The next batch is usually already at the end of
+    /// the queue; when the prefetch did not finish, it is fetched here and
+    /// appended without dropping the tracks that are already known.
+    pub fn step(
+        self: &Arc<Self>,
+        delta: i32,
+        reason: StepReason,
+        played_seconds: Option<i64>,
+    ) -> MediaState {
         let start = self.snapshot();
         if start.queue.is_empty() || start.track.is_none() {
             return start;
-        }
-
-        if delta < 0 && start.index == 0 && start.station.is_some() {
-            if let Some(snapshot) = self.step_back(&start) {
-                return snapshot;
-            }
         }
 
         if delta > 0 && start.repeat == "one" {
@@ -585,101 +599,22 @@ impl MediaService {
             return self.jump((start.index + offset) % start.queue.len());
         }
 
+        if delta < 0 && start.station.is_some() && start.index == 0 {
+            // The wave begins here: there is no earlier track to go back to.
+            return start;
+        }
+
         if delta > 0 && start.index + 1 >= start.queue.len() {
             if let Some(station) = start.station.clone() {
-                if let Some(snapshot) = self.step_forward(&start) {
-                    return snapshot;
-                }
-                return self.continue_wave(&start, &station, reason, played_seconds);
+                return self.step_past_wave(&start, &station, reason, played_seconds);
             }
         }
         self.move_within(&start, delta, reason, played_seconds)
     }
 
-    /// Restores the batch before the current one and starts its last track.
-    fn step_back(&self, start: &MediaState) -> Option<MediaState> {
-        let target = self.back_stack().pop()?;
-        let index = target.queue.len().saturating_sub(1);
-        let snapshot = self.activate_batch(start, &target, index);
-        let landed = snapshot.track.as_ref().map(|track| track.id.as_str())
-            == target.queue.get(index).map(|track| track.id.as_str());
-        if landed {
-            if let Some(checkpoint) = WaveCheckpoint::from_state(start) {
-                Self::push_checkpoint(&mut self.forward_stack(), checkpoint);
-            }
-        } else {
-            Self::push_checkpoint(&mut self.back_stack(), target);
-        }
-        Some(snapshot)
-    }
-
-    /// Returns to the batch that "previous" left, or `None` when there is none.
-    fn step_forward(&self, start: &MediaState) -> Option<MediaState> {
-        let target = self.forward_stack().pop()?;
-        let snapshot = self.activate_batch(start, &target, 0);
-        let landed = snapshot.track.as_ref().map(|track| track.id.as_str())
-            == target.queue.first().map(|track| track.id.as_str());
-        if landed {
-            if let Some(checkpoint) = WaveCheckpoint::from_state(start) {
-                Self::push_checkpoint(&mut self.back_stack(), checkpoint);
-            }
-        } else {
-            Self::push_checkpoint(&mut self.forward_stack(), target);
-        }
-        Some(snapshot)
-    }
-
-    /// Switches the player to a kept batch and starts the track at `index`.
-    fn activate_batch(
-        &self,
-        start: &MediaState,
-        target: &WaveCheckpoint,
-        index: usize,
-    ) -> MediaState {
-        let Some(mut track) = target.queue.get(index).cloned() else {
-            return start.clone();
-        };
-        let mut queue = target.queue.clone();
-        self.apply_cached_likes(&mut track, &mut queue);
-        let resolved = self.music.stream_url(&track.id);
-
-        let mut state = self.lock();
-        if state.revision != start.revision {
-            return state.clone();
-        }
-        match resolved {
-            Ok((url, preview)) => {
-                state.queue = queue;
-                state.index = index;
-                state.track = Some(track.clone());
-                state.url = Some(url);
-                state.playing = true;
-                state.preview = preview;
-                state.error = None;
-                state.station = Some(target.station.clone());
-                state.batch_id = target.batch_id.clone();
-                state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
-                let snapshot = state.clone();
-                drop(state);
-                self.record_history(&track, snapshot.station.as_deref(), &snapshot.owner);
-                self.publish(snapshot.clone());
-                snapshot
-            }
-            Err(err) => {
-                state.error = Some(err.message);
-                state.playing = false;
-                state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
-                let snapshot = state.clone();
-                drop(state);
-                self.publish(snapshot.clone());
-                snapshot
-            }
-        }
-    }
-
-    /// Fetches the next radio batch and starts its first track.
-    fn continue_wave(
-        &self,
+    /// Appends the next wave batch and starts the track after the queue tail.
+    fn step_past_wave(
+        self: &Arc<Self>,
         start: &MediaState,
         station: &str,
         reason: StepReason,
@@ -691,102 +626,122 @@ impl MediaService {
             .map(|track| track.id.clone())
             .or_else(|| start.queue.last().map(|track| track.id.clone()))
             .unwrap_or_default();
-        let batch = self
-            .music
-            .handle("wave", &json!({ "station": station, "queue": last_id }));
-
-        let (mut tracks, batch_id) = match batch {
-            Ok(data) => {
-                let tracks: Vec<MediaTrack> = data
-                    .get("tracks")
-                    .and_then(|value| serde_json::from_value(value.clone()).ok())
-                    .unwrap_or_default();
-                let batch_id = data
-                    .get("batchId")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                (tracks, batch_id)
-            }
-            Err(err) => {
-                return self.fail(start, err.message);
+        let session = self.session.load(Ordering::Relaxed);
+        let tracks = match self.fetch_wave_batch(station, &last_id) {
+            Ok(tracks) => tracks,
+            Err(message) => {
+                // A background batch may have arrived while this request was
+                // running; in that case playback continues without an error.
+                let current = self.snapshot();
+                if current.index + 1 < current.queue.len() {
+                    return self.move_within(&current, 1, reason, played_seconds);
+                }
+                return self.fail(start, message);
             }
         };
+        let extended = self
+            .append_wave_batch(session, station, &last_id, tracks)
+            .unwrap_or_else(|| self.snapshot());
+        if extended.index + 1 >= extended.queue.len() {
+            return extended;
+        }
+        self.move_within(&extended, 1, reason, played_seconds)
+    }
+
+    /// Fetches one rotor batch and stamps it with its marker and account likes.
+    fn fetch_wave_batch(&self, station: &str, last_id: &str) -> Result<Vec<MediaTrack>, String> {
+        let data = self
+            .music
+            .handle("wave", &json!({ "station": station, "queue": last_id }))
+            .map_err(|error| error.message)?;
+        let mut tracks: Vec<MediaTrack> = data
+            .get("tracks")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        if tracks.is_empty() {
+            return Err("the wave returned no tracks".to_string());
+        }
+        let batch_id = data
+            .get("batchId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         // The batch comes straight from the radio service, which does not know
         // the account likes. Copy them so the player bar shows the right state.
         let liked = self.liked_ids();
-        if !liked.is_empty() {
-            for track in &mut tracks {
+        for track in &mut tracks {
+            track.batch_id = batch_id.clone();
+            if !liked.is_empty() {
                 track.liked = liked.iter().any(|id| id == &track.id);
             }
         }
-        let Some(first) = tracks.first().cloned() else {
-            return self.fail(start, "the wave returned no tracks".to_string());
-        };
-        let resolved = self.music.stream_url(&first.id);
+        Ok(tracks)
+    }
 
+    /// Appends a fetched batch when the queue is still the one the station
+    /// answered for. Returns `None` when the session, station or tail changed
+    /// while the request was in flight.
+    fn append_wave_batch(
+        &self,
+        session: u64,
+        station: &str,
+        last_id: &str,
+        tracks: Vec<MediaTrack>,
+    ) -> Option<MediaState> {
         let mut state = self.lock();
-        // Another play/stop happened while the batch was loading.
-        if state.revision != start.revision {
-            return state.clone();
+        if self.session.load(Ordering::Relaxed) != session
+            || state.station.as_deref() != Some(station)
+            || state.queue.last().map(|track| track.id.as_str()) != Some(last_id)
+        {
+            return None;
         }
-        match resolved {
-            Ok((url, preview)) => {
-                if let Some(previous) = start.track.as_ref() {
-                    if let Some(kind) = reason_kind(reason) {
-                        self.report(
-                            station,
-                            kind,
-                            Some(&previous.id),
-                            start.batch_id.as_deref(),
-                            played_seconds,
-                        );
-                    }
-                }
-                state.queue = tracks;
-                state.index = 0;
-                state.track = Some(first.clone());
-                state.url = Some(url);
-                state.playing = true;
-                state.preview = preview;
-                state.error = None;
-                state.station = Some(station.to_string());
-                state.batch_id = batch_id;
-                state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
-                let snapshot = state.clone();
-                drop(state);
-                if let Some(checkpoint) = WaveCheckpoint::from_state(start) {
-                    Self::push_checkpoint(&mut self.back_stack(), checkpoint);
-                }
-                self.record_history(
-                    snapshot.track.as_ref().unwrap_or(&first),
-                    snapshot.station.as_deref(),
-                    &snapshot.owner,
-                );
-                self.report(
-                    station,
-                    "trackStarted",
-                    Some(&first.id),
-                    snapshot.batch_id.as_deref(),
-                    None,
-                );
-                self.publish(snapshot.clone());
-                snapshot
+        state.queue.extend(tracks);
+        state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let snapshot = state.clone();
+        drop(state);
+        self.publish(snapshot.clone());
+        Some(snapshot)
+    }
+
+    /// Starts the background request once the last known track is playing.
+    fn maybe_prefetch(self: &Arc<Self>, state: &MediaState) {
+        let (Some(station), Some(track)) = (state.station.as_deref(), state.track.as_ref()) else {
+            return;
+        };
+        if state.index + 1 != state.queue.len() {
+            return;
+        }
+        self.arm_prefetch(station, &track.id);
+    }
+
+    /// Fetches the next batch and appends it without touching playback.
+    fn prefetch_next_batch(self: Arc<Self>, job: PrefetchJob) {
+        let tracks = match self.fetch_wave_batch(&job.station, &job.last_id) {
+            Ok(tracks) => tracks,
+            Err(_) => {
+                // A background failure is not fatal: the synchronous path
+                // retries when the listener actually crosses the border.
+                self.release_prefetch(&job);
+                return;
             }
-            Err(err) => {
-                state.error = Some(err.message);
-                state.playing = false;
-                state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
-                let snapshot = state.clone();
-                drop(state);
-                self.publish(snapshot.clone());
-                snapshot
-            }
+        };
+        self.append_wave_batch(job.session, &job.station, &job.last_id, tracks);
+        self.release_prefetch(&job);
+    }
+
+    /// Clears the in-flight slot only when it still belongs to `job`.
+    fn release_prefetch(&self, job: &PrefetchJob) {
+        let mut current = self
+            .prefetch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if current.as_ref() == Some(job) {
+            *current = None;
         }
     }
 
     /// Moves inside the already known queue, wrapping at the edges.
     fn move_within(
-        &self,
+        self: &Arc<Self>,
         start: &MediaState,
         delta: i32,
         reason: StepReason,
@@ -798,8 +753,11 @@ impl MediaService {
         let resolved = self.music.stream_url(&track.id);
 
         let mut state = self.lock();
-        // The queue may have been replaced while the URL was resolved.
-        if state.revision != start.revision || state.queue.len() != start.queue.len() {
+        // A prefetched wave batch may have grown the queue while the URL was
+        // resolved. Any other move makes this step stale.
+        if state.index != start.index
+            || state.queue.get(next).map(|item| item.id.as_str()) != Some(track.id.as_str())
+        {
             return state.clone();
         }
         match resolved {
@@ -808,16 +766,12 @@ impl MediaService {
                     (state.station.clone(), start.track.as_ref())
                 {
                     if let Some(kind) = reason_kind(reason) {
-                        self.report(
-                            &station,
-                            kind,
-                            Some(&previous.id),
-                            state.batch_id.as_deref(),
-                            played_seconds,
-                        );
+                        let batch_id = previous.batch_id.as_deref().or(state.batch_id.as_deref());
+                        self.report(&station, kind, Some(&previous.id), batch_id, played_seconds);
                     }
                 }
                 state.index = next;
+                state.batch_id = track.batch_id.clone().or_else(|| state.batch_id.clone());
                 state.track = Some(track.clone());
                 state.url = Some(url);
                 state.playing = true;
@@ -841,6 +795,7 @@ impl MediaService {
                     );
                 }
                 self.publish(snapshot.clone());
+                self.maybe_prefetch(&snapshot);
                 snapshot
             }
             Err(err) => {
@@ -856,19 +811,20 @@ impl MediaService {
     }
 
     /// Starts a queue item directly. Used by queue clicks and exact repeats.
-    pub fn jump(&self, index: usize) -> MediaState {
+    pub fn jump(self: &Arc<Self>, index: usize) -> MediaState {
         let start = self.snapshot();
         if start.queue.is_empty() {
             return start;
         }
         let index = index.min(start.queue.len() - 1);
         let mut track = start.queue[index].clone();
-        let mut queue = start.queue.clone();
-        self.apply_cached_likes(&mut track, &mut queue);
+        self.apply_cached_like(&mut track);
         let resolved = self.music.stream_url(&track.id);
 
         let mut state = self.lock();
-        if state.revision != start.revision {
+        // A prefetched wave batch may have grown the queue while the URL was
+        // resolved. A replaced queue item at the same position aborts the jump.
+        if state.queue.get(index).map(|item| item.id.as_str()) != Some(track.id.as_str()) {
             return state.clone();
         }
         match resolved {
@@ -877,17 +833,17 @@ impl MediaService {
                     (state.station.clone(), start.track.as_ref())
                 {
                     if previous.id != track.id {
-                        self.report(
-                            &station,
-                            "skip",
-                            Some(&previous.id),
-                            state.batch_id.as_deref(),
-                            None,
-                        );
+                        let batch_id = previous.batch_id.as_deref().or(state.batch_id.as_deref());
+                        self.report(&station, "skip", Some(&previous.id), batch_id, None);
                     }
                 }
-                state.queue = queue;
+                // Keep the queue itself: a prefetched batch may have been
+                // appended while the stream URL was resolved.
+                if let Some(item) = state.queue.get_mut(index) {
+                    *item = track.clone();
+                }
                 state.index = index;
+                state.batch_id = track.batch_id.clone().or_else(|| state.batch_id.clone());
                 state.track = Some(track.clone());
                 state.url = Some(url);
                 state.playing = true;
@@ -898,15 +854,11 @@ impl MediaService {
                 drop(state);
                 self.record_history(&track, snapshot.station.as_deref(), &snapshot.owner);
                 if let Some(station) = snapshot.station.clone() {
-                    self.report(
-                        &station,
-                        "trackStarted",
-                        Some(&track.id),
-                        snapshot.batch_id.as_deref(),
-                        None,
-                    );
+                    let batch_id = track.batch_id.as_deref().or(snapshot.batch_id.as_deref());
+                    self.report(&station, "trackStarted", Some(&track.id), batch_id, None);
                 }
                 self.publish(snapshot.clone());
+                self.maybe_prefetch(&snapshot);
                 snapshot
             }
             Err(err) => {
@@ -937,38 +889,38 @@ impl MediaService {
     }
 
     /// Removes one queue item. Removing the playing track starts its neighbour.
-    pub fn remove_at(&self, index: usize) -> MediaState {
+    pub fn remove_at(self: &Arc<Self>, index: usize) -> MediaState {
         let start = self.snapshot();
         if index >= start.queue.len() {
             return start;
         }
-        let current_id = start.track.as_ref().map(|track| track.id.clone());
-        let mut queue = start.queue.clone();
-        queue.remove(index);
+        let removed = start.queue[index].clone();
+        let mut state = self.lock();
+        // A prefetched wave batch may have grown the queue meanwhile; the item
+        // must still be the one the listener clicked. Keeping the current
+        // queue also keeps the prefetched tail intact.
+        if state.queue.get(index).map(|track| track.id.as_str()) != Some(removed.id.as_str()) {
+            return state.clone();
+        }
+        let current_id = state.track.as_ref().map(|track| track.id.clone());
+        state.queue.remove(index);
         let new_index = current_id
             .as_ref()
-            .and_then(|id| queue.iter().position(|track| &track.id == id))
-            .unwrap_or_else(|| index.min(queue.len().saturating_sub(1)));
+            .and_then(|id| state.queue.iter().position(|track| &track.id == id))
+            .unwrap_or_else(|| index.min(state.queue.len().saturating_sub(1)));
         let current_removed = current_id
             .as_ref()
-            .map(|id| !queue.iter().any(|track| &track.id == id))
+            .map(|id| !state.queue.iter().any(|track| &track.id == id))
             .unwrap_or(false);
-        {
-            let mut state = self.lock();
-            if state.revision != start.revision {
-                return state.clone();
-            }
-            state.queue = queue.clone();
-            state.index = new_index;
-            state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
-            let snapshot = state.clone();
-            drop(state);
-            self.publish(snapshot.clone());
-            if !current_removed {
-                return snapshot;
-            }
+        state.index = new_index;
+        state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let snapshot = state.clone();
+        drop(state);
+        self.publish(snapshot.clone());
+        if !current_removed {
+            return snapshot;
         }
-        if queue.is_empty() {
+        if snapshot.queue.is_empty() {
             self.stop()
         } else {
             self.jump(new_index)
@@ -981,18 +933,21 @@ impl MediaService {
         if from >= start.queue.len() || to >= start.queue.len() || from == to {
             return start;
         }
-        let mut queue = start.queue.clone();
+        let item = start.queue[from].clone();
+        let mut state = self.lock();
+        // A prefetched wave batch may have grown the queue meanwhile; the
+        // moved item must still be the one the listener dragged.
+        if state.queue.get(from).map(|track| track.id.as_str()) != Some(item.id.as_str()) {
+            return state.clone();
+        }
+        let mut queue = state.queue.clone();
         let item = queue.remove(from);
-        queue.insert(to, item);
-        let current_id = start.track.as_ref().map(|track| track.id.clone());
+        queue.insert(to.min(queue.len()), item);
+        let current_id = state.track.as_ref().map(|track| track.id.clone());
         let index = current_id
             .as_ref()
             .and_then(|id| queue.iter().position(|track| &track.id == id))
-            .unwrap_or(start.index);
-        let mut state = self.lock();
-        if state.revision != start.revision {
-            return state.clone();
-        }
+            .unwrap_or(state.index);
         state.queue = queue;
         state.index = index;
         state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1005,12 +960,14 @@ impl MediaService {
     /// Leaves only the playing track in the queue; the undo belongs to the UI.
     pub fn clear_queue(&self) -> MediaState {
         let start = self.snapshot();
-        let queue = start.track.clone().into_iter().collect::<Vec<_>>();
+        let Some(track) = start.track.clone() else {
+            return start;
+        };
         let mut state = self.lock();
-        if state.revision != start.revision {
+        if state.track.as_ref().map(|item| item.id.as_str()) != Some(track.id.as_str()) {
             return state.clone();
         }
-        state.queue = queue;
+        state.queue = vec![track];
         state.index = 0;
         state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
         let snapshot = state.clone();
@@ -1130,5 +1087,110 @@ fn reason_kind(reason: StepReason) -> Option<&'static str> {
         StepReason::User => Some("skip"),
         StepReason::Finished => Some("trackFinished"),
         StepReason::Silent => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn service(name: &str) -> Arc<MediaService> {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!("project-hub-media-{name}-{stamp}"));
+        let music = Arc::new(
+            MusicService::new(dir.join("secrets").join("yandex-music.bin")).expect("music"),
+        );
+        Arc::new(MediaService::new(
+            EventBus::new(),
+            music,
+            dir.join("media-history.json"),
+        ))
+    }
+
+    fn track(id: &str) -> MediaTrack {
+        MediaTrack {
+            id: id.to_string(),
+            title: id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn wave_state(media: &MediaService, ids: &[&str]) {
+        let mut state = media.lock();
+        state.station = Some("user:onyourwave".to_string());
+        state.queue = ids.iter().map(|id| track(id)).collect();
+        state.index = 0;
+        state.track = state.queue.first().cloned();
+        state.batch_id = Some("batch-1".to_string());
+    }
+
+    #[test]
+    fn batch_marker_never_leaves_the_host() {
+        let item = MediaTrack {
+            batch_id: Some("secret-batch".to_string()),
+            ..track("one")
+        };
+        let value = serde_json::to_value(&item).expect("serialize");
+        assert!(value.get("batchId").is_none());
+        let restored: MediaTrack = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(restored.batch_id, None);
+    }
+
+    #[test]
+    fn wave_batch_is_appended_without_losing_history() {
+        let media = service("append");
+        wave_state(&media, &["a", "b"]);
+        let mut next = vec![track("c"), track("d")];
+        next[0].batch_id = Some("batch-2".to_string());
+        next[1].batch_id = Some("batch-2".to_string());
+        let session = media.session.load(Ordering::Relaxed);
+        let snapshot = media
+            .append_wave_batch(session, "user:onyourwave", "b", next)
+            .expect("append");
+        let ids: Vec<&str> = snapshot.queue.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c", "d"]);
+        assert_eq!(snapshot.index, 0);
+        assert_eq!(snapshot.revision, 1);
+    }
+
+    #[test]
+    fn stale_wave_batch_is_discarded() {
+        let media = service("stale");
+        wave_state(&media, &["a", "b"]);
+        let session = media.session.load(Ordering::Relaxed);
+        assert!(media
+            .append_wave_batch(session + 1, "user:onyourwave", "b", vec![track("c")])
+            .is_none());
+        assert!(media
+            .append_wave_batch(session, "user:other", "b", vec![track("c")])
+            .is_none());
+        assert!(media
+            .append_wave_batch(session, "user:onyourwave", "a", vec![track("c")])
+            .is_none());
+        assert_eq!(media.snapshot().queue.len(), 2);
+    }
+
+    #[test]
+    fn new_session_drops_a_pending_prefetch() {
+        let media = service("session");
+        let job = PrefetchJob {
+            session: media.session.load(Ordering::Relaxed),
+            station: "user:onyourwave".to_string(),
+            last_id: "a".to_string(),
+        };
+        *media
+            .prefetch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(job);
+        media.begin_session();
+        assert!(media
+            .prefetch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none());
+        assert_eq!(media.session.load(Ordering::Relaxed), 1);
     }
 }
