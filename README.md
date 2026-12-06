@@ -34,7 +34,7 @@
 
 ### Готовый установщик
 
-1. Скачайте [ProjectHub_0.2.1_x64-setup.exe](https://github.com/ewolker/EWO-HUB/raw/main/releases/ProjectHub_0.2.1_x64-setup.exe)
+1. Скачайте [ProjectHub_0.2.2_x64-setup.exe](https://github.com/ewolker/EWO-HUB/raw/main/releases/ProjectHub_0.2.2_x64-setup.exe)
    — 3,3 МБ. Новые сборки публикуются и в разделе
    [Releases](https://github.com/ewolker/EWO-HUB/releases).
 2. Запустите установщик. Права администратора не нужны: приложение ставится в
@@ -257,7 +257,7 @@ npm run build               # модуль + frontend + tauri build (NSIS)
 
 ```powershell
 npm run plugin:build:music     # plugins/yandex-music/bin/yandex-music.wasm
-npm run plugin:package:music   # artifacts/modules/yandex.music-0.2.6.ehub
+npm run plugin:package:music   # artifacts/modules/yandex.music-0.2.5.ehub
 ```
 
 Пакет `.ehub` устанавливается в разделе **Модули** → «установить пакет .ehub...».

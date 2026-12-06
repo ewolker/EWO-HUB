@@ -623,7 +623,7 @@ mod tests {
             .join("..")
             .join("artifacts")
             .join("modules")
-            .join("yandex.music-0.2.6.ehub");
+            .join("yandex.music-0.2.5.ehub");
         if !artifact.exists() {
             eprintln!("the music package is not built, skipping the test");
             return;
@@ -631,7 +631,7 @@ mod tests {
 
         let package = Package::inspect(&artifact).expect("the package is valid");
         assert_eq!(package.manifest.id, "yandex.music");
-        assert_eq!(package.manifest.version, "0.2.6");
+        assert_eq!(package.manifest.version, "0.2.5");
         assert!(package.manifest.is_compatible());
         let preview = package.preview(None);
         assert!(preview.compatible);
@@ -678,7 +678,7 @@ mod tests {
         assert!(target.join(&package.manifest.entry).is_file());
         let installed = manifest::read_from_dir(&target).expect("the installed manifest parses");
         assert_eq!(installed.id, "yandex.music");
-        assert_eq!(installed.version, "0.2.6");
+        assert_eq!(installed.version, "0.2.5");
 
         // An uninstall removes the module directory and leaves no staging data.
         std::fs::remove_dir_all(&target).expect("the module uninstalls");
