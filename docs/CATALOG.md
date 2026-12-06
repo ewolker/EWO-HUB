@@ -80,18 +80,18 @@ sha256, разрешения и версию; неповеренный паке�
 ```json
 {
   "version": 1,
-  "generated_at": "2026-12-06T10:50:47Z",
+  "generated_at": "2026-12-06T11:47:00Z",
   "entries": [
     {
       "id": "yandex.music",
       "name": "Yandex Music",
       "repo": "ewolker/EWO-HUB",
-      "version": "0.2.5",
+      "version": "0.2.6",
       "api": "1.0.0",
-      "asset_url": "https://github.com/ewolker/EWO-HUB/releases/download/modules-v0.2.5/yandex.music-0.2.5.ehub",
-      "sha256": "21acf9502ed2198b6de9292be6eb6e0c3749519e98cd5adc65fdeff7098a65f0",
+      "asset_url": "https://github.com/ewolker/EWO-HUB/releases/download/modules-v0.2.6/yandex.music-0.2.6.ehub",
+      "sha256": "0d87f291e790b8cffaf4771ba23f689b8a359f37514522d6fe3f155abd92dc66",
       "permissions": ["state:read", "state:write", "music:yandex", "audio:play"],
-      "notes": "Пакет опубликован в релизе modules-v0.2.5."
+      "notes": "Пакет опубликован в релизе modules-v0.2.6."
     }
   ]
 }

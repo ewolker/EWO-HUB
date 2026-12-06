@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
 
+use super::genius;
 use crate::core::error::AppResult;
 use crate::plugin::services::secure_store;
 
@@ -51,6 +52,9 @@ const UNISON_BASE: &str = "https://unison.betterlyrics.org";
 const LYRICS_USER_AGENT: &str = "EWO HUB/1.0 (https://github.com/ewolker/EWO-HUB)";
 /// Below this match confidence a timed text may belong to another recording.
 const MIN_SYNC_SCORE: f64 = 0.6;
+/// A search response can contain several releases of the same title; only the
+/// first few are worth checking for release metadata.
+const MAX_GENIUS_CANDIDATES: usize = 4;
 
 /// One word of a time-synced lyric, with timings supplied by the source.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1391,9 +1395,11 @@ impl MusicService {
 
     /// Searches Genius and reads the lyrics of a result that matches the track.
     ///
-    /// Search results mix covers, translations and edited versions, so a hit is
-    /// accepted only when its artist, title and version markers agree with the
-    /// playing track. The first title-only hit is never used blindly.
+    /// Genius is the last source, so it is allowed to spend one extra search
+    /// when the first query finds nothing. Search results mix covers,
+    /// translations and edited versions, so a hit is accepted only when its
+    /// artist, title and version markers agree with the playing track. The
+    /// first title-only hit is never used blindly.
     fn genius_lyrics(
         &self,
         title: &str,
@@ -1401,132 +1407,131 @@ impl MusicService {
         album: Option<&str>,
         duration_ms: Option<i64>,
     ) -> Result<Option<String>, ServiceError> {
-        let mut query = format!("{title} {artist}");
-        if let Some(album) = album {
-            query.push(' ');
-            query.push_str(album);
-        }
-        let response = self
-            .client
-            .get("https://genius.com/api/search/multi")
-            .query(&[("q", query.as_str())])
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-            .send()
-            .map_err(|err| ServiceError::network(format!("cannot reach Genius: {err}")))?;
-        if !response.status().is_success() {
-            // Genius may refuse a search from this network. That is an absent
-            // source, not an error to expose in the lyrics panel.
+        let queries = genius_queries(title, artist, album);
+        if queries.is_empty() {
             return Ok(None);
         }
-        let body: Value = response
-            .json()
+
+        let mut candidates = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for query in queries {
+            for song in self.genius_search(&query, title, artist)? {
+                let key = song
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .map(|id| id.to_string())
+                    .or_else(|| song.get("url").and_then(Value::as_str).map(str::to_string));
+                if let Some(key) = key {
+                    if !seen.insert(key) {
+                        continue;
+                    }
+                }
+                candidates.push(song);
+                if candidates.len() >= MAX_GENIUS_CANDIDATES {
+                    break;
+                }
+            }
+            if candidates.len() >= MAX_GENIUS_CANDIDATES {
+                break;
+            }
+        }
+
+        for song in &candidates {
+            if !self.genius_metadata_matches(song, album, duration_ms) {
+                continue;
+            }
+            if let Some(text) = self.genius_song_page(song) {
+                return Ok(Some(text));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Runs one public Genius search and returns every acceptable song hit.
+    fn genius_search(
+        &self,
+        query: &str,
+        title: &str,
+        artist: &str,
+    ) -> Result<Vec<Value>, ServiceError> {
+        let url = genius_search_url(query)?;
+        let response = genius::get(&url).map_err(ServiceError::network)?;
+        if !response.is_success() {
+            return Ok(Vec::new());
+        }
+        let body: Value = serde_json::from_str(&response.body)
             .map_err(|err| ServiceError::api(format!("invalid Genius response: {err}")))?;
-        let mut song = None;
-        for section in body
-            .pointer("/response/sections")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-        {
-            for hit in section
-                .get("hits")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or(&[])
-            {
-                let result = hit.get("result").unwrap_or(hit);
-                if result.get("type").and_then(Value::as_str) != Some("song") {
-                    continue;
-                }
-                if result.get("instrumental") == Some(&Value::Bool(true)) {
-                    continue;
-                }
-                let candidate_artist = result
-                    .get("primary_artist_names")
-                    .or_else(|| result.get("artist_names"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let Some(candidate_title) = result.get("title").and_then(Value::as_str) else {
-                    continue;
-                };
-                if !lyrics_artist_matches(artist, candidate_artist)
-                    || !lyrics_title_matches(title, candidate_title)
-                {
-                    continue;
-                }
-                song = Some(result.clone());
-                break;
-            }
-            if song.is_some() {
-                break;
-            }
-        }
-        let Some(song) = song else {
-            return Ok(None);
-        };
+        Ok(genius_song_candidates(&body, title, artist)
+            .into_iter()
+            .cloned()
+            .collect())
+    }
 
-        // A same-name song from a different release is still the wrong text.
-        // Song details also carry the album and, on some responses, duration.
-        if let Some(song_id) = song.get("id").and_then(Value::as_i64) {
-            if let Some(detail) = self.genius_song_detail(song_id) {
-                if let (Some(album), Some(found)) = (
-                    album,
-                    detail
-                        .pointer("/response/song/album/name")
-                        .and_then(Value::as_str),
-                ) {
-                    if !lyrics_album_matches(album, found) {
-                        return Ok(None);
-                    }
-                }
-                if let (Some(expected), Some(actual)) = (
-                    duration_ms,
-                    detail
-                        .pointer("/response/song/duration")
-                        .and_then(Value::as_i64),
-                ) {
-                    if !lyrics_duration_matches(expected, actual) {
-                        return Ok(None);
-                    }
-                }
+    /// Checks the release metadata that a search hit does not carry.
+    ///
+    /// The public song endpoint does not include a duration for every song.
+    /// A missing field leaves the check undecided rather than rejecting an
+    /// otherwise matching song; a present mismatch rejects it.
+    fn genius_metadata_matches(
+        &self,
+        song: &Value,
+        album: Option<&str>,
+        duration_ms: Option<i64>,
+    ) -> bool {
+        if album.is_none() && duration_ms.is_none() {
+            return true;
+        }
+        let Some(song_id) = song.get("id").and_then(Value::as_i64) else {
+            return true;
+        };
+        let Some(detail) = self.genius_song_detail(song_id) else {
+            return true;
+        };
+        if let (Some(album), Some(found)) = (
+            album,
+            detail
+                .pointer("/response/song/album/name")
+                .and_then(Value::as_str),
+        ) {
+            if !lyrics_album_matches(album, found) {
+                return false;
             }
         }
-
-        let Some(song_url) = song
-            .get("url")
-            .and_then(Value::as_str)
-            .filter(|url| url.starts_with("https://genius.com/"))
-        else {
-            return Ok(None);
-        };
-        let page = self
-            .client
-            .get(song_url)
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-            .send()
-            .map_err(|err| ServiceError::network(format!("cannot read Genius: {err}")))?;
-        if !page.status().is_success() {
-            return Ok(None);
+        if let (Some(expected), Some(actual)) = (
+            duration_ms,
+            detail
+                .pointer("/response/song/duration")
+                .and_then(Value::as_i64),
+        ) {
+            if !lyrics_duration_matches(expected, actual) {
+                return false;
+            }
         }
-        let html = page
-            .text()
-            .map_err(|err| ServiceError::network(format!("cannot read Genius: {err}")))?;
-        Ok(genius_lyrics_from_html(&html))
+        true
     }
 
     /// Best-effort Genius song details. A failed lookup leaves the metadata
     /// check undecided rather than rejecting an otherwise matching song.
     fn genius_song_detail(&self, song_id: i64) -> Option<Value> {
-        let response = self
-            .client
-            .get(format!("https://genius.com/api/songs/{song_id}"))
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-            .send()
-            .ok()?;
-        if !response.status().is_success() {
+        let url = format!("https://genius.com/api/songs/{song_id}");
+        let response = genius::get(&url).ok()?;
+        if !response.is_success() {
             return None;
         }
-        response.json().ok()
+        serde_json::from_str(&response.body).ok()
+    }
+
+    /// Fetches the song page and extracts its lyric blocks.
+    fn genius_song_page(&self, song: &Value) -> Option<String> {
+        let url = song.get("url").and_then(Value::as_str)?;
+        if !(url.starts_with("https://genius.com/") || url.starts_with("https://www.genius.com/")) {
+            return None;
+        }
+        let response = genius::get(url).ok()?;
+        if !response.is_success() {
+            return None;
+        }
+        genius_lyrics_from_html(&response.body)
     }
 
     /// Requests the next batch of a radio station.
@@ -1973,6 +1978,118 @@ fn lyrics_ovh_url(title: &str, artist: &str) -> Result<reqwest::Url, ServiceErro
     Ok(url)
 }
 
+/// Builds the public Genius search URL.
+fn genius_search_url(query: &str) -> Result<String, ServiceError> {
+    let mut url = reqwest::Url::parse("https://genius.com/api/search/multi")
+        .map_err(|err| ServiceError::network(format!("invalid Genius URL: {err}")))?;
+    url.query_pairs_mut().append_pair("q", query);
+    Ok(url.to_string())
+}
+
+/// Search queries for Genius, most specific first.
+///
+/// The release name is only tried when the artist-and-title query found
+/// nothing: it helps with same-name songs, but it also adds noise for tracks
+/// whose release title differs from the one Yandex reports.
+fn genius_queries(title: &str, artist: &str, album: Option<&str>) -> Vec<String> {
+    let primary = artist
+        .split([',', '/', '&', ';'])
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .unwrap_or_else(|| artist.trim());
+    let title = title.trim();
+    if title.is_empty() || primary.is_empty() {
+        return Vec::new();
+    }
+    let mut queries = vec![join_query(&[title, primary])];
+    if let Some(album) = album.map(str::trim).filter(|value| !value.is_empty()) {
+        let with_album = join_query(&[title, primary, album]);
+        if !queries.contains(&with_album) {
+            queries.push(with_album);
+        }
+    }
+    queries
+}
+
+fn join_query(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Selects all search hits that can still be the requested recording.
+///
+/// The public multi-search response puts the type on the hit (`type: "song"`)
+/// and the underscore-prefixed type in the result (`_type: "song"`); older
+/// shapes used `result.type`. Accept all three so a response change does not
+/// silently disable the fallback again.
+fn genius_song_candidates<'a>(body: &'a Value, title: &str, artist: &str) -> Vec<&'a Value> {
+    let mut songs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for section in body
+        .pointer("/response/sections")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+    {
+        for hit in section
+            .get("hits")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            let result = hit.get("result").unwrap_or(hit);
+            let kind = hit
+                .get("type")
+                .and_then(Value::as_str)
+                .or_else(|| result.get("_type").and_then(Value::as_str))
+                .or_else(|| result.get("type").and_then(Value::as_str));
+            if kind != Some("song") {
+                continue;
+            }
+            if result
+                .get("instrumental")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || result
+                    .get("hidden")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            if let Some(state) = result.get("lyrics_state").and_then(Value::as_str) {
+                if state != "complete" {
+                    continue;
+                }
+            }
+            let candidate_artist = result
+                .get("primary_artist_names")
+                .or_else(|| result.get("artist_names"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let Some(candidate_title) = result.get("title").and_then(Value::as_str) else {
+                continue;
+            };
+            if !lyrics_artist_matches(artist, candidate_artist)
+                || !lyrics_title_matches(title, candidate_title)
+            {
+                continue;
+            }
+            if let Some(id) = result.get("id").and_then(Value::as_i64) {
+                if !seen.insert(id) {
+                    continue;
+                }
+            }
+            songs.push(result);
+        }
+    }
+    songs
+}
+
 /// Markers that turn a song into a different recording of the same name.
 const LYRICS_VERSION_WORDS: &[&str] = &[
     "remix",
@@ -2061,10 +2178,14 @@ fn lyrics_title_matches(candidate_raw: &str, requested_raw: &str) -> bool {
     }
     let requested_versions = lyrics_version_words(&requested);
     let candidate_versions = lyrics_version_words(&candidate);
-    !requested_versions.is_empty()
-        && requested_versions
-            .iter()
-            .all(|word| candidate_versions.contains(word))
+    if requested_versions.is_empty() {
+        // A featuring credit is not a different recording, but a remix, live
+        // version or translation is.
+        return candidate_versions.is_empty();
+    }
+    requested_versions
+        .iter()
+        .all(|word| candidate_versions.contains(word))
 }
 
 fn lyrics_artist_matches(requested: &str, candidate: &str) -> bool {
@@ -2072,11 +2193,18 @@ fn lyrics_artist_matches(requested: &str, candidate: &str) -> bool {
         return true;
     }
     let candidate = normalize_lyric_match(candidate);
+    let candidate_words: Vec<&str> = candidate.split_whitespace().collect();
     requested
         .split([',', '/', '&', ';'])
         .map(normalize_lyric_match)
         .filter(|name| !name.is_empty())
-        .any(|name| candidate.contains(&name))
+        .any(|name| {
+            let name_words: Vec<&str> = name.split_whitespace().collect();
+            !name_words.is_empty()
+                && candidate_words
+                    .windows(name_words.len())
+                    .any(|window| window == name_words.as_slice())
+        })
 }
 
 fn lyrics_album_matches(requested: &str, candidate: &str) -> bool {
@@ -2617,26 +2745,10 @@ fn looks_like_lyrics(text: &str) -> bool {
 
 /// Extracts the lyric blocks of a Genius song page.
 fn genius_lyrics_from_html(html: &str) -> Option<String> {
-    const MARKER: &str = "data-lyrics-container=\"true\"";
-    let mut blocks: Vec<String> = Vec::new();
-    let mut search_from = 0;
-    while let Some(offset) = html[search_from..].find(MARKER) {
-        let marker = search_from + offset;
-        let Some(open) = html[marker..].find('>') else {
-            break;
-        };
-        let content_start = marker + open + 1;
-        let Some(content_end) = matching_div_end(html, content_start) else {
-            break;
-        };
-        let block = clean_html_block(&html[content_start..content_end]);
-        if !block.is_empty() {
-            blocks.push(block);
-        }
-        search_from = content_end.saturating_add(6);
-        if search_from >= html.len() {
-            break;
-        }
+    let mut blocks = lyric_blocks(html, "data-lyrics-container=\"true\"");
+    if blocks.is_empty() {
+        // Some layouts use the container class without the data marker.
+        blocks = lyric_blocks(html, "class=\"Lyrics__Container");
     }
     if blocks.is_empty() {
         return None;
@@ -2650,6 +2762,31 @@ fn genius_lyrics_from_html(html: &str) -> Option<String> {
         return None;
     }
     Some(text.chars().take(24_000).collect())
+}
+
+/// Collects the inner text of every block that starts with `marker`.
+fn lyric_blocks(html: &str, marker: &str) -> Vec<String> {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut search_from = 0;
+    while let Some(offset) = html[search_from..].find(marker) {
+        let marker_at = search_from + offset;
+        let Some(open) = html[marker_at..].find('>') else {
+            break;
+        };
+        let content_start = marker_at + open + 1;
+        let Some(content_end) = matching_div_end(html, content_start) else {
+            break;
+        };
+        let block = clean_html_block(&html[content_start..content_end]);
+        if !block.is_empty() {
+            blocks.push(block);
+        }
+        search_from = content_end.saturating_add(6);
+        if search_from >= html.len() {
+            break;
+        }
+    }
+    blocks
 }
 
 /// Finds the closing `</div>` of a block whose content starts at `start`.
@@ -2680,6 +2817,43 @@ fn clean_html_block(block: &str) -> String {
     let mut index = 0;
     while index < block.len() {
         let rest = &block[index..];
+        if rest.starts_with("<div") {
+            if let Some(open) = rest.find('>') {
+                let tag = &rest[..=open];
+                if tag_attr(tag, "data-exclude-from-selection").as_deref() == Some("true") {
+                    let content_start = index + open + 1;
+                    let Some(content_end) = matching_div_end(block, content_start) else {
+                        break;
+                    };
+                    if !text.is_empty() && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    index = content_end.saturating_add(6);
+                    continue;
+                }
+            }
+        }
+        if rest.starts_with("<script") || rest.starts_with("<style") || rest.starts_with("<svg") {
+            let closing = if rest.starts_with("<script") {
+                "</script"
+            } else if rest.starts_with("<style") {
+                "</style"
+            } else {
+                "</svg"
+            };
+            let Some(end) = rest.find(closing) else {
+                break;
+            };
+            let after = rest[end..]
+                .find('>')
+                .map(|offset| end + offset + 1)
+                .unwrap_or(rest.len());
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            index += after;
+            continue;
+        }
         if rest.starts_with("<br") {
             text.push('\n');
             index += rest.find('>').map(|end| end + 1).unwrap_or(3);
@@ -3001,6 +3175,72 @@ mod tests {
     }
 
     #[test]
+    fn genius_lyrics_fall_back_to_class_containers() {
+        let html = r#"<div class="Lyrics__Container-sc-1"><p>Line one<br/>Line two</p></div>"#;
+        let text = genius_lyrics_from_html(html).expect("lyrics are found");
+        assert_eq!(text, "Line one\nLine two");
+    }
+
+    #[test]
+    fn genius_lyrics_skip_page_chrome() {
+        let html = r#"<div data-lyrics-container="true"><div data-exclude-from-selection="true"><p>43 Contributors</p><p>Song description</p></div><p>[Verse 1]<br/>It&#x27;s bugging me</p></div>"#;
+        let text = genius_lyrics_from_html(html).expect("lyrics are found");
+        assert!(!text.contains("Contributors"));
+        assert!(!text.contains("description"));
+        assert!(text.contains("[Verse 1]"));
+        assert!(text.contains("It's bugging me"));
+    }
+
+    #[test]
+    fn genius_search_reads_the_current_hit_shape() {
+        let body = serde_json::json!({
+            "response": {
+                "sections": [{
+                    "type": "top_hit",
+                    "hits": [{
+                        "type": "song",
+                        "result": {
+                            "_type": "song",
+                            "id": 77713,
+                            "title": "Hysteria",
+                            "primary_artist_names": "Muse",
+                            "url": "https://genius.com/Muse-hysteria-lyrics",
+                            "instrumental": false,
+                            "hidden": false,
+                            "lyrics_state": "complete"
+                        }
+                    }]
+                }]
+            }
+        });
+        let songs = genius_song_candidates(&body, "Hysteria", "Muse");
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].get("id").and_then(Value::as_i64), Some(77713));
+        assert!(genius_song_candidates(&body, "Hysteria", "Another Artist").is_empty());
+    }
+
+    #[test]
+    fn genius_queries_use_the_primary_artist_and_album() {
+        assert_eq!(
+            genius_queries("Hysteria", "Muse", None),
+            vec!["Hysteria Muse"]
+        );
+        assert_eq!(
+            genius_queries("Hysteria", "Muse, Someone", Some("Absolution")),
+            vec!["Hysteria Muse", "Hysteria Muse Absolution"]
+        );
+    }
+
+    #[test]
+    fn genius_search_url_encodes_the_query() {
+        let url = genius_search_url("Hysteria Muse & More").expect("a valid URL");
+        assert_eq!(
+            url,
+            "https://genius.com/api/search/multi?q=Hysteria+Muse+%26+More"
+        );
+    }
+
+    #[test]
     fn hmac_sha256_matches_the_rfc_vector() {
         // RFC 4231, test case 1.
         let key = [0x0b_u8; 20];
@@ -3040,11 +3280,14 @@ mod tests {
             "Hysteria"
         ));
         assert!(!lyrics_title_matches("Hysteria (Remix)", "Hysteria"));
+        assert!(lyrics_title_matches("Hysteria (feat. Someone)", "Hysteria"));
     }
 
     #[test]
     fn lyrics_match_the_artist_and_release() {
         assert!(lyrics_artist_matches("Muse", "Muse"));
+        assert!(lyrics_artist_matches("Muse", "Muse & Someone"));
+        assert!(!lyrics_artist_matches("Muse", "Museum"));
         assert!(!lyrics_artist_matches("Muse", "Genius Türkçe Çeviriler"));
         assert!(!lyrics_artist_matches("Кино", "Другой Исполнитель"));
         assert!(lyrics_album_matches("Absolution", "Absolution"));

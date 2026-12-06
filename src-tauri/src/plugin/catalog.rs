@@ -51,7 +51,7 @@ pub fn catalog() -> Vec<CatalogItem> {
             name: "Yandex Music".to_string(),
             summary: "Search, library and playback for Yandex Music.".to_string(),
             vendor: "EWO HUB".to_string(),
-            version: "0.2.5".to_string(),
+            version: "0.2.6".to_string(),
             kind: "local".to_string(),
             status: "available".to_string(),
             tags: vec!["music".into(), "playback".into()],

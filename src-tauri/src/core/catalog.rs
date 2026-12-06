@@ -155,10 +155,10 @@ mod tests {
                 "id": "yandex.music",
                 "name": "Yandex Music",
                 "repo": "ewolker/EWO-HUB",
-                "version": "0.2.5",
+                "version": "0.2.6",
                 "api": "1.0.0",
-                "asset_url": "https://github.com/ewolker/EWO-HUB/releases/download/modules-v0.2.5/yandex.music-0.2.5.ehub",
-                "sha256": "21acf9502ed2198b6de9292be6eb6e0c3749519e98cd5adc65fdeff7098a65f0",
+                "asset_url": "https://github.com/ewolker/EWO-HUB/releases/download/modules-v0.2.6/yandex.music-0.2.6.ehub",
+                "sha256": "0d87f291e790b8cffaf4771ba23f689b8a359f37514522d6fe3f155abd92dc66",
                 "permissions": ["state:read", "state:write", "music:yandex", "audio:play"],
                 "notes": "draft"
             }
@@ -174,7 +174,7 @@ mod tests {
 
         let entry = &index.entries[0];
         assert_eq!(entry.id, "yandex.music");
-        assert_eq!(entry.version, "0.2.5");
+        assert_eq!(entry.version, "0.2.6");
         assert_eq!(entry.api, "1.0.0");
         assert_eq!(entry.permissions.len(), 4);
         assert_eq!(entry.notes, "draft");
@@ -183,8 +183,8 @@ mod tests {
     #[test]
     fn broken_sha256_is_rejected() {
         let raw = VALID_INDEX.replace(
-            "21acf9502ed2198b6de9292be6eb6e0c3749519e98cd5adc65fdeff7098a65f0",
-            "21acf9502ed2198b6de9292be6eb6e0c3749519e98cd5adc65fdeff7098a65f",
+            "0d87f291e790b8cffaf4771ba23f689b8a359f37514522d6fe3f155abd92dc66",
+            "0d87f291e790b8cffaf4771ba23f689b8a359f37514522d6fe3f155abd92dc6",
         );
         let issues = parse_index(&raw).expect_err("a short digest is rejected");
         assert!(
