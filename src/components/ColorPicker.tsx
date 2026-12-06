@@ -4,7 +4,13 @@ import { useI18n } from "../i18n";
 import type { StringKey } from "../i18n/strings";
 import { clamp, hexToRgb, hsvToRgb, rgbToHex, rgbToHsv, type HSV } from "../lib/color";
 
-export const PRESETS: Array<{ name: string; hex: string; label: StringKey }> = [
+export interface ColorPreset {
+  name: string;
+  hex: string;
+  label: StringKey;
+}
+
+export const PRESETS: ColorPreset[] = [
   { name: "green", hex: "#35d17f", label: "settings.accentGreen" },
   { name: "cyan", hex: "#4cc9f0", label: "settings.accentCyan" },
   { name: "amber", hex: "#f5b942", label: "settings.accentAmber" },
@@ -18,12 +24,19 @@ export const PRESET_HEX: Record<string, string> = Object.fromEntries(
 );
 
 interface Props {
-  /** Selected accent name, or `custom`. */
+  /** Selected preset name, or `custom`. */
   accent: string;
   /** Colour currently shown by the custom swatch. */
   hex: string;
   onAccent: (name: string) => void;
   onHex: (hex: string) => void;
+  /** Preset swatches; defaults to the accent palette. */
+  presets?: ColorPreset[];
+  label?: StringKey;
+  customLabel?: StringKey;
+  /** Upper bound of the HSV value, used to keep a base tone dark. */
+  maxValue?: number;
+  variant?: "accent" | "base";
 }
 
 function normalizeHex(value: string): string | null {
@@ -32,19 +45,33 @@ function normalizeHex(value: string): string | null {
   return `#${raw.toLowerCase()}`;
 }
 
-/** Preset swatches plus an inline HSV picker for the custom accent. */
-export function ColorPicker({ accent, hex, onAccent, onHex }: Props) {
+function boundHsv(next: HSV, maxValue?: number): HSV {
+  return maxValue === undefined ? next : { ...next, v: Math.min(next.v, maxValue) };
+}
+
+/** Preset swatches plus an inline HSV picker for a custom colour. */
+export function ColorPicker({
+  accent,
+  hex,
+  onAccent,
+  onHex,
+  presets = PRESETS,
+  label = "settings.accent",
+  customLabel = "settings.customAccent",
+  maxValue,
+  variant = "accent",
+}: Props) {
   const { t } = useI18n();
-  const [hsv, setHsv] = useState<HSV>(() => rgbToHsv(hexToRgb(hex)));
+  const [hsv, setHsv] = useState<HSV>(() => boundHsv(rgbToHsv(hexToRgb(hex)), maxValue));
   const [hexDraft, setHexDraft] = useState(hex);
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const square = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    setHsv(rgbToHsv(hexToRgb(hex)));
+    setHsv(boundHsv(rgbToHsv(hexToRgb(hex)), maxValue));
     setHexDraft(hex);
-  }, [hex]);
+  }, [hex, maxValue]);
 
   useEffect(() => {
     if (!open) return;
@@ -65,8 +92,9 @@ export function ColorPicker({ accent, hex, onAccent, onHex }: Props) {
   // The debounce in the app state keeps the file writes off the drag path, so
   // the accent can preview live while the square is being dragged.
   const apply = (next: HSV) => {
-    setHsv(next);
-    const value = rgbToHex(hsvToRgb(next));
+    const bounded = boundHsv(next, maxValue);
+    setHsv(bounded);
+    const value = rgbToHex(hsvToRgb(bounded));
     setHexDraft(value);
     onHex(value);
   };
@@ -93,12 +121,16 @@ export function ColorPicker({ accent, hex, onAccent, onHex }: Props) {
 
   return (
     <div className="accent-control">
-      <div className="accent-row" role="group" aria-label={t("settings.accent")}>
-        {PRESETS.map((preset) => (
+      <div className="accent-row" role="group" aria-label={t(label)}>
+        {presets.map((preset) => (
           <button
             key={preset.name}
             type="button"
-            className={"accent-dot" + (accent === preset.name ? " active" : "")}
+            className={
+              "accent-dot" +
+              (variant === "base" ? " base-dot" : "") +
+              (accent === preset.name ? " active" : "")
+            }
             style={{ ["--dot" as string]: preset.hex }}
             title={t(preset.label)}
             aria-label={t(preset.label)}
@@ -110,11 +142,13 @@ export function ColorPicker({ accent, hex, onAccent, onHex }: Props) {
           <button
             type="button"
             className={
-              "accent-dot custom" + (accent === "custom" ? " active" : "")
+              "accent-dot custom" +
+              (variant === "base" ? " custom-base" : "") +
+              (accent === "custom" ? " active" : "")
             }
             style={{ ["--dot" as string]: hex }}
-            title={t("settings.customAccent")}
-            aria-label={`${t("settings.customAccent")} ${hex}`}
+            title={t(customLabel)}
+            aria-label={`${t(customLabel)} ${hex}`}
             aria-expanded={open}
             onClick={() => setOpen(!open)}
           >

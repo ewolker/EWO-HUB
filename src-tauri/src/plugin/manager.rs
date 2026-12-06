@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -189,18 +189,19 @@ impl PluginManager {
         out
     }
 
-    /// Catalog of the (demonstration) extension store.
+    /// Catalog of the built-in extension store.
     pub fn catalog(&self) -> Vec<CatalogItem> {
-        let installed: HashSet<String> = self
+        let installed: HashMap<String, String> = self
             .scan()
             .iter()
-            .map(|module| module.manifest.id.clone())
+            .map(|module| (module.manifest.id.clone(), module.manifest.version.clone()))
             .collect();
         catalog::catalog()
             .into_iter()
             .map(|mut item| {
-                if installed.contains(&item.id) {
+                if let Some(version) = installed.get(&item.id) {
                     item.status = "installed".to_string();
+                    item.version = version.clone();
                 }
                 item
             })

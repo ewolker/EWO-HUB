@@ -34,6 +34,8 @@ export interface Settings {
   theme: string;
   accent: string;
   customAccent: string;
+  /** Base tone of the theme; `undefined` means the theme default. */
+  baseColor?: string;
   startupPage: string;
   reducedMotion: boolean;
   fontScale: number;

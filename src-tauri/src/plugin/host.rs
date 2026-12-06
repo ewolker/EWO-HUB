@@ -543,7 +543,12 @@ fn define_host_api(
 }
 
 /// Handles the `media` host service exposed to modules with `audio:play`.
-fn media_call(media: &MediaService, module_id: &str, op: &str, args: &Value) -> Result<Value, i32> {
+fn media_call(
+    media: &Arc<MediaService>,
+    module_id: &str,
+    op: &str,
+    args: &Value,
+) -> Result<Value, i32> {
     match op {
         "play" => {
             let track: MediaTrack =

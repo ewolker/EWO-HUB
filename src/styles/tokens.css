@@ -4,10 +4,11 @@
   /* terminal (default): near black, hairline borders, sharp corners. */
   --bg-root: #06080b;
   --bg-shell: #080b10;
-  --bg-panel: #0c1017;
-  --bg-raised: #10151e;
-  --bg-hover: #141b26;
-  --bg-active: #182130;
+  /* Terminal stays close to opaque: the wallpaper is only a hint below it. */
+  --bg-panel: rgba(12, 16, 23, 0.85);
+  --bg-raised: rgba(16, 21, 30, 0.9);
+  --bg-hover: rgba(20, 27, 38, 0.8);
+  --bg-active: rgba(24, 33, 48, 0.85);
   --bg-well: #04060a;
   --scrim: rgba(6, 8, 11, 0.78);
   --border: #1b2431;
@@ -202,10 +203,11 @@ html[data-theme="win11"] {
   --avatar-radius: 8px;
   --bg-root: #0a0e15;
   --bg-shell: #0e141f;
-  --bg-panel: #161f2c;
-  --bg-raised: #1e2837;
-  --bg-hover: #253145;
-  --bg-active: #2c3b52;
+  /* Windows 11 sits between terminal and glass: wallpaper is clearly visible. */
+  --bg-panel: rgba(20, 26, 38, 0.8);
+  --bg-raised: rgba(26, 34, 49, 0.85);
+  --bg-hover: rgba(32, 42, 60, 0.75);
+  --bg-active: rgba(38, 50, 72, 0.8);
   --bg-well: #090e16;
   --scrim: rgba(10, 14, 21, 0.74);
   --border: #2b3749;
@@ -226,7 +228,17 @@ html[data-theme="win11"] .app-main {
 }
 
 html[data-theme="win11"] .panel-head {
-  background: rgba(255, 255, 255, 0.025);
+  background: color-mix(in srgb, var(--text) 3%, transparent);
+}
+
+html[data-theme="win11"] .right-dock {
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+html[data-theme="win11"] .ui-hero {
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
 }
 
 /* ---------------- theme: liquid glass ---------------- */
@@ -282,10 +294,11 @@ html[data-theme="glass"] {
   --avatar-radius: 16px;
   --bg-root: #05070a;
   --bg-shell: rgba(12, 16, 24, 0.58);
-  --bg-panel: rgba(255, 255, 255, 0.055);
-  --bg-raised: rgba(255, 255, 255, 0.085);
-  --bg-hover: rgba(255, 255, 255, 0.125);
-  --bg-active: rgba(255, 255, 255, 0.17);
+  /* Glass is the most transparent theme: wallpaper reads through every panel. */
+  --bg-panel: rgba(12, 16, 23, 0.55);
+  --bg-raised: rgba(16, 21, 30, 0.7);
+  --bg-hover: rgba(20, 27, 38, 0.5);
+  --bg-active: rgba(24, 33, 48, 0.6);
   --bg-well: rgba(0, 0, 0, 0.26);
   --scrim: rgba(5, 7, 10, 0.62);
   --border: rgba(255, 255, 255, 0.13);
@@ -345,11 +358,6 @@ html[data-wallpaper="on"] .player-shell {
   -webkit-backdrop-filter: blur(20px) saturate(1.15);
 }
 
-html[data-wallpaper="on"] .panel {
-  background: var(--bg-panel);
-  background: color-mix(in srgb, var(--bg-panel) 82%, transparent);
-}
-
 html[data-wallpaper="on"] .panel-head {
   background: color-mix(in srgb, var(--bg-panel) 40%, transparent);
 }
@@ -362,7 +370,7 @@ html[data-theme="glass"] .statusbar,
 html[data-theme="glass"] .player-shell,
 html[data-theme="glass"] .right-dock,
 html[data-theme="glass"] .player-lyrics {
-  background: rgba(12, 16, 23, 0.55);
+  background: var(--bg-panel);
   backdrop-filter: blur(18px) saturate(1.4);
   -webkit-backdrop-filter: blur(18px) saturate(1.4);
 }
@@ -371,12 +379,17 @@ html[data-theme="glass"] .playerbar {
   background: transparent;
 }
 
+html[data-theme="glass"] .ui-hero {
+  backdrop-filter: blur(8px) saturate(1.2);
+  -webkit-backdrop-filter: blur(8px) saturate(1.2);
+}
+
 html[data-theme="glass"] .panel-head,
 html[data-theme="glass"] .player-lyrics-head,
 html[data-theme="glass"] .dock-head,
 html[data-theme="glass"] .dock-subhead,
 html[data-theme="glass"] .palette-head {
-  background: rgba(255, 255, 255, 0.05);
+  background: color-mix(in srgb, var(--text) 5%, transparent);
 }
 
 /* ---------------- theme preview swatches ---------------- */
