@@ -149,16 +149,16 @@ mod tests {
 
     const VALID_INDEX: &str = r#"{
         "version": 1,
-        "generated_at": "2026-12-05T16:35:00Z",
+        "generated_at": "2026-12-06T10:50:47Z",
         "entries": [
             {
                 "id": "yandex.music",
                 "name": "Yandex Music",
                 "repo": "ewolker/EWO-HUB",
-                "version": "0.2.4",
+                "version": "0.2.5",
                 "api": "1.0.0",
-                "asset_url": "https://github.com/ewolker/EWO-HUB/releases/download/modules-v0.2.4/yandex.music-0.2.4.ehub",
-                "sha256": "353a52a05b9f87d7d63a4480d5079faf94d791ed261abdb9f6eab1462e3192f9",
+                "asset_url": "https://github.com/ewolker/EWO-HUB/releases/download/modules-v0.2.5/yandex.music-0.2.5.ehub",
+                "sha256": "21acf9502ed2198b6de9292be6eb6e0c3749519e98cd5adc65fdeff7098a65f0",
                 "permissions": ["state:read", "state:write", "music:yandex", "audio:play"],
                 "notes": "draft"
             }
@@ -169,12 +169,12 @@ mod tests {
     fn valid_index_is_parsed() {
         let index = parse_index(VALID_INDEX).expect("valid index is accepted");
         assert_eq!(index.version, INDEX_VERSION);
-        assert_eq!(index.generated_at, "2026-12-05T16:35:00Z");
+        assert_eq!(index.generated_at, "2026-12-06T10:50:47Z");
         assert_eq!(index.entries.len(), 1);
 
         let entry = &index.entries[0];
         assert_eq!(entry.id, "yandex.music");
-        assert_eq!(entry.version, "0.2.4");
+        assert_eq!(entry.version, "0.2.5");
         assert_eq!(entry.api, "1.0.0");
         assert_eq!(entry.permissions.len(), 4);
         assert_eq!(entry.notes, "draft");
@@ -183,8 +183,8 @@ mod tests {
     #[test]
     fn broken_sha256_is_rejected() {
         let raw = VALID_INDEX.replace(
-            "353a52a05b9f87d7d63a4480d5079faf94d791ed261abdb9f6eab1462e3192f9",
-            "353a52a05b9f87d7d63a4480d5079faf94d791ed261abdb9f6eab1462e3192",
+            "21acf9502ed2198b6de9292be6eb6e0c3749519e98cd5adc65fdeff7098a65f0",
+            "21acf9502ed2198b6de9292be6eb6e0c3749519e98cd5adc65fdeff7098a65f",
         );
         let issues = parse_index(&raw).expect_err("a short digest is rejected");
         assert!(

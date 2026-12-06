@@ -257,7 +257,7 @@ npm run build               # модуль + frontend + tauri build (NSIS)
 
 ```powershell
 npm run plugin:build:music     # plugins/yandex-music/bin/yandex-music.wasm
-npm run plugin:package:music   # artifacts/modules/yandex.music-0.2.4.ehub
+npm run plugin:package:music   # artifacts/modules/yandex.music-0.2.5.ehub
 ```
 
 Пакет `.ehub` устанавливается в разделе **Модули** → «установить пакет .ehub...».
