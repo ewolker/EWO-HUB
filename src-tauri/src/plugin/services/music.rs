@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use super::cursor::{self, hmac_sha256, PageStore};
 use super::genius;
 use super::provider_meters::{ProviderMeters, ProviderOutcome};
-use super::stream_cache::{PreparedStream, StreamCache, StreamResolver};
+use super::stream_cache::{PreparedStream, StreamCache, StreamKey, StreamResolver};
 use crate::core::config::ConfigStore;
 use crate::core::diagnostics::ProviderStat;
 use crate::core::error::AppResult;
@@ -2070,19 +2070,27 @@ impl MusicService {
     ///
     /// The cache and the single-flight slot live here, next to the signature
     /// code, so the player only sees a prepared link and never a partially
-    /// resolved one.
+    /// resolved one. The source is part of the key: a future provider may use
+    /// identifiers that collide with Yandex identifiers.
     pub fn stream_url_cached(
         &self,
+        source: &str,
         track_id: &str,
         force: bool,
     ) -> Result<PreparedStream, ServiceError> {
+        if source != "yandex" {
+            return Err(ServiceError::unsupported(format!(
+                "unknown track source '{source}'"
+            )));
+        }
         if !valid_id(track_id) {
             return Err(ServiceError::new(
                 "input",
                 "the track identifier is invalid",
             ));
         }
-        self.streams.resolve(track_id, force, || {
+        let key = StreamKey::new(source, track_id);
+        self.streams.resolve(&key, force, || {
             let (url, preview) = self.stream_url(track_id)?;
             Ok(PreparedStream { url, preview })
         })
@@ -2090,8 +2098,13 @@ impl MusicService {
 }
 
 impl StreamResolver for MusicService {
-    fn resolve_stream(&self, track_id: &str, force: bool) -> Result<PreparedStream, ServiceError> {
-        self.stream_url_cached(track_id, force)
+    fn resolve_stream(
+        &self,
+        source: &str,
+        track_id: &str,
+        force: bool,
+    ) -> Result<PreparedStream, ServiceError> {
+        self.stream_url_cached(source, track_id, force)
     }
 }
 

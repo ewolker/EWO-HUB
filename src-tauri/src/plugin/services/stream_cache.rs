@@ -24,12 +24,38 @@ pub struct PreparedStream {
     pub preview: bool,
 }
 
+/// Identity of a playable item.
+///
+/// The same provider identifier may appear in queues of different sources, so
+/// the source is part of the cache key and of the single-flight registry. The
+/// track identifier alone is not enough to decide that two entries are the
+/// same song.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StreamKey {
+    source: String,
+    track_id: String,
+}
+
+impl StreamKey {
+    pub fn new(source: impl Into<String>, track_id: impl Into<String>) -> Self {
+        Self {
+            source: source.into(),
+            track_id: track_id.into(),
+        }
+    }
+}
+
 /// Resolves a stream link on behalf of the shared player.
 ///
 /// The trait keeps the player independent of the concrete music service, so a
 /// unit test can simulate a slow or failing resolver without a network call.
 pub trait StreamResolver: Send + Sync {
-    fn resolve_stream(&self, track_id: &str, force: bool) -> Result<PreparedStream, ServiceError>;
+    fn resolve_stream(
+        &self,
+        source: &str,
+        track_id: &str,
+        force: bool,
+    ) -> Result<PreparedStream, ServiceError>;
 }
 
 struct CacheEntry {
@@ -46,10 +72,10 @@ struct Flight {
 }
 
 struct Inner {
-    entries: HashMap<String, CacheEntry>,
+    entries: HashMap<StreamKey, CacheEntry>,
     /// Least recently used keys first.
-    order: VecDeque<String>,
-    flights: HashMap<String, Arc<Flight>>,
+    order: VecDeque<StreamKey>,
+    flights: HashMap<StreamKey, Arc<Flight>>,
     /// Bumped by `clear`; a result fetched before a logout is not inserted
     /// into the cache that belongs to the next account.
     epoch: u64,
@@ -67,7 +93,7 @@ enum Claim {
 /// remove a newer flight that was created after a `clear`.
 struct FlightGuard<'a> {
     cache: &'a StreamCache,
-    track_id: &'a str,
+    key: &'a StreamKey,
     flight: Arc<Flight>,
     completed: bool,
 }
@@ -89,7 +115,7 @@ impl FlightGuard<'_> {
             if let Ok(stream) = result {
                 insert_entry(
                     &mut inner,
-                    self.track_id,
+                    self.key,
                     stream.clone(),
                     Instant::now(),
                     self.cache.capacity,
@@ -102,10 +128,10 @@ impl FlightGuard<'_> {
     fn remove_if_current(&self, inner: &mut Inner) {
         if inner
             .flights
-            .get(self.track_id)
+            .get(self.key)
             .is_some_and(|current| Arc::ptr_eq(current, &self.flight))
         {
-            inner.flights.remove(self.track_id);
+            inner.flights.remove(self.key);
         }
     }
 }
@@ -161,15 +187,15 @@ impl StreamCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Returns a link for `track_id`, using the cache unless `force` is set.
+    /// Returns a link for `key`, using the cache unless `force` is set.
     ///
-    /// Concurrent callers for the same track share one call to `fetch`: a
-    /// forced caller joins an already running resolution because that request
-    /// is fresh by definition. Errors are shared with the current waiters but
-    /// are never cached.
+    /// Concurrent callers for the same source and track share one call to
+    /// `fetch`: a forced caller joins an already running resolution because
+    /// that request is fresh by definition. Errors are shared with the current
+    /// waiters but are never cached.
     pub fn resolve<F>(
         &self,
-        track_id: &str,
+        key: &StreamKey,
         force: bool,
         fetch: F,
     ) -> Result<PreparedStream, ServiceError>
@@ -180,15 +206,15 @@ impl StreamCache {
         let claim = {
             let mut inner = self.lock();
             if force {
-                remove_entry(&mut inner, track_id);
-            } else if let Some(stream) = touch_entry(&mut inner, track_id, now, self.ttl) {
+                remove_entry(&mut inner, key);
+            } else if let Some(stream) = touch_entry(&mut inner, key, now, self.ttl) {
                 return Ok(stream);
             }
-            if let Some(flight) = inner.flights.get(track_id).cloned() {
+            if let Some(flight) = inner.flights.get(key).cloned() {
                 Claim::Follower(flight)
             } else {
                 let flight = Arc::new(Flight::default());
-                inner.flights.insert(track_id.to_string(), flight.clone());
+                inner.flights.insert(key.clone(), flight.clone());
                 let epoch = inner.epoch;
                 Claim::Leader { flight, epoch }
             }
@@ -199,7 +225,7 @@ impl StreamCache {
             Claim::Leader { flight, epoch } => {
                 let mut guard = FlightGuard {
                     cache: self,
-                    track_id,
+                    key,
                     flight: flight.clone(),
                     completed: false,
                 };
@@ -224,15 +250,15 @@ impl StreamCache {
     }
 
     #[cfg(test)]
-    fn cached_at(&self, track_id: &str, now: Instant) -> Option<PreparedStream> {
+    fn cached_at(&self, key: &StreamKey, now: Instant) -> Option<PreparedStream> {
         let mut inner = self.lock();
-        touch_entry(&mut inner, track_id, now, self.ttl)
+        touch_entry(&mut inner, key, now, self.ttl)
     }
 
     #[cfg(test)]
-    fn insert_at(&self, track_id: &str, stream: PreparedStream, at: Instant) {
+    fn insert_at(&self, key: &StreamKey, stream: PreparedStream, at: Instant) {
         let mut inner = self.lock();
-        insert_entry(&mut inner, track_id, stream, at, self.capacity);
+        insert_entry(&mut inner, key, stream, at, self.capacity);
     }
 
     #[cfg(test)]
@@ -258,37 +284,37 @@ fn wait_for_flight(flight: &Flight) -> Result<PreparedStream, ServiceError> {
 
 fn touch_entry(
     inner: &mut Inner,
-    track_id: &str,
+    key: &StreamKey,
     now: Instant,
     ttl: Duration,
 ) -> Option<PreparedStream> {
     let fresh = inner
         .entries
-        .get(track_id)
+        .get(key)
         .map(|entry| now.saturating_duration_since(entry.fetched_at) < ttl)
         .unwrap_or(false);
     if !fresh {
-        remove_entry(inner, track_id);
+        remove_entry(inner, key);
         return None;
     }
-    let stream = inner.entries.get(track_id)?.stream.clone();
-    inner.order.retain(|key| key != track_id);
-    inner.order.push_back(track_id.to_string());
+    let stream = inner.entries.get(key)?.stream.clone();
+    inner.order.retain(|item| item != key);
+    inner.order.push_back(key.clone());
     Some(stream)
 }
 
 fn insert_entry(
     inner: &mut Inner,
-    track_id: &str,
+    key: &StreamKey,
     stream: PreparedStream,
     fetched_at: Instant,
     capacity: usize,
 ) {
     inner
         .entries
-        .insert(track_id.to_string(), CacheEntry { stream, fetched_at });
-    inner.order.retain(|key| key != track_id);
-    inner.order.push_back(track_id.to_string());
+        .insert(key.clone(), CacheEntry { stream, fetched_at });
+    inner.order.retain(|item| item != key);
+    inner.order.push_back(key.clone());
     while inner.entries.len() > capacity {
         let Some(oldest) = inner.order.pop_front() else {
             break;
@@ -297,9 +323,9 @@ fn insert_entry(
     }
 }
 
-fn remove_entry(inner: &mut Inner, track_id: &str) {
-    inner.entries.remove(track_id);
-    inner.order.retain(|key| key != track_id);
+fn remove_entry(inner: &mut Inner, key: &StreamKey) {
+    inner.entries.remove(key);
+    inner.order.retain(|item| item != key);
 }
 
 #[cfg(test)]
@@ -321,18 +347,26 @@ mod tests {
         ServiceError::new("network", message)
     }
 
+    fn key(track_id: &str) -> StreamKey {
+        StreamKey::new("yandex", track_id)
+    }
+
+    fn key_of(source: &str, track_id: &str) -> StreamKey {
+        StreamKey::new(source, track_id)
+    }
+
     #[test]
     fn a_fresh_link_is_returned_without_a_second_request() {
         let cache = StreamCache::new(8, Duration::from_secs(120));
         let calls = AtomicUsize::new(0);
         let first = cache
-            .resolve("a", false, || {
+            .resolve(&key("a"), false, || {
                 calls.fetch_add(1, Ordering::Relaxed);
                 Ok(stream("a"))
             })
             .expect("first");
         let second = cache
-            .resolve("a", false, || {
+            .resolve(&key("a"), false, || {
                 calls.fetch_add(1, Ordering::Relaxed);
                 Ok(stream("a"))
             })
@@ -346,13 +380,13 @@ mod tests {
     fn an_expired_link_is_resolved_again() {
         let cache = StreamCache::new(8, Duration::from_secs(120));
         let now = Instant::now();
-        cache.insert_at("a", stream("old"), now);
+        cache.insert_at(&key("a"), stream("old"), now);
         assert!(cache
-            .cached_at("a", now + Duration::from_secs(121))
+            .cached_at(&key("a"), now + Duration::from_secs(121))
             .is_none());
         let calls = AtomicUsize::new(0);
         let fresh = cache
-            .resolve("a", false, || {
+            .resolve(&key("a"), false, || {
                 calls.fetch_add(1, Ordering::Relaxed);
                 Ok(stream("new"))
             })
@@ -364,9 +398,9 @@ mod tests {
     #[test]
     fn a_forced_request_ignores_the_cache() {
         let cache = StreamCache::new(8, Duration::from_secs(120));
-        cache.insert_at("a", stream("old"), Instant::now());
+        cache.insert_at(&key("a"), stream("old"), Instant::now());
         let refreshed = cache
-            .resolve("a", true, || Ok(stream("new")))
+            .resolve(&key("a"), true, || Ok(stream("new")))
             .expect("forced");
         assert_eq!(refreshed.url, "https://cdn.test/new");
     }
@@ -374,16 +408,41 @@ mod tests {
     #[test]
     fn the_least_recently_used_link_is_evicted() {
         let cache = StreamCache::new(2, Duration::from_secs(120));
-        cache.insert_at("a", stream("a"), Instant::now());
-        cache.insert_at("b", stream("b"), Instant::now());
+        cache.insert_at(&key("a"), stream("a"), Instant::now());
+        cache.insert_at(&key("b"), stream("b"), Instant::now());
         assert!(cache
-            .cached_at("a", Instant::now())
+            .cached_at(&key("a"), Instant::now())
             .is_some_and(|value| value.url.ends_with("/a")));
-        cache.insert_at("c", stream("c"), Instant::now());
+        cache.insert_at(&key("c"), stream("c"), Instant::now());
         assert_eq!(cache.len(), 2);
-        assert!(cache.cached_at("b", Instant::now()).is_none());
-        assert!(cache.cached_at("a", Instant::now()).is_some());
-        assert!(cache.cached_at("c", Instant::now()).is_some());
+        assert!(cache.cached_at(&key("b"), Instant::now()).is_none());
+        assert!(cache.cached_at(&key("a"), Instant::now()).is_some());
+        assert!(cache.cached_at(&key("c"), Instant::now()).is_some());
+    }
+
+    #[test]
+    fn the_same_track_id_from_another_source_is_a_separate_entry() {
+        let cache = StreamCache::new(8, Duration::from_secs(120));
+        let yandex = key_of("yandex", "same");
+        let local = key_of("local", "same");
+        let first = cache
+            .resolve(&yandex, false, || Ok(stream("yandex")))
+            .expect("yandex");
+        let mut local_calls = 0;
+        let second = cache
+            .resolve(&local, false, || {
+                local_calls += 1;
+                Ok(stream("local"))
+            })
+            .expect("local");
+        assert_ne!(first.url, second.url);
+        assert_eq!(local_calls, 1);
+        assert_eq!(cache.len(), 2);
+
+        let cached = cache
+            .resolve(&yandex, false, || panic!("the yandex link is cached"))
+            .expect("cached yandex");
+        assert_eq!(cached.url, first.url);
     }
 
     #[test]
@@ -399,7 +458,7 @@ mod tests {
             threads.push(thread::spawn(move || {
                 barrier.wait();
                 cache
-                    .resolve("same", false, || {
+                    .resolve(&key("same"), false, || {
                         calls.fetch_add(1, Ordering::Relaxed);
                         thread::sleep(Duration::from_millis(40));
                         Ok(stream("same"))
@@ -426,7 +485,7 @@ mod tests {
             let barrier = barrier.clone();
             threads.push(thread::spawn(move || {
                 barrier.wait();
-                cache.resolve("a", false, || {
+                cache.resolve(&key("a"), false, || {
                     calls.fetch_add(1, Ordering::Relaxed);
                     thread::sleep(Duration::from_millis(40));
                     Err(error("offline"))
@@ -442,7 +501,7 @@ mod tests {
         assert_eq!(cache.len(), 0);
 
         let retried = cache
-            .resolve("a", false, || {
+            .resolve(&key("a"), false, || {
                 calls.fetch_add(1, Ordering::Relaxed);
                 Ok(stream("a"))
             })
@@ -456,7 +515,7 @@ mod tests {
         let cache = Arc::new(StreamCache::new(8, Duration::from_secs(120)));
         let worker = cache.clone();
         let result = cache
-            .resolve("a", false, || {
+            .resolve(&key("a"), false, || {
                 worker.clear();
                 Ok(stream("a"))
             })
@@ -475,7 +534,7 @@ mod tests {
         let leader_cache = cache.clone();
         let leader = thread::spawn(move || {
             leader_cache
-                .resolve("a", false, || {
+                .resolve(&key("a"), false, || {
                     started.send(()).expect("started");
                     released.recv().expect("release");
                     Ok(stream("leader"))
@@ -490,7 +549,7 @@ mod tests {
         let forced_fetches_worker = forced_fetches.clone();
         let forced = thread::spawn(move || {
             forced_cache
-                .resolve("a", true, || {
+                .resolve(&key("a"), true, || {
                     forced_fetches_worker.fetch_add(1, Ordering::Relaxed);
                     Ok(stream("forced"))
                 })
@@ -519,7 +578,7 @@ mod tests {
         let old_cache = cache.clone();
         let old = thread::spawn(move || {
             old_cache
-                .resolve("a", false, || {
+                .resolve(&key("a"), false, || {
                     old_started.send(()).expect("old started");
                     old_released.recv().expect("old release");
                     Ok(stream("old"))
@@ -537,7 +596,7 @@ mod tests {
         let new_cache = cache.clone();
         let new = thread::spawn(move || {
             new_cache
-                .resolve("a", false, || {
+                .resolve(&key("a"), false, || {
                     new_started.send(()).expect("new started");
                     new_released.recv().expect("new release");
                     Ok(stream("new"))
@@ -553,13 +612,13 @@ mod tests {
         // its link into the cache that belongs to the new session.
         old_release.send(()).expect("old release");
         assert_eq!(old.join().expect("old thread").url, "https://cdn.test/old");
-        assert!(cache.cached_at("a", Instant::now()).is_none());
-        assert!(cache.lock().flights.contains_key("a"));
+        assert!(cache.cached_at(&key("a"), Instant::now()).is_none());
+        assert!(cache.lock().flights.contains_key(&key("a")));
 
         new_release.send(()).expect("new release");
         assert_eq!(new.join().expect("new thread").url, "https://cdn.test/new");
         assert!(cache
-            .cached_at("a", Instant::now())
+            .cached_at(&key("a"), Instant::now())
             .is_some_and(|value| value.url == "https://cdn.test/new"));
     }
 
@@ -574,7 +633,7 @@ mod tests {
         let leader_cache = cache.clone();
         let leader = thread::spawn(move || {
             let outcome = catch_unwind(AssertUnwindSafe(|| {
-                leader_cache.resolve("a", false, || {
+                leader_cache.resolve(&key("a"), false, || {
                     started.send(()).expect("started");
                     released.recv().expect("release");
                     panic!("resolver panic");
@@ -589,7 +648,7 @@ mod tests {
         let flight = cache
             .lock()
             .flights
-            .get("a")
+            .get(&key("a"))
             .cloned()
             .expect("the flight is registered");
         let waiter = thread::spawn(move || wait_for_flight(&flight));
@@ -604,7 +663,7 @@ mod tests {
         assert!(cache.lock().flights.is_empty());
 
         let next = cache
-            .resolve("a", false, || Ok(stream("next")))
+            .resolve(&key("a"), false, || Ok(stream("next")))
             .expect("a new leader starts after the panic");
         assert_eq!(next.url, "https://cdn.test/next");
     }

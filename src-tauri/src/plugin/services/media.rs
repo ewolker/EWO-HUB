@@ -170,6 +170,18 @@ struct PrefetchJob {
     last_id: String,
 }
 
+/// Background preparation of the next queue item's playable link.
+///
+/// The job never edits the queue or playback state. Its session and key only
+/// let a late answer decide whether it still describes the actual next track;
+/// the resolved link itself lives in the shared stream cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StreamPrefetchJob {
+    session: u64,
+    source: String,
+    track_id: String,
+}
+
 /// Stores the active media session and publishes every change on the core bus.
 pub struct MediaService {
     state: Mutex<MediaState>,
@@ -189,6 +201,8 @@ pub struct MediaService {
     session: AtomicU64,
     /// The one background batch request that may be in flight.
     prefetch: Mutex<Option<PrefetchJob>>,
+    /// The one background stream-link request that may be in flight.
+    stream_prefetch: Mutex<Option<StreamPrefetchJob>>,
     /// Short-lived ordered snapshots for the paginated history view.
     history_pages: PageStore<HistoryEntry>,
 }
@@ -220,6 +234,7 @@ impl MediaService {
             liked_cache: Mutex::new(None),
             session: AtomicU64::new(0),
             prefetch: Mutex::new(None),
+            stream_prefetch: Mutex::new(None),
             history_pages: PageStore::new(),
         }
     }
@@ -529,7 +544,7 @@ impl MediaService {
             }
         }
         self.apply_cached_likes(&mut track, &mut queue);
-        let resolved = self.streams.resolve_stream(&track.id, false);
+        let resolved = self.streams.resolve_stream(&track.source, &track.id, false);
 
         let mut state = self.lock();
         // A second play may have started while this one was resolving. The
@@ -591,6 +606,7 @@ impl MediaService {
                 }
                 self.publish(snapshot.clone());
                 self.maybe_prefetch(&snapshot);
+                self.maybe_prefetch_stream();
                 snapshot
             }
             Err(err) => {
@@ -608,7 +624,7 @@ impl MediaService {
     }
 
     /// Updates the play/pause flag of an existing session.
-    pub fn set_playing(&self, playing: bool) -> MediaState {
+    pub fn set_playing(self: &Arc<Self>, playing: bool) -> MediaState {
         let mut state = self.lock();
         if state.track.is_some() {
             state.playing = playing;
@@ -617,6 +633,9 @@ impl MediaService {
         let snapshot = state.clone();
         drop(state);
         self.publish(snapshot.clone());
+        if playing {
+            self.maybe_prefetch_stream();
+        }
         snapshot
     }
 
@@ -628,7 +647,7 @@ impl MediaService {
     /// the link of a track that started meanwhile.
     pub fn refresh_current_stream(&self, track_id: &str) -> Result<MediaState, ServiceError> {
         let session = self.session.load(Ordering::Relaxed);
-        {
+        let source = {
             let state = self.lock();
             let current = state
                 .track
@@ -640,9 +659,10 @@ impl MediaService {
                     "the requested track is no longer current",
                 ));
             }
-        }
+            current.source.clone()
+        };
 
-        let stream = self.streams.resolve_stream(track_id, true)?;
+        let stream = self.streams.resolve_stream(&source, track_id, true)?;
 
         let mut state = self.lock();
         if self.session.load(Ordering::Relaxed) != session {
@@ -657,7 +677,7 @@ impl MediaService {
                 "the player has no current track",
             ));
         };
-        if current.id != track_id {
+        if current.id != track_id || current.source != source {
             return Err(ServiceError::new(
                 "stale",
                 "the requested track is no longer current",
@@ -839,7 +859,7 @@ impl MediaService {
     /// answered for. Returns `None` when the session, station or tail changed
     /// while the request was in flight.
     fn append_wave_batch(
-        &self,
+        self: &Arc<Self>,
         session: u64,
         station: &str,
         last_id: &str,
@@ -857,6 +877,9 @@ impl MediaService {
         let snapshot = state.clone();
         drop(state);
         self.publish(snapshot.clone());
+        // The new batch may have produced a playable next track while the
+        // current one is still playing.
+        self.maybe_prefetch_stream();
         Some(snapshot)
     }
 
@@ -897,6 +920,90 @@ impl MediaService {
         }
     }
 
+    /// Prepares the link of the next queue item in the background.
+    ///
+    /// The single slot makes the method idempotent: while one request is
+    /// running, changing the queue only updates what the worker considers
+    /// when it finishes. The worker never holds the media state lock during
+    /// the network request; it only fills the shared stream cache. A failed
+    /// preparation is not retried for the same candidate, so an offline
+    /// machine does not spin on the next track.
+    fn maybe_prefetch_stream(self: &Arc<Self>) {
+        let (source, track_id, session) = {
+            let state = self.lock();
+            let Some((source, track_id)) = next_stream_candidate(&state) else {
+                return;
+            };
+            (source, track_id, self.session.load(Ordering::Relaxed))
+        };
+        let job = StreamPrefetchJob {
+            session,
+            source,
+            track_id,
+        };
+        {
+            let mut slot = self
+                .stream_prefetch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.is_some() {
+                return;
+            }
+            *slot = Some(job.clone());
+        }
+
+        let media = self.clone();
+        let worker_job = job.clone();
+        let spawned = std::thread::Builder::new()
+            .name("media-stream-prefetch".to_string())
+            .spawn(move || {
+                let _ =
+                    media
+                        .streams
+                        .resolve_stream(&worker_job.source, &worker_job.track_id, false);
+                media.finish_stream_prefetch(worker_job);
+            });
+        if spawned.is_err() {
+            let mut slot = self
+                .stream_prefetch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.as_ref() == Some(&job) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Releases the slot and re-evaluates the candidate that is current now.
+    ///
+    /// A worker that started for an older queue keeps its result in the cache
+    /// but never touches playback state. If the queue changed while it was
+    /// running, the actual next track is prepared here instead.
+    fn finish_stream_prefetch(self: &Arc<Self>, job: StreamPrefetchJob) {
+        {
+            let mut slot = self
+                .stream_prefetch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.as_ref() == Some(&job) {
+                *slot = None;
+            }
+        }
+        // Read the state after the slot is free: a play that ran while this
+        // worker was finishing must get its own preparation.
+        let still_current = {
+            let state = self.lock();
+            next_stream_candidate(&state).is_some_and(|(source, track_id)| {
+                source == job.source
+                    && track_id == job.track_id
+                    && self.session.load(Ordering::Relaxed) == job.session
+            })
+        };
+        if !still_current {
+            self.maybe_prefetch_stream();
+        }
+    }
+
     /// Moves inside the already known queue, wrapping at the edges.
     fn move_within(
         self: &Arc<Self>,
@@ -909,14 +1016,17 @@ impl MediaService {
         let next = (start.index as i32 + delta).rem_euclid(len.max(1)) as usize;
         let track = start.queue[next].clone();
         let session = self.session.load(Ordering::Relaxed);
-        let resolved = self.streams.resolve_stream(&track.id, false);
+        let resolved = self.streams.resolve_stream(&track.source, &track.id, false);
 
         let mut state = self.lock();
         // A prefetched wave batch may have grown the queue while the URL was
         // resolved. A new session makes this step stale as well.
         if self.session.load(Ordering::Relaxed) != session
             || state.index != start.index
-            || state.queue.get(next).map(|item| item.id.as_str()) != Some(track.id.as_str())
+            || state
+                .queue
+                .get(next)
+                .is_none_or(|item| !same_recording(item, &track.source, &track.id))
         {
             return state.clone();
         }
@@ -957,6 +1067,7 @@ impl MediaService {
                 }
                 self.publish(snapshot.clone());
                 self.maybe_prefetch(&snapshot);
+                self.maybe_prefetch_stream();
                 snapshot
             }
             Err(err) => {
@@ -981,13 +1092,16 @@ impl MediaService {
         let mut track = start.queue[index].clone();
         self.apply_cached_like(&mut track);
         let session = self.session.load(Ordering::Relaxed);
-        let resolved = self.streams.resolve_stream(&track.id, false);
+        let resolved = self.streams.resolve_stream(&track.source, &track.id, false);
 
         let mut state = self.lock();
         // A prefetched wave batch may have grown the queue while the URL was
         // resolved. A replaced queue item at the same position aborts the jump.
         if self.session.load(Ordering::Relaxed) != session
-            || state.queue.get(index).map(|item| item.id.as_str()) != Some(track.id.as_str())
+            || state
+                .queue
+                .get(index)
+                .is_none_or(|item| !same_recording(item, &track.source, &track.id))
         {
             return state.clone();
         }
@@ -1024,6 +1138,7 @@ impl MediaService {
                 }
                 self.publish(snapshot.clone());
                 self.maybe_prefetch(&snapshot);
+                self.maybe_prefetch_stream();
                 snapshot
             }
             Err(err) => {
@@ -1039,7 +1154,7 @@ impl MediaService {
     }
 
     /// Replaces the queue without changing the playing track. Used by undo.
-    pub fn restore_queue(&self, queue: Vec<MediaTrack>, index: usize) -> MediaState {
+    pub fn restore_queue(self: &Arc<Self>, queue: Vec<MediaTrack>, index: usize) -> MediaState {
         let mut state = self.lock();
         if queue.is_empty() {
             return state.clone();
@@ -1050,6 +1165,7 @@ impl MediaService {
         let snapshot = state.clone();
         drop(state);
         self.publish(snapshot.clone());
+        self.maybe_prefetch_stream();
         snapshot
     }
 
@@ -1064,25 +1180,40 @@ impl MediaService {
         // A prefetched wave batch may have grown the queue meanwhile; the item
         // must still be the one the listener clicked. Keeping the current
         // queue also keeps the prefetched tail intact.
-        if state.queue.get(index).map(|track| track.id.as_str()) != Some(removed.id.as_str()) {
+        if state
+            .queue
+            .get(index)
+            .is_none_or(|track| !same_recording(track, &removed.source, &removed.id))
+        {
             return state.clone();
         }
-        let current_id = state.track.as_ref().map(|track| track.id.clone());
+        let current = state
+            .track
+            .as_ref()
+            .map(|track| (track.source.clone(), track.id.clone()));
         state.queue.remove(index);
-        let new_index = current_id
+        let new_index = current
             .as_ref()
-            .and_then(|id| state.queue.iter().position(|track| &track.id == id))
+            .and_then(|(source, id)| {
+                state
+                    .queue
+                    .iter()
+                    .position(|track| same_recording(track, source, id))
+            })
             .unwrap_or_else(|| index.min(state.queue.len().saturating_sub(1)));
-        let current_removed = current_id
-            .as_ref()
-            .map(|id| !state.queue.iter().any(|track| &track.id == id))
-            .unwrap_or(false);
+        let current_removed = current.as_ref().is_some_and(|(source, id)| {
+            !state
+                .queue
+                .iter()
+                .any(|track| same_recording(track, source, id))
+        });
         state.index = new_index;
         state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
         let snapshot = state.clone();
         drop(state);
         self.publish(snapshot.clone());
         if !current_removed {
+            self.maybe_prefetch_stream();
             return snapshot;
         }
         if snapshot.queue.is_empty() {
@@ -1093,7 +1224,7 @@ impl MediaService {
     }
 
     /// Moves a queue item without interrupting playback.
-    pub fn move_track(&self, from: usize, to: usize) -> MediaState {
+    pub fn move_track(self: &Arc<Self>, from: usize, to: usize) -> MediaState {
         let start = self.snapshot();
         if from >= start.queue.len() || to >= start.queue.len() || from == to {
             return start;
@@ -1102,16 +1233,27 @@ impl MediaService {
         let mut state = self.lock();
         // A prefetched wave batch may have grown the queue meanwhile; the
         // moved item must still be the one the listener dragged.
-        if state.queue.get(from).map(|track| track.id.as_str()) != Some(item.id.as_str()) {
+        if state
+            .queue
+            .get(from)
+            .is_none_or(|track| !same_recording(track, &item.source, &item.id))
+        {
             return state.clone();
         }
         let mut queue = state.queue.clone();
         let item = queue.remove(from);
         queue.insert(to.min(queue.len()), item);
-        let current_id = state.track.as_ref().map(|track| track.id.clone());
-        let index = current_id
+        let current = state
+            .track
             .as_ref()
-            .and_then(|id| queue.iter().position(|track| &track.id == id))
+            .map(|track| (track.source.clone(), track.id.clone()));
+        let index = current
+            .as_ref()
+            .and_then(|(source, id)| {
+                queue
+                    .iter()
+                    .position(|track| same_recording(track, source, id))
+            })
             .unwrap_or(state.index);
         state.queue = queue;
         state.index = index;
@@ -1119,6 +1261,7 @@ impl MediaService {
         let snapshot = state.clone();
         drop(state);
         self.publish(snapshot.clone());
+        self.maybe_prefetch_stream();
         snapshot
     }
 
@@ -1129,7 +1272,11 @@ impl MediaService {
             return start;
         };
         let mut state = self.lock();
-        if state.track.as_ref().map(|item| item.id.as_str()) != Some(track.id.as_str()) {
+        if state
+            .track
+            .as_ref()
+            .is_none_or(|item| !same_recording(item, &track.source, &track.id))
+        {
             return state.clone();
         }
         state.queue = vec![track];
@@ -1141,17 +1288,18 @@ impl MediaService {
         snapshot
     }
 
-    pub fn set_shuffle(&self, enabled: bool) -> MediaState {
+    pub fn set_shuffle(self: &Arc<Self>, enabled: bool) -> MediaState {
         let mut state = self.lock();
         state.shuffle = enabled;
         state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
         let snapshot = state.clone();
         drop(state);
         self.publish(snapshot.clone());
+        self.maybe_prefetch_stream();
         snapshot
     }
 
-    pub fn cycle_repeat(&self) -> MediaState {
+    pub fn cycle_repeat(self: &Arc<Self>) -> MediaState {
         let mut state = self.lock();
         let next = match state.repeat.as_str() {
             "all" => "one",
@@ -1163,6 +1311,7 @@ impl MediaService {
         let snapshot = state.clone();
         drop(state);
         self.publish(snapshot.clone());
+        self.maybe_prefetch_stream();
         snapshot
     }
 
@@ -1255,11 +1404,41 @@ fn reason_kind(reason: StepReason) -> Option<&'static str> {
     }
 }
 
+/// True when a queue item is the same recording, not merely the same provider
+/// identifier. Two sources may publish different tracks under one identifier.
+fn same_recording(item: &MediaTrack, source: &str, track_id: &str) -> bool {
+    item.source == source && item.id == track_id
+}
+
+/// Returns the source and identifier of the track that will follow the
+/// current one, unless the next choice cannot be known in advance.
+fn next_stream_candidate(state: &MediaState) -> Option<(String, String)> {
+    if !state.playing || state.repeat == "one" {
+        return None;
+    }
+    // Shuffle picks a random position, so index + 1 is not the actual next
+    // track. Radio sessions ignore the shuffle flag and always advance in
+    // queue order.
+    if state.shuffle && state.station.is_none() {
+        return None;
+    }
+    let current = state.track.as_ref()?;
+    let at_index = state.queue.get(state.index)?;
+    if !same_recording(at_index, &current.source, &current.id) {
+        return None;
+    }
+    let next = state.queue.get(state.index + 1)?;
+    if same_recording(next, &current.source, &current.id) {
+        return None;
+    }
+    Some((next.source.clone(), next.id.clone()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugin::services::stream_cache::PreparedStream;
-    use std::collections::{HashMap, VecDeque};
+    use crate::plugin::services::stream_cache::{PreparedStream, StreamCache, StreamKey};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::sync::mpsc;
     use std::sync::Condvar;
     use std::thread;
@@ -1281,9 +1460,11 @@ mod tests {
     }
 
     /// Deterministic resolver used by the refresh tests.
+    type FakeAnswers = HashMap<(String, String), VecDeque<Result<PreparedStream, ServiceError>>>;
+
     struct FakeResolver {
-        calls: Mutex<Vec<(String, bool)>>,
-        answers: Mutex<HashMap<String, VecDeque<Result<PreparedStream, ServiceError>>>>,
+        calls: Mutex<Vec<(String, String, bool)>>,
+        answers: Mutex<FakeAnswers>,
     }
 
     impl FakeResolver {
@@ -1295,10 +1476,19 @@ mod tests {
         }
 
         fn answer(&self, track_id: &str, result: Result<PreparedStream, ServiceError>) {
+            self.answer_for("yandex", track_id, result);
+        }
+
+        fn answer_for(
+            &self,
+            source: &str,
+            track_id: &str,
+            result: Result<PreparedStream, ServiceError>,
+        ) {
             self.answers
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entry(track_id.to_string())
+                .entry((source.to_string(), track_id.to_string()))
                 .or_default()
                 .push_back(result);
         }
@@ -1307,24 +1497,25 @@ mod tests {
     impl StreamResolver for FakeResolver {
         fn resolve_stream(
             &self,
+            source: &str,
             track_id: &str,
             force: bool,
         ) -> Result<PreparedStream, ServiceError> {
             self.calls
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push((track_id.to_string(), force));
+                .push((source.to_string(), track_id.to_string(), force));
             if let Some(answer) = self
                 .answers
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get_mut(track_id)
+                .get_mut(&(source.to_string(), track_id.to_string()))
                 .and_then(VecDeque::pop_front)
             {
                 return answer;
             }
             Ok(PreparedStream {
-                url: format!("https://cdn.test/{track_id}"),
+                url: format!("https://cdn.test/{source}/{track_id}"),
                 preview: false,
             })
         }
@@ -1603,7 +1794,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .as_slice(),
-            &[("a".to_string(), true)]
+            &[("yandex".to_string(), "a".to_string(), true)]
         );
     }
 
@@ -1655,6 +1846,7 @@ mod tests {
     impl StreamResolver for BlockingResolver {
         fn resolve_stream(
             &self,
+            _source: &str,
             track_id: &str,
             _force: bool,
         ) -> Result<PreparedStream, ServiceError> {
@@ -1680,6 +1872,205 @@ mod tests {
                 preview: false,
             })
         }
+    }
+
+    #[derive(Default)]
+    struct Gate {
+        open: Mutex<bool>,
+        wake: Condvar,
+        entered: Mutex<bool>,
+        entered_wake: Condvar,
+    }
+
+    impl Gate {
+        fn wait(&self) {
+            *self
+                .entered
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            self.entered_wake.notify_all();
+            let mut open = self
+                .open
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !*open {
+                open = self
+                    .wake
+                    .wait(open)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+
+        fn wait_entered(&self) {
+            let mut entered = self
+                .entered
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !*entered {
+                entered = self
+                    .entered_wake
+                    .wait(entered)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+
+        fn release(&self) {
+            *self
+                .open
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            self.wake.notify_all();
+        }
+    }
+
+    type ResolveCall = (String, String, bool);
+
+    /// Caching resolver double with gates and call counters.
+    ///
+    /// It wraps the real `StreamCache`, so a test observes both the player's
+    /// prefetch decisions and the cache's single-flight behaviour. A gate
+    /// blocks only the provider fetch, exactly like a slow network call, and
+    /// never holds the cache lock.
+    struct CachedResolver {
+        cache: StreamCache,
+        calls: Mutex<Vec<ResolveCall>>,
+        fetches: Mutex<Vec<(String, String)>>,
+        gates: Mutex<HashMap<(String, String), Arc<Gate>>>,
+        fail_once: Mutex<HashSet<(String, String)>>,
+        started: Mutex<Option<mpsc::Sender<ResolveCall>>>,
+        finished: Mutex<Option<mpsc::Sender<ResolveCall>>>,
+    }
+
+    impl CachedResolver {
+        fn new() -> Self {
+            Self {
+                cache: StreamCache::new(8, Duration::from_secs(120)),
+                calls: Mutex::new(Vec::new()),
+                fetches: Mutex::new(Vec::new()),
+                gates: Mutex::new(HashMap::new()),
+                fail_once: Mutex::new(HashSet::new()),
+                started: Mutex::new(None),
+                finished: Mutex::new(None),
+            }
+        }
+
+        fn watch(&self) -> (mpsc::Receiver<ResolveCall>, mpsc::Receiver<ResolveCall>) {
+            let (started_tx, started_rx) = mpsc::channel();
+            let (finished_tx, finished_rx) = mpsc::channel();
+            *self
+                .started
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(started_tx);
+            *self
+                .finished
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(finished_tx);
+            (started_rx, finished_rx)
+        }
+
+        fn gate(&self, source: &str, track_id: &str) -> Arc<Gate> {
+            let gate = Arc::new(Gate::default());
+            self.gates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert((source.to_string(), track_id.to_string()), gate.clone());
+            gate
+        }
+
+        fn fail_once(&self, source: &str, track_id: &str) {
+            self.fail_once
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert((source.to_string(), track_id.to_string()));
+        }
+
+        fn call_count(&self, source: &str, track_id: &str) -> usize {
+            self.calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .filter(|(item_source, item_id, _)| item_source == source && item_id == track_id)
+                .count()
+        }
+
+        fn fetch_count(&self, source: &str, track_id: &str) -> usize {
+            self.fetches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .filter(|(item_source, item_id)| item_source == source && item_id == track_id)
+                .count()
+        }
+
+        fn clear_cache(&self) {
+            self.cache.clear();
+        }
+
+        fn notify(slot: &Mutex<Option<mpsc::Sender<ResolveCall>>>, call: &ResolveCall) {
+            let guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(sender) = guard.as_ref() {
+                let _ = sender.send(call.clone());
+            }
+        }
+    }
+
+    impl StreamResolver for CachedResolver {
+        fn resolve_stream(
+            &self,
+            source: &str,
+            track_id: &str,
+            force: bool,
+        ) -> Result<PreparedStream, ServiceError> {
+            let call = (source.to_string(), track_id.to_string(), force);
+            self.calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(call.clone());
+            Self::notify(&self.started, &call);
+            let identifier = (source.to_string(), track_id.to_string());
+            let key = StreamKey::new(source, track_id);
+            let result = self.cache.resolve(&key, force, || {
+                self.fetches
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(identifier.clone());
+                let gate = self
+                    .gates
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&identifier)
+                    .cloned();
+                if let Some(gate) = gate {
+                    gate.wait();
+                }
+                if self
+                    .fail_once
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&identifier)
+                {
+                    return Err(ServiceError::new("network", "offline"));
+                }
+                Ok(PreparedStream {
+                    url: format!("https://cdn.test/{source}/{track_id}"),
+                    preview: false,
+                })
+            });
+            Self::notify(&self.finished, &call);
+            result
+        }
+    }
+
+    fn expect_call(
+        receiver: &mpsc::Receiver<ResolveCall>,
+        source: &str,
+        track_id: &str,
+        force: bool,
+    ) {
+        let call = receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("a resolver call");
+        assert_eq!(call, (source.to_string(), track_id.to_string(), force));
     }
 
     #[test]
@@ -1814,5 +2205,556 @@ mod tests {
         assert!(!state.playing);
         assert_eq!(state.stream_revision, stopped.stream_revision);
         assert_eq!(state.revision, stopped.revision);
+    }
+
+    #[test]
+    fn starting_a_track_prepares_the_next_link_in_the_background() {
+        let resolver = Arc::new(CachedResolver::new());
+        let (started, finished) = resolver.watch();
+        let media = service_with_resolver("prefetch-next", resolver.clone());
+
+        let state = media.play(
+            "module",
+            track("a"),
+            vec![track("a"), track("b")],
+            0,
+            None,
+            None,
+        );
+        expect_call(&started, "yandex", "a", false);
+        expect_call(&started, "yandex", "b", false);
+        expect_call(&finished, "yandex", "a", false);
+        expect_call(&finished, "yandex", "b", false);
+
+        let after = media.snapshot();
+        assert_eq!(after.revision, state.revision);
+        assert_eq!(after.stream_revision, state.stream_revision);
+        assert_eq!(after.index, 0);
+        assert_eq!(after.queue.len(), 2);
+        assert_eq!(after.url.as_deref(), Some("https://cdn.test/yandex/a"));
+        assert_eq!(resolver.fetch_count("yandex", "b"), 1);
+    }
+
+    #[test]
+    fn a_prepared_link_is_used_when_the_next_track_starts() {
+        let resolver = Arc::new(CachedResolver::new());
+        let (started, finished) = resolver.watch();
+        let media = service_with_resolver("prefetch-use", resolver.clone());
+
+        media.play(
+            "module",
+            track("a"),
+            vec![track("a"), track("b")],
+            0,
+            None,
+            None,
+        );
+        expect_call(&started, "yandex", "a", false);
+        expect_call(&started, "yandex", "b", false);
+        expect_call(&finished, "yandex", "a", false);
+        expect_call(&finished, "yandex", "b", false);
+
+        let next = media.step(1, StepReason::User, None);
+        assert_eq!(next.track.as_ref().map(|item| item.id.as_str()), Some("b"));
+        assert_eq!(next.url.as_deref(), Some("https://cdn.test/yandex/b"));
+        assert_eq!(resolver.fetch_count("yandex", "b"), 1);
+    }
+
+    #[test]
+    fn recently_played_tracks_are_reused_from_the_cache() {
+        let resolver = Arc::new(CachedResolver::new());
+        let (started, finished) = resolver.watch();
+        let media = service_with_resolver("prefetch-recent", resolver.clone());
+
+        media.play(
+            "module",
+            track("a"),
+            vec![track("a"), track("b"), track("c")],
+            0,
+            None,
+            None,
+        );
+        expect_call(&started, "yandex", "a", false);
+        expect_call(&started, "yandex", "b", false);
+        expect_call(&finished, "yandex", "a", false);
+        expect_call(&finished, "yandex", "b", false);
+
+        let first = media.step(1, StepReason::User, None);
+        assert_eq!(first.track.as_ref().map(|item| item.id.as_str()), Some("b"));
+        assert_eq!(resolver.fetch_count("yandex", "b"), 1);
+
+        let back = media.step(-1, StepReason::User, None);
+        assert_eq!(back.track.as_ref().map(|item| item.id.as_str()), Some("a"));
+        assert_eq!(resolver.fetch_count("yandex", "a"), 1);
+
+        let again = media.step(1, StepReason::User, None);
+        assert_eq!(again.track.as_ref().map(|item| item.id.as_str()), Some("b"));
+        assert_eq!(resolver.fetch_count("yandex", "b"), 1);
+    }
+
+    #[test]
+    fn shuffle_does_not_prefetch_a_random_track() {
+        let resolver = Arc::new(CachedResolver::new());
+        let media = service_with_resolver("prefetch-shuffle", resolver.clone());
+        media.set_shuffle(true);
+
+        media.play(
+            "module",
+            track("a"),
+            vec![track("a"), track("b")],
+            0,
+            None,
+            None,
+        );
+        assert!(media
+            .stream_prefetch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none());
+        assert_eq!(resolver.call_count("yandex", "b"), 0);
+    }
+
+    #[test]
+    fn repeat_one_does_not_prefetch_a_track_that_will_not_start() {
+        let resolver = Arc::new(CachedResolver::new());
+        let media = service_with_resolver("prefetch-repeat", resolver.clone());
+        media.cycle_repeat();
+        media.cycle_repeat();
+        assert_eq!(media.snapshot().repeat, "one");
+
+        media.play(
+            "module",
+            track("a"),
+            vec![track("a"), track("b")],
+            0,
+            None,
+            None,
+        );
+        assert!(media
+            .stream_prefetch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none());
+        assert_eq!(resolver.call_count("yandex", "b"), 0);
+
+        let same = media.step(1, StepReason::User, None);
+        assert_eq!(same.track.as_ref().map(|item| item.id.as_str()), Some("a"));
+        assert_eq!(same.index, 0);
+        assert_eq!(resolver.call_count("yandex", "b"), 0);
+    }
+
+    #[test]
+    fn a_queue_change_moves_the_prefetch_to_the_new_next_track() {
+        let resolver = Arc::new(CachedResolver::new());
+        let gate = resolver.gate("yandex", "b");
+        let (started, finished) = resolver.watch();
+        let media = service_with_resolver("prefetch-move", resolver.clone());
+
+        media.play(
+            "module",
+            track("a"),
+            vec![track("a"), track("b"), track("c")],
+            0,
+            None,
+            None,
+        );
+        expect_call(&started, "yandex", "a", false);
+        expect_call(&started, "yandex", "b", false);
+        expect_call(&finished, "yandex", "a", false);
+
+        let moved = media.move_track(2, 1);
+        let ids: Vec<&str> = moved.queue.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, ["a", "c", "b"]);
+        assert_eq!(moved.index, 0);
+        assert_eq!(resolver.call_count("yandex", "b"), 1);
+
+        gate.release();
+        expect_call(&finished, "yandex", "b", false);
+        expect_call(&started, "yandex", "c", false);
+        expect_call(&finished, "yandex", "c", false);
+
+        let state = media.snapshot();
+        let ids: Vec<&str> = state.queue.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, ["a", "c", "b"]);
+        assert_eq!(state.index, 0);
+        assert_eq!(state.url.as_deref(), Some("https://cdn.test/yandex/a"));
+        assert_eq!(resolver.fetch_count("yandex", "c"), 1);
+    }
+
+    #[test]
+    fn removing_the_next_track_prepares_the_new_one() {
+        let resolver = Arc::new(CachedResolver::new());
+        let gate = resolver.gate("yandex", "b");
+        let (started, finished) = resolver.watch();
+        let media = service_with_resolver("prefetch-remove", resolver.clone());
+
+        media.play(
+            "module",
+            track("a"),
+            vec![track("a"), track("b"), track("c")],
+            0,
+            None,
+            None,
+        );
+        expect_call(&started, "yandex", "a", false);
+        expect_call(&started, "yandex", "b", false);
+        expect_call(&finished, "yandex", "a", false);
+
+        let removed = media.remove_at(1);
+        let ids: Vec<&str> = removed.queue.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, ["a", "c"]);
+        assert_eq!(removed.index, 0);
+        assert_eq!(
+            removed.track.as_ref().map(|item| item.id.as_str()),
+            Some("a")
+        );
+
+        gate.release();
+        expect_call(&finished, "yandex", "b", false);
+        expect_call(&started, "yandex", "c", false);
+        expect_call(&finished, "yandex", "c", false);
+
+        let state = media.snapshot();
+        let ids: Vec<&str> = state.queue.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, ["a", "c"]);
+        assert_eq!(state.url.as_deref(), Some("https://cdn.test/yandex/a"));
+        assert_eq!(resolver.fetch_count("yandex", "c"), 1);
+    }
+
+    #[test]
+    fn a_late_prefetch_never_overwrites_a_newer_jump() {
+        let resolver = Arc::new(CachedResolver::new());
+        let gate = resolver.gate("yandex", "b");
+        let (started, finished) = resolver.watch();
+        let media = service_with_resolver("prefetch-jump", resolver.clone());
+
+        media.play(
+            "module",
+            track("a"),
+            vec![track("a"), track("b"), track("c"), track("d")],
+            0,
+            None,
+            None,
+        );
+        expect_call(&started, "yandex", "a", false);
+        expect_call(&started, "yandex", "b", false);
+        expect_call(&finished, "yandex", "a", false);
+
+        let jumped = media.jump(2);
+        assert_eq!(
+            jumped.track.as_ref().map(|item| item.id.as_str()),
+            Some("c")
+        );
+        assert_eq!(jumped.url.as_deref(), Some("https://cdn.test/yandex/c"));
+        assert_eq!(jumped.index, 2);
+        expect_call(&started, "yandex", "c", false);
+        expect_call(&finished, "yandex", "c", false);
+
+        gate.release();
+        expect_call(&finished, "yandex", "b", false);
+        expect_call(&started, "yandex", "d", false);
+        expect_call(&finished, "yandex", "d", false);
+
+        let state = media.snapshot();
+        assert_eq!(state.track.as_ref().map(|item| item.id.as_str()), Some("c"));
+        assert_eq!(state.url.as_deref(), Some("https://cdn.test/yandex/c"));
+        assert_eq!(state.revision, jumped.revision);
+        assert_eq!(state.stream_revision, jumped.stream_revision);
+        assert_eq!(resolver.fetch_count("yandex", "d"), 1);
+    }
+
+    #[test]
+    fn a_new_play_replaces_a_prefetch_from_the_previous_session() {
+        let resolver = Arc::new(CachedResolver::new());
+        let gate = resolver.gate("yandex", "b");
+        let (started, finished) = resolver.watch();
+        let media = service_with_resolver("prefetch-session", resolver.clone());
+
+        media.play(
+            "module",
+            track("a"),
+            vec![track("a"), track("b")],
+            0,
+            None,
+            None,
+        );
+        expect_call(&started, "yandex", "a", false);
+        expect_call(&started, "yandex", "b", false);
+        expect_call(&finished, "yandex", "a", false);
+
+        let newer = media.play(
+            "module",
+            track("c"),
+            vec![track("c"), track("d")],
+            0,
+            None,
+            None,
+        );
+        assert_eq!(newer.track.as_ref().map(|item| item.id.as_str()), Some("c"));
+        expect_call(&started, "yandex", "c", false);
+        expect_call(&finished, "yandex", "c", false);
+
+        gate.release();
+        expect_call(&finished, "yandex", "b", false);
+        expect_call(&started, "yandex", "d", false);
+        expect_call(&finished, "yandex", "d", false);
+
+        let state = media.snapshot();
+        assert_eq!(state.track.as_ref().map(|item| item.id.as_str()), Some("c"));
+        assert_eq!(state.url.as_deref(), Some("https://cdn.test/yandex/c"));
+        let ids: Vec<&str> = state.queue.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, ["c", "d"]);
+        assert_eq!(resolver.fetch_count("yandex", "b"), 1);
+        assert_eq!(resolver.fetch_count("yandex", "d"), 1);
+    }
+
+    #[test]
+    fn stop_discards_a_prefetch_from_the_stopped_session() {
+        let resolver = Arc::new(CachedResolver::new());
+        let gate = resolver.gate("yandex", "b");
+        let (started, finished) = resolver.watch();
+        let media = service_with_resolver("prefetch-stop", resolver.clone());
+
+        media.play(
+            "module",
+            track("a"),
+            vec![track("a"), track("b")],
+            0,
+            None,
+            None,
+        );
+        expect_call(&started, "yandex", "a", false);
+        expect_call(&started, "yandex", "b", false);
+        expect_call(&finished, "yandex", "a", false);
+
+        let stopped = media.stop();
+        gate.release();
+        expect_call(&finished, "yandex", "b", false);
+
+        let state = media.snapshot();
+        assert!(state.track.is_none());
+        assert!(state.url.is_none());
+        assert!(!state.playing);
+        assert_eq!(state.revision, stopped.revision);
+        assert_eq!(resolver.call_count("yandex", "b"), 1);
+    }
+
+    #[test]
+    fn a_cleared_cache_is_not_repopulated_by_a_late_prefetch() {
+        let resolver = Arc::new(CachedResolver::new());
+        let gate = resolver.gate("yandex", "b");
+        let (started, finished) = resolver.watch();
+        let media = service_with_resolver("prefetch-logout", resolver.clone());
+
+        media.play(
+            "module",
+            track("a"),
+            vec![track("a"), track("b")],
+            0,
+            None,
+            None,
+        );
+        expect_call(&started, "yandex", "a", false);
+        expect_call(&started, "yandex", "b", false);
+        expect_call(&finished, "yandex", "a", false);
+
+        // Wait until the provider call is actually blocked, not merely until
+        // the resolver method was entered. Otherwise `clear` could run before
+        // the flight exists and the test would not reproduce a logout during
+        // an in-flight request.
+        gate.wait_entered();
+        resolver.clear_cache();
+        gate.release();
+        expect_call(&finished, "yandex", "b", false);
+
+        let next = media.step(1, StepReason::User, None);
+        assert_eq!(next.track.as_ref().map(|item| item.id.as_str()), Some("b"));
+        assert_eq!(next.url.as_deref(), Some("https://cdn.test/yandex/b"));
+        assert_eq!(resolver.fetch_count("yandex", "b"), 2);
+    }
+
+    #[test]
+    fn a_failed_prefetch_is_not_retried_until_the_track_is_requested() {
+        let resolver = Arc::new(CachedResolver::new());
+        resolver.fail_once("yandex", "b");
+        let (started, finished) = resolver.watch();
+        let media = service_with_resolver("prefetch-error", resolver.clone());
+
+        media.play(
+            "module",
+            track("a"),
+            vec![track("a"), track("b")],
+            0,
+            None,
+            None,
+        );
+        expect_call(&started, "yandex", "a", false);
+        expect_call(&started, "yandex", "b", false);
+        expect_call(&finished, "yandex", "a", false);
+        expect_call(&finished, "yandex", "b", false);
+
+        let unchanged = media.snapshot();
+        assert_eq!(
+            unchanged.track.as_ref().map(|item| item.id.as_str()),
+            Some("a")
+        );
+        assert!(unchanged.playing);
+        assert!(unchanged.error.is_none());
+        assert_eq!(resolver.fetch_count("yandex", "b"), 1);
+
+        let next = media.step(1, StepReason::User, None);
+        assert_eq!(next.track.as_ref().map(|item| item.id.as_str()), Some("b"));
+        assert_eq!(next.url.as_deref(), Some("https://cdn.test/yandex/b"));
+        assert_eq!(resolver.fetch_count("yandex", "b"), 2);
+    }
+
+    #[test]
+    fn a_prefetch_does_not_block_play_or_the_state_lock() {
+        let resolver = Arc::new(CachedResolver::new());
+        let gate = resolver.gate("yandex", "b");
+        let (started, _finished) = resolver.watch();
+        let media = service_with_resolver("prefetch-blocking", resolver);
+
+        let (played, played_rx) = mpsc::channel();
+        let playing = media.clone();
+        let worker = thread::spawn(move || {
+            let state = playing.play(
+                "module",
+                track("a"),
+                vec![track("a"), track("b")],
+                0,
+                None,
+                None,
+            );
+            let _ = played.send(state);
+        });
+        expect_call(&started, "yandex", "a", false);
+        expect_call(&started, "yandex", "b", false);
+
+        let received = played_rx.recv_timeout(Duration::from_secs(2));
+        let snapshot = received.is_ok().then(|| media.snapshot());
+        gate.release();
+
+        let state = received.expect("play returned while the prefetch was blocked");
+        let snapshot = snapshot.expect("the state lock is free during a prefetch");
+        assert_eq!(state.track.as_ref().map(|item| item.id.as_str()), Some("a"));
+        assert_eq!(
+            snapshot.track.as_ref().map(|item| item.id.as_str()),
+            Some("a")
+        );
+        worker.join().expect("play thread");
+    }
+
+    #[test]
+    fn a_prefetch_uses_the_source_of_the_next_track() {
+        let resolver = Arc::new(CachedResolver::new());
+        let (started, finished) = resolver.watch();
+        let media = service_with_resolver("prefetch-source", resolver.clone());
+        let mut local = track("same");
+        local.source = "local".to_string();
+
+        media.play(
+            "module",
+            track("same"),
+            vec![track("same"), local],
+            0,
+            None,
+            None,
+        );
+        expect_call(&started, "yandex", "same", false);
+        expect_call(&started, "local", "same", false);
+        expect_call(&finished, "yandex", "same", false);
+        expect_call(&finished, "local", "same", false);
+
+        let next = media.step(1, StepReason::User, None);
+        assert_eq!(
+            next.track.as_ref().map(|item| item.source.as_str()),
+            Some("local")
+        );
+        assert_eq!(next.url.as_deref(), Some("https://cdn.test/local/same"));
+        assert_eq!(resolver.fetch_count("yandex", "same"), 1);
+        assert_eq!(resolver.fetch_count("local", "same"), 1);
+    }
+
+    #[test]
+    fn a_link_is_not_applied_to_the_same_id_from_another_source() {
+        let resolver = Arc::new(CachedResolver::new());
+        let gate = resolver.gate("yandex", "x");
+        let (started, finished) = resolver.watch();
+        let media = service_with_resolver("prefetch-source-guard", resolver.clone());
+
+        // Shuffle keeps the play from preparing "x" in the background, so the
+        // only request for "x" is the jump that is blocked below.
+        media.set_shuffle(true);
+        media.play(
+            "module",
+            track("a"),
+            vec![track("a"), track("x")],
+            0,
+            None,
+            None,
+        );
+        expect_call(&started, "yandex", "a", false);
+        expect_call(&finished, "yandex", "a", false);
+
+        let jumping = media.clone();
+        let jump = thread::spawn(move || jumping.jump(1));
+        expect_call(&started, "yandex", "x", false);
+        gate.wait_entered();
+
+        let mut local = track("x");
+        local.source = "local".to_string();
+        media.restore_queue(vec![track("a"), local], 0);
+
+        gate.release();
+        expect_call(&finished, "yandex", "x", false);
+        let state = jump.join().expect("jump thread");
+
+        assert_eq!(state.track.as_ref().map(|item| item.id.as_str()), Some("a"));
+        assert_eq!(state.index, 0);
+        assert_eq!(state.url.as_deref(), Some("https://cdn.test/yandex/a"));
+        assert_eq!(resolver.fetch_count("yandex", "x"), 1);
+        assert_eq!(resolver.fetch_count("local", "x"), 0);
+    }
+
+    #[test]
+    fn a_duplicate_of_the_current_track_is_not_prefetched_again() {
+        let resolver = Arc::new(CachedResolver::new());
+        let (started, finished) = resolver.watch();
+        let media = service_with_resolver("prefetch-duplicate", resolver.clone());
+
+        media.play(
+            "module",
+            track("a"),
+            vec![track("a"), track("a"), track("b")],
+            0,
+            None,
+            None,
+        );
+        expect_call(&started, "yandex", "a", false);
+        expect_call(&finished, "yandex", "a", false);
+        assert!(media
+            .stream_prefetch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none());
+        assert_eq!(resolver.call_count("yandex", "b"), 0);
+
+        let second = media.step(1, StepReason::User, None);
+        assert_eq!(second.index, 1);
+        assert_eq!(
+            second.track.as_ref().map(|item| item.id.as_str()),
+            Some("a")
+        );
+        expect_call(&started, "yandex", "a", false);
+        expect_call(&finished, "yandex", "a", false);
+        expect_call(&started, "yandex", "b", false);
+        expect_call(&finished, "yandex", "b", false);
+
+        let third = media.step(1, StepReason::User, None);
+        assert_eq!(third.index, 2);
+        assert_eq!(third.track.as_ref().map(|item| item.id.as_str()), Some("b"));
+        assert_eq!(resolver.fetch_count("yandex", "a"), 1);
+        assert_eq!(resolver.fetch_count("yandex", "b"), 1);
     }
 }
