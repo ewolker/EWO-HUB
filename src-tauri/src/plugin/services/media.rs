@@ -25,14 +25,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::core::events::{EventBus, HubEvent};
-use crate::plugin::services::music::MusicService;
+use crate::plugin::services::cursor::{self, PageStore};
+use crate::plugin::services::music::{MusicService, ServiceError};
+
+/// Source used by tracks that were created before the field existed.
+pub fn default_source() -> String {
+    "yandex".to_string()
+}
 
 /// Track metadata copied from a module into the shared player.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaTrack {
     #[serde(default)]
     pub id: String,
+    /// Where the track came from. The field is additive: old queues and
+    /// history files without it are read as `"yandex"`, and the source
+    /// registry itself is a later phase.
+    #[serde(default = "default_source")]
+    pub source: String,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -56,6 +67,24 @@ pub struct MediaTrack {
     /// the interface receives the protocol marker.
     #[serde(default, skip_serializing)]
     pub batch_id: Option<String>,
+}
+
+impl Default for MediaTrack {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            source: default_source(),
+            title: String::new(),
+            artists: Vec::new(),
+            artist_ids: Vec::new(),
+            album: None,
+            album_id: None,
+            cover_url: None,
+            duration_ms: None,
+            liked: false,
+            batch_id: None,
+        }
+    }
 }
 
 /// One track start kept by the shared player for the listening history.
@@ -149,6 +178,8 @@ pub struct MediaService {
     session: AtomicU64,
     /// The one background batch request that may be in flight.
     prefetch: Mutex<Option<PrefetchJob>>,
+    /// Short-lived ordered snapshots for the paginated history view.
+    history_pages: PageStore<HistoryEntry>,
 }
 
 impl MediaService {
@@ -167,6 +198,7 @@ impl MediaService {
             liked_cache: Mutex::new(None),
             session: AtomicU64::new(0),
             prefetch: Mutex::new(None),
+            history_pages: PageStore::new(),
         }
     }
 
@@ -308,6 +340,45 @@ impl MediaService {
             .take(200)
             .cloned()
             .collect()
+    }
+
+    /// One page of the listening history of a module, newest first.
+    ///
+    /// The first request snapshots the owner's entries so a track that starts
+    /// while the user scrolls cannot shift the next page. The snapshot holds
+    /// at most 300 entries, the same bound as the persisted history.
+    pub fn history_page(&self, module_id: &str, args: &Value) -> Result<Value, ServiceError> {
+        let limit = cursor::limit_from_args(args, cursor::DEFAULT_PAGE_LIMIT)
+            .map_err(|message| ServiceError::new("input", message))?;
+        let cursor = cursor::cursor_from_args(args)
+            .map_err(|message| ServiceError::new("input", message))?;
+        let page = match cursor {
+            Some(cursor) => self
+                .history_pages
+                .next(module_id, "history", cursor, limit)
+                .map_err(|error| ServiceError::new("input", error.message()))?,
+            None => {
+                let entries: Vec<HistoryEntry> = {
+                    let history = self
+                        .history
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    history
+                        .iter()
+                        .filter(|entry| entry.owner == module_id)
+                        .take(300)
+                        .cloned()
+                        .collect()
+                };
+                self.history_pages
+                    .first(module_id, "history", entries, limit)
+            }
+        };
+        Ok(json!({
+            "items": page.items,
+            "nextCursor": page.next_cursor,
+            "total": page.total,
+        }))
     }
 
     /// Appends a started track to the history and persists it.
@@ -1125,6 +1196,140 @@ mod tests {
         state.index = 0;
         state.track = state.queue.first().cloned();
         state.batch_id = Some("batch-1".to_string());
+    }
+
+    #[test]
+    fn old_tracks_without_a_source_are_read_as_yandex() {
+        let old = json!({
+            "id": "1",
+            "title": "Hysteria",
+            "artists": ["Muse"],
+            "artistIds": ["10"],
+        });
+        let track: MediaTrack = serde_json::from_value(old).expect("old track");
+        assert_eq!(track.source, "yandex");
+
+        let restored = serde_json::to_value(&track).expect("serialize");
+        assert_eq!(
+            restored.get("source").and_then(Value::as_str),
+            Some("yandex")
+        );
+    }
+
+    #[test]
+    fn a_source_survives_a_round_trip() {
+        let new = json!({
+            "id": "2",
+            "source": "local",
+            "title": "Demo",
+            "artists": [],
+            "artistIds": [],
+        });
+        let track: MediaTrack = serde_json::from_value(new).expect("new track");
+        assert_eq!(track.source, "local");
+        let restored = serde_json::to_value(&track).expect("serialize");
+        assert_eq!(
+            restored.get("source").and_then(Value::as_str),
+            Some("local")
+        );
+
+        let default = MediaTrack::default();
+        assert_eq!(default.source, "yandex");
+    }
+
+    #[test]
+    fn old_history_entries_without_a_source_are_read() {
+        let old = json!([{
+            "playedAt": 1_700_000_000_000_i64,
+            "track": {
+                "id": "1",
+                "title": "Hysteria",
+                "artists": ["Muse"],
+                "artistIds": ["10"]
+            },
+            "owner": "yandex.music"
+        }]);
+        let entries: Vec<HistoryEntry> = serde_json::from_value(old).expect("old history");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].track.source, "yandex");
+    }
+
+    #[test]
+    fn history_pages_keep_order_and_have_no_duplicates() {
+        let media = service("history-pages");
+        for id in ["a", "b", "c"] {
+            media.record_history(&track(id), None, "module");
+        }
+
+        let first = media
+            .history_page("module", &json!({ "limit": 2 }))
+            .expect("first page");
+        let ids: Vec<&str> = first
+            .get("items")
+            .and_then(Value::as_array)
+            .expect("items")
+            .iter()
+            .filter_map(|entry| entry.pointer("/track/id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids, ["c", "b"]);
+        assert_eq!(first.get("total").and_then(Value::as_u64), Some(3));
+        let cursor = first
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .expect("next cursor")
+            .to_string();
+
+        let second = media
+            .history_page("module", &json!({ "cursor": cursor, "limit": 2 }))
+            .expect("second page");
+        let ids: Vec<&str> = second
+            .get("items")
+            .and_then(Value::as_array)
+            .expect("items")
+            .iter()
+            .filter_map(|entry| entry.pointer("/track/id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids, ["a"]);
+        assert!(second.get("nextCursor").is_none_or(Value::is_null));
+    }
+
+    #[test]
+    fn an_empty_history_has_no_cursor() {
+        let media = service("history-empty");
+        let page = media
+            .history_page("module", &json!({}))
+            .expect("empty page");
+        assert!(page
+            .get("items")
+            .and_then(Value::as_array)
+            .unwrap()
+            .is_empty());
+        assert_eq!(page.get("total").and_then(Value::as_u64), Some(0));
+        assert!(page.get("nextCursor").is_none_or(Value::is_null));
+    }
+
+    #[test]
+    fn history_pages_reject_invalid_limits_and_cursors() {
+        let media = service("history-invalid");
+        let error = media
+            .history_page("module", &json!({ "limit": 101 }))
+            .expect_err("limit is out of range");
+        assert_eq!(error.code, "input");
+
+        media.record_history(&track("a"), None, "module");
+        media.record_history(&track("b"), None, "module");
+        let page = media
+            .history_page("module", &json!({ "limit": 1 }))
+            .expect("first page");
+        let cursor = page
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .expect("next cursor");
+        let tampered = format!("{cursor}0");
+        let error = media
+            .history_page("module", &json!({ "cursor": tampered, "limit": 1 }))
+            .expect_err("tampered cursor");
+        assert_eq!(error.code, "input");
     }
 
     #[test]

@@ -71,6 +71,11 @@ fn default_wallpaper_dim() -> f64 {
     0.35
 }
 
+/// Feature flags are enabled unless the user turned them off.
+fn default_true() -> bool {
+    true
+}
+
 /// Additive shell layout preferences. Old configs are missing the whole object
 /// and receive these defaults on load.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +141,12 @@ pub struct Settings {
     pub log_level: String,
     pub max_log_entries: usize,
     pub show_internal_logs: bool,
+    /// Public lyrics providers. Both are on by default; disabling one only
+    /// skips it, it does not grant any additional rights to the others.
+    #[serde(default = "default_true")]
+    pub lyrics_genius: bool,
+    #[serde(default = "default_true")]
+    pub lyrics_ovh: bool,
     #[serde(default)]
     pub ui: UiSettings,
 }
@@ -155,6 +166,8 @@ impl Default for Settings {
             log_level: "info".to_string(),
             max_log_entries: 512,
             show_internal_logs: false,
+            lyrics_genius: true,
+            lyrics_ovh: true,
             ui: UiSettings::default(),
         }
     }
@@ -310,6 +323,27 @@ mod tests {
         assert_eq!(settings.ui.sidebar_width, 327);
         assert_eq!(settings.ui.dock_width, 381);
         assert_eq!(settings.custom_accent, "#f5b942");
+        assert!(settings.lyrics_genius);
+        assert!(settings.lyrics_ovh);
+    }
+
+    #[test]
+    fn lyrics_provider_flags_are_explicit_and_round_trip() {
+        let settings: Settings = serde_json::from_str(r#"{"lyricsGenius":false,"lyricsOvh":true}"#)
+            .expect("flags are read from an old config");
+        assert!(!settings.lyrics_genius);
+        assert!(settings.lyrics_ovh);
+        let value = serde_json::to_value(&settings).expect("serialize");
+        assert_eq!(
+            value
+                .get("lyricsGenius")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            value.get("lyricsOvh").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
     }
 
     #[test]
@@ -324,6 +358,8 @@ mod tests {
         )
         .expect("old config is still valid");
         assert_eq!(settings.custom_accent, "#f5b942");
+        assert!(settings.lyrics_genius);
+        assert!(settings.lyrics_ovh);
         assert!(settings.base_color.is_none());
         assert_eq!(settings.ui.wallpaper, "");
         assert!((settings.ui.wallpaper_opacity - 0.18).abs() < f64::EPSILON);

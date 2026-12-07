@@ -43,6 +43,9 @@ export interface Settings {
   logLevel: string;
   maxLogEntries: number;
   showInternalLogs: boolean;
+  /** Public provider flags; both default to `true`. */
+  lyricsGenius: boolean;
+  lyricsOvh: boolean;
   ui?: UiSettings;
 }
 
@@ -105,6 +108,18 @@ export interface ModuleView {
   ui: UiNode | null;
 }
 
+export interface ProviderStat {
+  provider: string;
+  calls: number;
+  successes: number;
+  empty: number;
+  errors: number;
+  rateLimited: number;
+  unavailable: number;
+  totalMs: number;
+  lastMs: number;
+}
+
 export interface Diagnostics {
   appVersion: string;
   coreApiVersion: string;
@@ -118,6 +133,7 @@ export interface Diagnostics {
   wasmInstances: number;
   pluginCalls: number;
   eventSubscribers: number;
+  lyricsProviders: ProviderStat[];
 }
 
 export interface SystemMetrics {
@@ -167,6 +183,8 @@ export interface CoreEvent {
 
 export interface MediaTrack {
   id: string;
+  /** Record source; old queues and history files are read as `yandex`. */
+  source?: string;
   title: string;
   artists: string[];
   /** Identifiers of the artists in the same order as their names. */

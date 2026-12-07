@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 
 import { NumberField, Select, Slider, Toggle } from "../components/controls";
@@ -409,6 +409,32 @@ export function SettingsPage() {
           </div>
         </Panel>
 
+        <Panel title={t("settings.lyricsProviders")}>
+          <div className="srow">
+            <span className="srow-label faint mono-sm">{t("settings.lyricsGenius")}</span>
+            <div className="srow-ctl">
+              <Toggle
+                checked={draft.lyricsGenius}
+                label={t("settings.lyricsGenius")}
+                onChange={(value) => update({ lyricsGenius: value })}
+              />
+            </div>
+          </div>
+          <div className="srow">
+            <span className="srow-label faint mono-sm">{t("settings.lyricsOvh")}</span>
+            <div className="srow-ctl">
+              <Toggle
+                checked={draft.lyricsOvh}
+                label={t("settings.lyricsOvh")}
+                onChange={(value) => update({ lyricsOvh: value })}
+              />
+            </div>
+          </div>
+          <div className="srow">
+            <span className="srow-label faint mono-sm">{t("settings.lyricsLegal")}</span>
+          </div>
+        </Panel>
+
         <Panel title={t("settings.behaviour")}>
           <div className="srow">
             <span className="srow-label faint mono-sm">{t("settings.startupPage")}</span>
@@ -454,6 +480,22 @@ export function SettingsPage() {
             <dd>{diagnostics?.pluginCalls ?? 0}</dd>
             <dt>{t("settings.eventSubscribers")}</dt>
             <dd>{diagnostics?.eventSubscribers ?? 0}</dd>
+            {(diagnostics?.lyricsProviders ?? [])
+              .filter((provider) => provider.calls > 0)
+              .map((provider) => (
+              <Fragment key={provider.provider}>
+                <dt className="faint">{provider.provider}</dt>
+                <dd>
+                  {t("settings.providerSummary", {
+                    calls: provider.calls,
+                    ok: provider.successes,
+                    err: provider.errors + provider.unavailable,
+                    rate: provider.rateLimited,
+                    ms: provider.calls > 0 ? Math.round(provider.totalMs / provider.calls) : 0,
+                  })}
+                </dd>
+              </Fragment>
+            ))}
           </dl>
         </Panel>
 

@@ -77,8 +77,9 @@ impl AppContext {
 
         // The music credential lives outside the module sandbox and is bound
         // to the Windows user profile through DPAPI.
-        let music = Arc::new(MusicService::new(
+        let music = Arc::new(MusicService::with_config(
             data_dir.join("secrets").join("yandex-music.bin"),
+            config.clone(),
         )?);
         let media = Arc::new(MediaService::new(
             events.clone(),

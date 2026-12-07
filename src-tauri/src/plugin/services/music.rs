@@ -12,8 +12,9 @@
 //! The resulting user token is encrypted with Windows DPAPI and written to the
 //! application data directory; it is never logged.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -22,9 +23,12 @@ use reqwest::blocking::{Client, Response};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::Sha256;
 
+use super::cursor::{self, hmac_sha256, PageStore};
 use super::genius;
+use super::provider_meters::{ProviderMeters, ProviderOutcome};
+use crate::core::config::ConfigStore;
+use crate::core::diagnostics::ProviderStat;
 use crate::core::error::AppResult;
 use crate::plugin::services::secure_store;
 
@@ -94,7 +98,7 @@ pub struct ServiceError {
 }
 
 impl ServiceError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -147,6 +151,9 @@ struct PendingAuth {
 #[serde(rename_all = "camelCase")]
 pub struct MusicTrack {
     pub id: String,
+    /// Source of the record. The Yandex service is the only source in this
+    /// phase, but the field is part of the contract.
+    pub source: String,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -214,10 +221,27 @@ pub struct MusicService {
     client: Client,
     token_path: PathBuf,
     pending: Mutex<Option<PendingAuth>>,
+    /// Short-lived ordered snapshots of the liked identifiers. The host keeps
+    /// them so a changing account cannot reorder or duplicate a page session.
+    liked_pages: PageStore<String>,
+    /// Optional live configuration of the public lyrics providers.
+    config: Option<Arc<ConfigStore>>,
+    /// Local counters of provider calls; they never leave the application.
+    meters: ProviderMeters,
 }
 
 impl MusicService {
     pub fn new(token_path: PathBuf) -> AppResult<Self> {
+        Self::build(token_path, None)
+    }
+
+    /// Creates the service with live feature flags. Tests keep using `new`,
+    /// where both public providers stay enabled as before.
+    pub fn with_config(token_path: PathBuf, config: Arc<ConfigStore>) -> AppResult<Self> {
+        Self::build(token_path, Some(config))
+    }
+
+    fn build(token_path: PathBuf, config: Option<Arc<ConfigStore>>) -> AppResult<Self> {
         let client = Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .user_agent("EWO-HUB/0.1 (Yandex Music module)")
@@ -227,7 +251,45 @@ impl MusicService {
             client,
             token_path,
             pending: Mutex::new(None),
+            liked_pages: PageStore::new(),
+            config,
+            meters: ProviderMeters::new(),
         })
+    }
+
+    /// Reads a live feature flag. Without a configuration store the previous
+    /// behaviour is kept, so unit tests and ABI fixtures stay unchanged.
+    fn provider_enabled(&self, pick: impl Fn(&crate::core::config::Settings) -> bool) -> bool {
+        self.config
+            .as_ref()
+            .map(|config| pick(&config.snapshot().settings))
+            .unwrap_or(true)
+    }
+
+    fn lyrics_ovh_enabled(&self) -> bool {
+        self.provider_enabled(|settings| settings.lyrics_ovh)
+    }
+
+    fn genius_enabled(&self) -> bool {
+        self.provider_enabled(|settings| settings.lyrics_genius)
+    }
+
+    /// Public text providers in the order they are tried. Yandex is not here:
+    /// it is keyed by the track id and always goes first in `lyrics`.
+    fn public_lyrics_order(&self) -> Vec<&'static str> {
+        let mut order = Vec::new();
+        if self.lyrics_ovh_enabled() {
+            order.push("lyricsovh");
+        }
+        if self.genius_enabled() {
+            order.push("genius");
+        }
+        order
+    }
+
+    /// Snapshot of the local provider counters for the diagnostics page.
+    pub fn provider_stats(&self) -> Vec<ProviderStat> {
+        self.meters.snapshot()
     }
 
     /// Executes one operation requested by a module.
@@ -241,6 +303,7 @@ impl MusicService {
             "album" => self.album(args),
             "artist" => self.artist(args),
             "liked" => self.liked(),
+            "likedPage" => self.liked_page(args),
             "likedIds" => self.liked_ids().map(|ids| json!({ "ids": ids })),
             "tracks" => self.tracks_op(args),
             "playlists" => self.playlists(),
@@ -783,6 +846,40 @@ impl MusicService {
         Ok(json!({ "uid": uid, "tracks": tracks, "ids": ids }))
     }
 
+    /// Returns one page of liked tracks in a stable order.
+    ///
+    /// The first request takes a snapshot of the identifier list and hydrates
+    /// only the requested page; later requests reuse the snapshot. `total` is
+    /// the number of identifiers in the snapshot, not the number of hydrated
+    /// tracks: an unavailable track still occupies its place in the library.
+    fn liked_page(&self, args: &Value) -> Result<Value, ServiceError> {
+        let limit = cursor::limit_from_args(args, cursor::DEFAULT_PAGE_LIMIT)
+            .map_err(|message| ServiceError::new("input", message))?;
+        let cursor = cursor::cursor_from_args(args)
+            .map_err(|message| ServiceError::new("input", message))?;
+        let page = match cursor {
+            Some(cursor) => self
+                .liked_pages
+                .next("account", "liked", cursor, limit)
+                .map_err(|error| ServiceError::new("input", error.message()))?,
+            None => {
+                let uid = self.current_uid()?;
+                let ids = unique_ids(self.liked_short_ids(&uid)?);
+                self.liked_pages.first("account", "liked", ids, limit)
+            }
+        };
+        let tracks = if page.items.is_empty() {
+            Vec::new()
+        } else {
+            order_tracks(&page.items, self.tracks_by_ids(&page.items)?)
+        };
+        Ok(json!({
+            "items": tracks,
+            "nextCursor": page.next_cursor,
+            "total": page.total,
+        }))
+    }
+
     /// Returns every liked track identifier, newest first.
     ///
     /// The shared player needs the whole set to keep the like button of the
@@ -986,11 +1083,23 @@ impl MusicService {
             return Ok(lyrics_result(&track_id, "", String::new(), None));
         }
 
-        if let Ok(Some(text)) = self.lyrics_ovh(&title, &artist) {
-            return Ok(lyrics_result(&track_id, "lyricsovh", text, None));
-        }
-        if let Ok(Some(text)) = self.genius_lyrics(&title, &artist, album.as_deref(), duration_ms) {
-            return Ok(lyrics_result(&track_id, "genius", text, None));
+        for provider in self.public_lyrics_order() {
+            let found = match provider {
+                "lyricsovh" => self
+                    .lyrics_ovh(&title, &artist)
+                    .ok()
+                    .flatten()
+                    .map(|text| ("lyricsovh", text)),
+                "genius" => self
+                    .genius_lyrics(&title, &artist, album.as_deref(), duration_ms)
+                    .ok()
+                    .flatten()
+                    .map(|text| ("genius", text)),
+                _ => None,
+            };
+            if let Some((source, text)) = found {
+                return Ok(lyrics_result(&track_id, source, text, None));
+            }
         }
 
         // Source failures are not user-facing: the interface shows its normal
@@ -1148,6 +1257,7 @@ impl MusicService {
         album: Option<&str>,
         duration: Option<i64>,
     ) -> Option<(String, Option<f64>)> {
+        let mut probe = self.meters.start("betterlyrics");
         let mut params = vec![("s", title.to_string()), ("a", artist.to_string())];
         if let Some(album) = album {
             params.push(("al", album.to_string()));
@@ -1155,24 +1265,53 @@ impl MusicService {
         if let Some(duration) = duration {
             params.push(("d", duration.to_string()));
         }
-        let response = self
+        let response = match self
             .client
             .get(format!("{BETTER_LYRICS_BASE}{path}"))
             .query(&params)
             .header("User-Agent", LYRICS_USER_AGENT)
             .send()
-            .ok()?;
-        if !response.status().is_success() {
+        {
+            Ok(response) => response,
+            Err(_) => {
+                probe.finish(ProviderOutcome::Unavailable);
+                return None;
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            probe.finish(if status == StatusCode::TOO_MANY_REQUESTS {
+                ProviderOutcome::RateLimited
+            } else {
+                ProviderOutcome::Empty
+            });
             return None;
         }
-        let body: Value = response.json().ok()?;
-        let text = body
+        let body: Value = match response.json() {
+            Ok(body) => body,
+            Err(_) => {
+                probe.finish(ProviderOutcome::Error);
+                return None;
+            }
+        };
+        let text = match body
             .get("ttml")
             .or_else(|| body.get("lyrics"))
-            .and_then(Value::as_str)?
-            .to_string();
+            .and_then(Value::as_str)
+        {
+            Some(text) => text,
+            None => {
+                probe.finish(ProviderOutcome::Empty);
+                return None;
+            }
+        };
         let score = body.get("score").and_then(Value::as_f64);
-        Some((text, score))
+        if text.trim().is_empty() {
+            probe.finish(ProviderOutcome::Empty);
+            return None;
+        }
+        probe.finish(ProviderOutcome::Success);
+        Some((text.to_string(), score))
     }
 
     /// Reads one LRCLIB record. Metadata is checked before its LRC is used.
@@ -1183,6 +1322,7 @@ impl MusicService {
         album: Option<&str>,
         duration: Option<i64>,
     ) -> Option<Value> {
+        let mut probe = self.meters.start("lrclib");
         let mut params = vec![
             ("track_name", title.to_string()),
             ("artist_name", artist.to_string()),
@@ -1193,17 +1333,37 @@ impl MusicService {
         if let Some(duration) = duration {
             params.push(("duration", duration.to_string()));
         }
-        let response = self
+        let response = match self
             .client
             .get(format!("{LRCLIB_BASE}/api/get"))
             .query(&params)
             .header("User-Agent", LYRICS_USER_AGENT)
             .send()
-            .ok()?;
-        if !response.status().is_success() {
+        {
+            Ok(response) => response,
+            Err(_) => {
+                probe.finish(ProviderOutcome::Unavailable);
+                return None;
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            probe.finish(if status == StatusCode::TOO_MANY_REQUESTS {
+                ProviderOutcome::RateLimited
+            } else {
+                ProviderOutcome::Empty
+            });
             return None;
         }
-        response.json().ok()
+        let body = match response.json() {
+            Ok(body) => body,
+            Err(_) => {
+                probe.finish(ProviderOutcome::Error);
+                return None;
+            }
+        };
+        probe.finish(ProviderOutcome::Success);
+        Some(body)
     }
 
     /// Reads a community-synced version from Unison. Its license requires
@@ -1217,6 +1377,7 @@ impl MusicService {
         album: Option<&str>,
         duration_ms: Option<i64>,
     ) -> Option<Value> {
+        let mut probe = self.meters.start("unison");
         let mut params = vec![("song", title.to_string()), ("artist", artist.to_string())];
         if let Some(album) = album {
             params.push(("album", album.to_string()));
@@ -1224,17 +1385,35 @@ impl MusicService {
         if let Some(duration) = duration_ms {
             params.push(("duration", (duration / 1000).to_string()));
         }
-        let response = self
+        let response = match self
             .client
             .get(format!("{UNISON_BASE}/lyrics"))
             .query(&params)
             .header("User-Agent", LYRICS_USER_AGENT)
             .send()
-            .ok()?;
-        if !response.status().is_success() {
+        {
+            Ok(response) => response,
+            Err(_) => {
+                probe.finish(ProviderOutcome::Unavailable);
+                return None;
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            probe.finish(if status == StatusCode::TOO_MANY_REQUESTS {
+                ProviderOutcome::RateLimited
+            } else {
+                ProviderOutcome::Empty
+            });
             return None;
         }
-        let body: Value = response.json().ok()?;
+        let body: Value = match response.json() {
+            Ok(body) => body,
+            Err(_) => {
+                probe.finish(ProviderOutcome::Error);
+                return None;
+            }
+        };
         if body.get("success").and_then(Value::as_bool) != Some(true) {
             return None;
         }
@@ -1271,6 +1450,7 @@ impl MusicService {
         let submitter_name = submitter.get("displayName").and_then(Value::as_str)?;
         let submitter_key = submitter.get("keyId").and_then(Value::as_str)?;
         let video_id = data.get("videoId").and_then(Value::as_str)?;
+        probe.finish(ProviderOutcome::Success);
         Some(json!({
             "trackId": track_id,
             "source": "unison",
@@ -1300,6 +1480,7 @@ impl MusicService {
         let Some(token) = self.access_token(true).ok().flatten() else {
             return Ok(None);
         };
+        let mut probe = self.meters.start("yandex");
         let (timestamp, sign) = lyrics_sign(&numeric);
         let path = format!("/tracks/{numeric}/lyrics");
         let params = [
@@ -1307,44 +1488,92 @@ impl MusicService {
             ("timeStamp", timestamp.to_string()),
             ("sign", sign),
         ];
-        let mut response = self.send_lyrics_get(&path, &params, &token)?;
+        let mut response = match self.send_lyrics_get(&path, &params, &token) {
+            Ok(response) => response,
+            Err(err) => {
+                probe.finish(ProviderOutcome::Unavailable);
+                return Err(err);
+            }
+        };
         if response.status() == StatusCode::UNAUTHORIZED {
             let Some(refreshed) = self.force_refresh()? else {
                 return Ok(None);
             };
-            response = self.send_lyrics_get(&path, &params, &refreshed)?;
+            response = match self.send_lyrics_get(&path, &params, &refreshed) {
+                Ok(response) => response,
+                Err(err) => {
+                    probe.finish(ProviderOutcome::Unavailable);
+                    return Err(err);
+                }
+            };
         }
-        if response.status() == StatusCode::NOT_FOUND {
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        if !response.status().is_success() {
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            probe.finish(ProviderOutcome::RateLimited);
+            return Ok(None);
+        }
+        if !status.is_success() {
+            probe.finish(ProviderOutcome::Error);
             return Err(ServiceError::api(format!(
                 "Yandex Music returned HTTP {}",
-                response.status().as_u16()
+                status.as_u16()
             )));
         }
-        let body: Value = response
-            .json()
-            .map_err(|err| ServiceError::api(format!("invalid Yandex lyrics response: {err}")))?;
+        let body: Value = match response.json() {
+            Ok(body) => body,
+            Err(err) => {
+                probe.finish(ProviderOutcome::Error);
+                return Err(ServiceError::api(format!(
+                    "invalid Yandex lyrics response: {err}"
+                )));
+            }
+        };
         if let Some(url) = body
             .pointer("/result/downloadUrl")
             .and_then(Value::as_str)
             .filter(|url| url.starts_with("https://"))
         {
-            let page = self
+            let page = match self
                 .client
                 .get(url)
                 .header("User-Agent", "Mozilla/5.0")
                 .send()
-                .map_err(|err| ServiceError::network(format!("cannot download lyrics: {err}")))?;
+            {
+                Ok(page) => page,
+                Err(err) => {
+                    probe.finish(ProviderOutcome::Unavailable);
+                    return Err(ServiceError::network(format!(
+                        "cannot download lyrics: {err}"
+                    )));
+                }
+            };
             if page.status().is_success() {
-                let text = page
-                    .text()
-                    .map_err(|err| ServiceError::network(format!("cannot read lyrics: {err}")))?;
-                return Ok(normalize_lyrics(&text));
+                let text = match page.text() {
+                    Ok(text) => text,
+                    Err(err) => {
+                        probe.finish(ProviderOutcome::Unavailable);
+                        return Err(ServiceError::network(format!("cannot read lyrics: {err}")));
+                    }
+                };
+                let text = normalize_lyrics(&text);
+                probe.finish(if text.is_some() {
+                    ProviderOutcome::Success
+                } else {
+                    ProviderOutcome::Empty
+                });
+                return Ok(text);
             }
         }
-        Ok(extract_lyrics(&body, 0).and_then(|text| normalize_lyrics(&text)))
+        let text = extract_lyrics(&body, 0).and_then(|text| normalize_lyrics(&text));
+        probe.finish(if text.is_some() {
+            ProviderOutcome::Success
+        } else {
+            ProviderOutcome::Empty
+        });
+        Ok(text)
     }
 
     fn send_lyrics_get(
@@ -1365,32 +1594,59 @@ impl MusicService {
 
     /// Reads the public lyrics.ovh index by artist and title.
     fn lyrics_ovh(&self, title: &str, artist: &str) -> Result<Option<String>, ServiceError> {
+        let mut probe = self.meters.start("lyricsovh");
         if title.is_empty() || artist.is_empty() {
             return Ok(None);
         }
         let url = lyrics_ovh_url(title, artist)?;
-        let response = self
+        let response = match self
             .client
             .get(url)
             .header("User-Agent", "Mozilla/5.0")
             .send()
-            .map_err(|err| ServiceError::network(format!("cannot reach lyrics.ovh: {err}")))?;
-        if response.status() == StatusCode::NOT_FOUND {
+        {
+            Ok(response) => response,
+            Err(err) => {
+                probe.finish(ProviderOutcome::Unavailable);
+                return Err(ServiceError::network(format!(
+                    "cannot reach lyrics.ovh: {err}"
+                )));
+            }
+        };
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        if !response.status().is_success() {
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            probe.finish(ProviderOutcome::RateLimited);
+            return Ok(None);
+        }
+        if !status.is_success() {
+            probe.finish(ProviderOutcome::Error);
             return Err(ServiceError::api(format!(
                 "lyrics.ovh returned HTTP {}",
-                response.status().as_u16()
+                status.as_u16()
             )));
         }
-        let body: Value = response
-            .json()
-            .map_err(|err| ServiceError::api(format!("invalid lyrics.ovh response: {err}")))?;
-        Ok(body
+        let body: Value = match response.json() {
+            Ok(body) => body,
+            Err(err) => {
+                probe.finish(ProviderOutcome::Error);
+                return Err(ServiceError::api(format!(
+                    "invalid lyrics.ovh response: {err}"
+                )));
+            }
+        };
+        let text = body
             .get("lyrics")
             .and_then(Value::as_str)
-            .and_then(normalize_lyrics))
+            .and_then(normalize_lyrics);
+        probe.finish(if text.is_some() {
+            ProviderOutcome::Success
+        } else {
+            ProviderOutcome::Empty
+        });
+        Ok(text)
     }
 
     /// Searches Genius and reads the lyrics of a result that matches the track.
@@ -1407,6 +1663,7 @@ impl MusicService {
         album: Option<&str>,
         duration_ms: Option<i64>,
     ) -> Result<Option<String>, ServiceError> {
+        let mut probe = self.meters.start("genius");
         let queries = genius_queries(title, artist, album);
         if queries.is_empty() {
             return Ok(None);
@@ -1415,7 +1672,14 @@ impl MusicService {
         let mut candidates = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for query in queries {
-            for song in self.genius_search(&query, title, artist)? {
+            let songs = match self.genius_search(&query, title, artist) {
+                Ok(songs) => songs,
+                Err(err) => {
+                    probe.finish(ProviderOutcome::Unavailable);
+                    return Err(err);
+                }
+            };
+            for song in songs {
                 let key = song
                     .get("id")
                     .and_then(Value::as_i64)
@@ -1441,6 +1705,7 @@ impl MusicService {
                 continue;
             }
             if let Some(text) = self.genius_song_page(song) {
+                probe.finish(ProviderOutcome::Success);
                 return Ok(Some(text));
             }
         }
@@ -2644,35 +2909,6 @@ fn lyrics_sign(track_id: &str) -> (i64, String) {
     )
 }
 
-/// Minimal HMAC-SHA256 so the service does not pull in another dependency.
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    const BLOCK: usize = 64;
-    let mut key_block = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        let digest = Sha256::digest(key);
-        key_block[..digest.len()].copy_from_slice(&digest);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner_pad = [0x36u8; BLOCK];
-    let mut outer_pad = [0x5cu8; BLOCK];
-    for index in 0..BLOCK {
-        inner_pad[index] ^= key_block[index];
-        outer_pad[index] ^= key_block[index];
-    }
-    let mut inner = Sha256::new();
-    inner.update(inner_pad);
-    inner.update(data);
-    let inner = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(outer_pad);
-    outer.update(inner);
-    let digest = outer.finalize();
-    let mut result = [0u8; 32];
-    result.copy_from_slice(&digest);
-    result
-}
-
 /// Normalizes line endings and keeps at most one blank line between stanzas.
 fn normalize_lyrics(text: &str) -> Option<String> {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -2927,6 +3163,7 @@ fn track_from_value(value: &Value) -> Option<MusicTrack> {
     let cover = cover_url(value).or_else(|| album.and_then(cover_url));
     Some(MusicTrack {
         id,
+        source: crate::plugin::services::media::default_source(),
         title: string_value(value, "title").unwrap_or_else(|| "Untitled".to_string()),
         version: string_value(value, "version"),
         artists: artist_names(value),
@@ -2948,6 +3185,24 @@ fn track_from_value(value: &Value) -> Option<MusicTrack> {
 
 fn tracks_from_array(values: &[Value]) -> Vec<MusicTrack> {
     values.iter().filter_map(track_from_value).collect()
+}
+
+/// Keeps the first occurrence of each identifier in its original order.
+fn unique_ids(ids: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    ids.into_iter()
+        .filter(|id| seen.insert(id.clone()))
+        .collect()
+}
+
+/// Restores the identifier order and drops duplicates or unexpected tracks.
+/// The batch endpoint is not required to preserve the order of its input.
+fn order_tracks(ids: &[String], tracks: Vec<MusicTrack>) -> Vec<MusicTrack> {
+    let mut by_id: HashMap<String, MusicTrack> = tracks
+        .into_iter()
+        .map(|track| (track.id.clone(), track))
+        .collect();
+    ids.iter().filter_map(|id| by_id.remove(id)).collect()
 }
 
 /// Collects track identifiers from a playlist or album payload.
@@ -3241,17 +3496,6 @@ mod tests {
     }
 
     #[test]
-    fn hmac_sha256_matches_the_rfc_vector() {
-        // RFC 4231, test case 1.
-        let key = [0x0b_u8; 20];
-        let digest = hmac_sha256(&key, b"Hi There");
-        assert_eq!(
-            base64::engine::general_purpose::STANDARD.encode(digest),
-            "sDRMYdjbOFNcqK/OrwvxK4gdwgDJgz2nJuk3bC4yz/c="
-        );
-    }
-
-    #[test]
     fn lyrics_are_normalized_and_collapsed() {
         let text =
             normalize_lyrics("first\r\nsecond\r\n\r\n\r\nthird  \r\n").expect("lyrics are kept");
@@ -3394,5 +3638,71 @@ plain: |-
             words: Vec::new(),
         }];
         assert!(!validate_timed_lines(&lines, None));
+    }
+
+    #[test]
+    fn public_provider_flags_default_to_enabled_and_follow_the_config() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!("project-hub-flags-{stamp}"));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config = Arc::new(ConfigStore::load(&dir).expect("config"));
+        let service =
+            MusicService::with_config(dir.join("yandex-music.bin"), config.clone()).expect("music");
+
+        assert!(service.lyrics_ovh_enabled());
+        assert!(service.genius_enabled());
+        assert_eq!(service.public_lyrics_order(), vec!["lyricsovh", "genius"]);
+
+        config
+            .update(|config| {
+                config.settings.lyrics_ovh = false;
+            })
+            .expect("update");
+        assert!(!service.lyrics_ovh_enabled());
+        assert_eq!(service.public_lyrics_order(), vec!["genius"]);
+
+        config
+            .update(|config| {
+                config.settings.lyrics_genius = false;
+            })
+            .expect("update");
+        assert!(!service.genius_enabled());
+        assert!(service.public_lyrics_order().is_empty());
+    }
+
+    #[test]
+    fn order_tracks_restores_the_requested_order_without_duplicates() {
+        let first = track_from_value(&json!({ "id": "1", "title": "One" })).expect("track");
+        let second = track_from_value(&json!({ "id": "2", "title": "Two" })).expect("track");
+        let ordered = order_tracks(&["2".to_string(), "1".to_string()], vec![first, second]);
+        let ids: Vec<&str> = ordered.iter().map(|track| track.id.as_str()).collect();
+        assert_eq!(ids, ["2", "1"]);
+
+        let first = track_from_value(&json!({ "id": "1", "title": "One" })).expect("track");
+        let ordered = order_tracks(&["1".to_string(), "1".to_string()], vec![first]);
+        assert_eq!(ordered.len(), 1);
+    }
+
+    #[test]
+    fn music_tracks_carry_the_yandex_source_and_serialize_it() {
+        let track = track_from_value(&json!({ "id": "1", "title": "One" })).expect("track");
+        assert_eq!(track.source, "yandex");
+        let value = serde_json::to_value(&track).expect("serialize");
+        assert_eq!(value.get("source").and_then(Value::as_str), Some("yandex"));
+    }
+
+    #[test]
+    fn repeated_identifiers_are_removed_before_a_page_snapshot() {
+        let ids = unique_ids(vec![
+            "3".to_string(),
+            "1".to_string(),
+            "3".to_string(),
+            "2".to_string(),
+            "1".to_string(),
+        ]);
+        assert_eq!(ids, ["3", "1", "2"]);
     }
 }

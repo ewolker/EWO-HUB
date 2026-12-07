@@ -31,6 +31,7 @@ pub fn get_diagnostics(context: State<'_, AppContext>) -> Diagnostics {
         wasm_instances: metrics.wasm_instances,
         plugin_calls: metrics.plugin_calls,
         event_subscribers: context.events.subscriber_count(),
+        lyrics_providers: context.music.provider_stats(),
     }
 }
 

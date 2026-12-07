@@ -336,6 +336,7 @@ fn music_liked_view_pages_and_keeps_the_history_tab() {
         "status_checked_at": now,
         "view": "liked",
         "liked_total": 300,
+        "liked_cursor": "v1.0000000000000000.100.00000000000000000000000000000000",
         "cache": {
             "likedIds": ids,
             "likedTracks": tracks,

@@ -3,6 +3,21 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+/// Local counters of one lyrics provider. They contain no user data.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderStat {
+    pub provider: String,
+    pub calls: u64,
+    pub successes: u64,
+    pub empty: u64,
+    pub errors: u64,
+    pub rate_limited: u64,
+    pub unavailable: u64,
+    pub total_ms: u64,
+    pub last_ms: u64,
+}
+
 /// Runtime counters reported by the diagnostics page.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +34,8 @@ pub struct Diagnostics {
     pub wasm_instances: usize,
     pub plugin_calls: u64,
     pub event_subscribers: usize,
+    /// Provider counters live in memory only; no request ever leaves the app.
+    pub lyrics_providers: Vec<ProviderStat>,
 }
 
 /// Resource usage of the machine the application runs on.

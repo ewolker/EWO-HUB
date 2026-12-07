@@ -473,57 +473,51 @@ fn define_host_api(
                 )
             };
 
-            let payload = match serde_json::from_str::<Value>(&kind) {
-                Ok(request) if request.get("service").is_some() => {
-                    let service = request
-                        .get("service")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let op = request
-                        .get("op")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let args = request.get("args").cloned().unwrap_or(Value::Null);
-                    match service {
-                        "music" => {
-                            if !grants.contains(permissions::MUSIC_YANDEX) {
-                                Err(-2)
-                            } else {
-                                match music.handle(op, &args) {
-                                    Ok(data) => Ok(json!({ "ok": true, "data": data })),
-                                    Err(err) => Ok(json!({
-                                        "ok": false,
-                                        "code": err.code,
-                                        "error": err.message,
-                                    })),
-                                }
+            let payload = match parse_host_request(&kind) {
+                HostRequest::Metrics => metrics_payload(&metrics, &grants),
+                HostRequest::Service { service, op, args } => match service.as_str() {
+                    "music" => {
+                        if !grants.contains(permissions::MUSIC_YANDEX) {
+                            Err(-2)
+                        } else {
+                            match music.handle(&op, &args) {
+                                Ok(data) => Ok(json!({ "ok": true, "data": data })),
+                                Err(err) => Ok(json!({
+                                    "ok": false,
+                                    "code": err.code,
+                                    "error": err.message,
+                                })),
                             }
                         }
-                        "media" => {
-                            if !grants.contains(permissions::AUDIO_PLAY) {
-                                Err(-2)
-                            } else {
-                                media_call(&media, &module_id, op, &args)
-                                    .map(|data| json!({ "ok": true, "data": data }))
-                            }
-                        }
-                        _ => Err(-1),
                     }
-                }
-                _ if kind == "metrics" => metrics_payload(&metrics, &grants),
-                _ => Err(-1),
+                    "media" => {
+                        if !grants.contains(permissions::AUDIO_PLAY) {
+                            Err(-2)
+                        } else if op == "historyPage" {
+                            match media.history_page(&module_id, &args) {
+                                Ok(data) => Ok(json!({ "ok": true, "data": data })),
+                                Err(err) => Ok(json!({
+                                    "ok": false,
+                                    "code": err.code,
+                                    "error": err.message,
+                                })),
+                            }
+                        } else {
+                            media_call(&media, &module_id, &op, &args)
+                                .map(|data| json!({ "ok": true, "data": data }))
+                        }
+                    }
+                    _ => Err(-1),
+                },
+                HostRequest::Invalid => Err(-1),
             };
 
-            let payload = match payload {
-                Ok(value) => value,
+            let bytes = match encode_response(payload, out_cap) {
+                Ok(bytes) => bytes,
                 Err(code) => return code,
             };
-            let bytes = match serde_json::to_vec(&payload) {
-                Ok(bytes) => bytes,
-                Err(_) => return -6,
-            };
-            if bytes.len() > out_cap.max(0) as usize {
-                return -4;
+            if out_ptr < 0 {
+                return -1;
             }
 
             let Some(memory) = caller.get_export("memory").and_then(Extern::into_memory) else {
@@ -540,6 +534,51 @@ fn define_host_api(
     )?;
 
     Ok(())
+}
+
+/// Classifies the JSON envelope a module passes to `hub_host_call`.
+#[derive(Debug, PartialEq)]
+enum HostRequest {
+    Metrics,
+    Service {
+        service: String,
+        op: String,
+        args: Value,
+    },
+    Invalid,
+}
+
+fn parse_host_request(kind: &str) -> HostRequest {
+    if kind == "metrics" {
+        return HostRequest::Metrics;
+    }
+    let Ok(request) = serde_json::from_str::<Value>(kind) else {
+        return HostRequest::Invalid;
+    };
+    let Some(service) = request.get("service").and_then(Value::as_str) else {
+        return HostRequest::Invalid;
+    };
+    HostRequest::Service {
+        service: service.to_string(),
+        op: request
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        args: request.get("args").cloned().unwrap_or(Value::Null),
+    }
+}
+
+/// Serializes a host answer and checks the module buffer before anything is
+/// written. A response that does not fit is reported as `-4` and never leaves
+/// a truncated JSON document in the module memory.
+fn encode_response(payload: Result<Value, i32>, out_cap: i32) -> Result<Vec<u8>, i32> {
+    let value = payload?;
+    let bytes = serde_json::to_vec(&value).map_err(|_| -6)?;
+    if bytes.len() > out_cap.max(0) as usize {
+        return Err(-4);
+    }
+    Ok(bytes)
 }
 
 /// Handles the `media` host service exposed to modules with `audio:play`.
@@ -675,4 +714,102 @@ fn read_memory(caller: &mut Caller<'_, HostState>, ptr: i32, len: i32) -> Vec<u8
     }
     let end = start.saturating_add(length).min(data.len());
     data[start..end].to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encoded_len(value: &Value) -> usize {
+        serde_json::to_vec(value)
+            .expect("test value serializes")
+            .len()
+    }
+
+    #[test]
+    fn a_normal_response_fits_the_buffer() {
+        let value = json!({ "ok": true, "data": { "trackId": "1" } });
+        let bytes = encode_response(Ok(value.clone()), 1024).expect("the response fits");
+        assert_eq!(bytes, serde_json::to_vec(&value).expect("serialize"));
+    }
+
+    #[test]
+    fn a_response_exactly_at_the_boundary_fits() {
+        let value = json!({ "ok": true, "data": "x".repeat(64) });
+        let len = encoded_len(&value) as i32;
+        let bytes = encode_response(Ok(value), len).expect("exact boundary is allowed");
+        assert_eq!(bytes.len() as i32, len);
+    }
+
+    #[test]
+    fn a_response_one_byte_over_the_boundary_is_rejected() {
+        let value = json!({ "ok": true, "data": "x".repeat(64) });
+        let len = encoded_len(&value) as i32;
+        assert_eq!(encode_response(Ok(value), len - 1), Err(-4));
+    }
+
+    #[test]
+    fn a_response_larger_than_256_kib_is_rejected() {
+        let value = json!({ "ok": true, "data": "x".repeat(300 * 1024) });
+        assert_eq!(encode_response(Ok(value), 256 * 1024), Err(-4));
+    }
+
+    #[test]
+    fn an_invalid_capacity_is_rejected_instead_of_writing() {
+        assert_eq!(
+            encode_response(Ok(json!({ "ok": true })), 0),
+            Err(-4),
+            "zero capacity cannot hold a JSON object"
+        );
+        assert_eq!(
+            encode_response(Ok(json!({ "ok": true })), -1),
+            Err(-4),
+            "a negative capacity is never treated as unlimited"
+        );
+    }
+
+    #[test]
+    fn a_large_response_does_not_break_the_next_call() {
+        let large = json!({ "ok": true, "data": "x".repeat(300 * 1024) });
+        assert_eq!(encode_response(Ok(large), 256 * 1024), Err(-4));
+        let small = json!({ "ok": true, "data": "next" });
+        let bytes = encode_response(Ok(small), 256 * 1024).expect("the next call is independent");
+        assert!(!bytes.is_empty());
+    }
+
+    #[test]
+    fn a_service_error_is_passed_through_without_serializing() {
+        assert_eq!(encode_response(Err(-2), 1024), Err(-2));
+    }
+
+    #[test]
+    fn request_envelopes_are_classified() {
+        assert_eq!(parse_host_request("metrics"), HostRequest::Metrics);
+        assert_eq!(
+            parse_host_request(r#"{"service":"music","op":"likedPage","args":{"limit":50}}"#),
+            HostRequest::Service {
+                service: "music".to_string(),
+                op: "likedPage".to_string(),
+                args: json!({ "limit": 50 }),
+            }
+        );
+        assert_eq!(
+            parse_host_request(r#"{"service":"media","op":"historyPage"}"#),
+            HostRequest::Service {
+                service: "media".to_string(),
+                op: "historyPage".to_string(),
+                args: Value::Null,
+            }
+        );
+        assert_eq!(parse_host_request("not json"), HostRequest::Invalid);
+        assert_eq!(
+            parse_host_request(r#"{"op":"liked"}"#),
+            HostRequest::Invalid
+        );
+        assert_eq!(
+            parse_host_request(r#"{"service":7,"op":"liked"}"#),
+            HostRequest::Invalid
+        );
+        assert_eq!(parse_host_request("[]"), HostRequest::Invalid);
+    }
 }

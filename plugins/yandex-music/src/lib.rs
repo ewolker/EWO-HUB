@@ -15,13 +15,14 @@ use serde_json::{json, Map, Value};
 const MUSIC: &str = "music:yandex";
 const AUDIO: &str = "audio:play";
 const SEARCH_TRACKS: usize = 25;
-const LIKED_LIMIT: usize = 200;
+/// Page size of the liked collection. The host accepts 1..=100 per page.
 const LIKED_PAGE: usize = 100;
 const DETAIL_LIMIT: usize = 200;
 const HOME_CARDS: usize = 12;
 const WAVE_STATION: &str = "user:onyourwave";
 const WAVE_BATCH_LIMIT: usize = 12;
-const HISTORY_LIMIT: usize = 120;
+/// Page size of the listening history, bounded by the host page contract.
+const HISTORY_PAGE: usize = 100;
 
 /// Genre stations of the rotor. The labels are localized by the module.
 const GENRES: &[(&str, &str, &str)] = &[
@@ -295,6 +296,7 @@ fn track_by_id(state: &Map<String, Value>, id: &str) -> Option<Value> {
 fn track_from_media(track: &Value) -> Value {
     json!({
         "id": track.get("id").cloned().unwrap_or(Value::Null),
+        "source": track.get("source").and_then(Value::as_str).unwrap_or("yandex"),
         "title": track.get("title").cloned().unwrap_or(Value::Null),
         "artists": track.get("artists").cloned().unwrap_or_else(|| json!([])),
         "artistIds": track.get("artistIds").cloned().unwrap_or_else(|| json!([])),
@@ -474,16 +476,29 @@ fn run_search(state: &mut Map<String, Value>) {
     }
 }
 
-/// Loads every liked identifier and the first page of full metadata.
+/// Loads the liked identifiers and the first page of full metadata.
+///
+/// Identifiers are needed by the like buttons of the shared player; the page
+/// contract is used for the collection itself, so the module never asks the
+/// host for the whole library at once.
 fn load_liked(state: &mut Map<String, Value>) {
-    match music("liked", json!({})) {
+    load_liked_ids(state);
+    load_liked_first_page(state);
+}
+
+/// Requests the first page of the liked collection and replaces the cache.
+fn load_liked_first_page(state: &mut Map<String, Value>) {
+    match music("likedPage", json!({ "limit": LIKED_PAGE })) {
         Ok(data) => {
-            let tracks = take(data.get("tracks"), LIKED_LIMIT);
-            let ids = take(data.get("ids"), 4000);
-            let total = ids.len();
+            let tracks = take(data.get("items"), LIKED_PAGE);
+            let cursor = data.get("nextCursor").cloned().unwrap_or(Value::Null);
+            let total = data
+                .get("total")
+                .and_then(Value::as_u64)
+                .unwrap_or(tracks.len() as u64);
             let cache = cache_mut(state);
             cache.insert("likedTracks".to_string(), json!(tracks));
-            cache.insert("likedIds".to_string(), json!(ids));
+            state.insert("liked_cursor".to_string(), cursor);
             state.insert("liked_total".to_string(), json!(total));
         }
         Err(err) => set_error(state, err),
@@ -516,48 +531,27 @@ fn liked_load_due(state: &Map<String, Value>, now: u64) -> bool {
 
 /// Appends the next page of liked tracks to the collection view.
 fn load_liked_more(state: &mut Map<String, Value>) {
-    let ids: Vec<String> = cache(state)
-        .get("likedIds")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    if ids.is_empty() {
+    let Some(cursor) = state
+        .get("liked_cursor")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        // The like state changed and invalidated the old snapshot; start a
+        // fresh page session instead of resuming an order that no longer fits.
         load_liked(state);
         return;
-    }
-    let loaded: Vec<String> = cache(state)
-        .get("likedTracks")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|track| track.get("id").and_then(Value::as_str))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let start = ids
-        .iter()
-        .position(|id| !loaded.iter().any(|known| known == id))
-        .unwrap_or(ids.len());
-    if start >= ids.len() {
-        return;
-    }
-    let page: Vec<String> = ids[start..ids.len().min(start + LIKED_PAGE)].to_vec();
-    match music("tracks", json!({ "ids": page })) {
+    };
+    match music(
+        "likedPage",
+        json!({ "cursor": cursor, "limit": LIKED_PAGE }),
+    ) {
         Ok(data) => {
             let mut tracks: Vec<Value> = cache(state)
                 .get("likedTracks")
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            for track in take(data.get("tracks"), LIKED_PAGE) {
+            for track in take(data.get("items"), LIKED_PAGE) {
                 if let Some(id) = track.get("id").and_then(Value::as_str) {
                     if tracks
                         .iter()
@@ -569,8 +563,21 @@ fn load_liked_more(state: &mut Map<String, Value>) {
                 tracks.push(track);
             }
             cache_mut(state).insert("likedTracks".to_string(), json!(tracks));
+            state.insert(
+                "liked_cursor".to_string(),
+                data.get("nextCursor").cloned().unwrap_or(Value::Null),
+            );
+            if let Some(total) = data.get("total").and_then(Value::as_u64) {
+                state.insert("liked_total".to_string(), json!(total));
+            }
         }
-        Err(err) => set_error(state, err),
+        Err(err) => {
+            // An expired snapshot cannot be resumed. Drop the cursor and
+            // rebuild the first page instead of leaving a dead "show more".
+            state.remove("liked_cursor");
+            load_liked_first_page(state);
+            set_error(state, err);
+        }
     }
 }
 
@@ -587,8 +594,9 @@ fn load_playlists(state: &mut Map<String, Value>) {
 /// Loads the shelves of the home and library views once per session.
 fn ensure_library(state: &mut Map<String, Value>) {
     // `likedIds` may already be present from the light load before playback,
-    // so the full page is keyed on the hydrated tracks instead.
-    if cache(state).get("likedTracks").is_none() {
+    // so the full page is keyed on the hydrated tracks instead. A state saved
+    // before pagination existed has tracks but no cursor: reload it once.
+    if cache(state).get("likedTracks").is_none() || !state.contains_key("liked_cursor") {
         load_liked(state);
     }
     if cache(state).get("playlists").is_none() {
@@ -657,6 +665,8 @@ fn toggle_like(state: &mut Map<String, Value>, id: &str, liked: bool) {
             let total = ids.len();
             cache_mut(state).insert("likedIds".to_string(), json!(ids));
             state.insert("liked_total".to_string(), json!(total));
+            // The host snapshot no longer matches the account.
+            state.remove("liked_cursor");
             if liked {
                 // The "liked" view is a live list: a new like has to appear
                 // immediately, not only after the next full refresh.
@@ -717,6 +727,7 @@ fn sync_liked_from_media(request: &Request, state: &mut Map<String, Value>) {
         let total = ids.len();
         cache_mut(state).insert("likedIds".to_string(), json!(ids));
         state.insert("liked_total".to_string(), json!(total));
+        state.remove("liked_cursor");
         let mut tracks: Vec<Value> = cache(state)
             .get("likedTracks")
             .and_then(Value::as_array)
@@ -734,6 +745,7 @@ fn sync_liked_from_media(request: &Request, state: &mut Map<String, Value>) {
         let total = ids.len();
         cache_mut(state).insert("likedIds".to_string(), json!(ids));
         state.insert("liked_total".to_string(), json!(total));
+        state.remove("liked_cursor");
         if let Some(tracks) = cache_mut(state)
             .get_mut("likedTracks")
             .and_then(Value::as_array_mut)
@@ -1200,17 +1212,10 @@ fn sync_history(request: &Request, state: &mut Map<String, Value>) {
     if !request.can(AUDIO) {
         return;
     }
-    if let Ok(data) = media("history", json!({})) {
-        let entries = data
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .take(HISTORY_LIMIT)
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+    // The host snapshots the owner's history for the page session, so a track
+    // that starts while the view is open cannot shift or duplicate entries.
+    if let Ok(data) = media("historyPage", json!({ "limit": HISTORY_PAGE })) {
+        let entries = take(data.get("items"), HISTORY_PAGE);
         cache_mut(state).insert("history".to_string(), json!(entries));
     }
 }
@@ -1279,6 +1284,7 @@ fn media_track(track: &Value, liked: bool) -> Value {
         .unwrap_or_default();
     json!({
         "id": track.get("id").cloned().unwrap_or(Value::Null),
+        "source": track.get("source").and_then(Value::as_str).unwrap_or("yandex"),
         "title": track.get("title").cloned().unwrap_or(Value::Null),
         "artists": artists,
         "artistIds": artist_ids,
@@ -1402,7 +1408,7 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
     if action == "tab:liked" {
         state.insert("back_stack".to_string(), json!([]));
         set_view(state, "liked");
-        if cache(state).get("likedTracks").is_none() {
+        if cache(state).get("likedTracks").is_none() || !state.contains_key("liked_cursor") {
             load_liked(state);
         }
         return;
@@ -2606,7 +2612,7 @@ fn liked_panel(request: &Request, state: &Map<String, Value>) -> Value {
         "liked",
         "liked",
     ));
-    if total as usize > loaded {
+    if total as usize > loaded && state.get("liked_cursor").and_then(Value::as_str).is_some() {
         children.push(json!({
             "type": "text",
             "size": "sm",
