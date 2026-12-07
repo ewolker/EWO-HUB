@@ -27,6 +27,7 @@ use serde_json::{json, Value};
 use crate::core::events::{EventBus, HubEvent};
 use crate::plugin::services::cursor::{self, PageStore};
 use crate::plugin::services::music::{MusicService, ServiceError};
+use crate::plugin::services::stream_cache::StreamResolver;
 
 /// Source used by tracks that were created before the field existed.
 pub fn default_source() -> String {
@@ -137,6 +138,13 @@ pub struct MediaState {
     pub batch_id: Option<String>,
     #[serde(default)]
     pub revision: u64,
+    /// Bumped whenever the playable link of the current track changes.
+    ///
+    /// The interface reloads the audio element on this value rather than on
+    /// the URL text: a refreshed signed link may occasionally be identical,
+    /// and an element that already failed must still be reloaded.
+    #[serde(default)]
+    pub stream_revision: u64,
 }
 
 /// Why the player moved to another track. Rotor feedback differs between a
@@ -170,6 +178,9 @@ pub struct MediaService {
     events: EventBus,
     revision: AtomicU64,
     music: Arc<MusicService>,
+    /// Stream resolution seam: production uses the music service, tests can
+    /// inject a slow or failing resolver without touching the network.
+    streams: Arc<dyn StreamResolver>,
     /// Account likes copied into the player. Kept briefly so a radio batch
     /// that the host requests on its own still shows the right like state.
     liked_cache: Mutex<Option<(Instant, Vec<String>)>>,
@@ -184,6 +195,16 @@ pub struct MediaService {
 
 impl MediaService {
     pub fn new(events: EventBus, music: Arc<MusicService>, history_path: PathBuf) -> Self {
+        let streams: Arc<dyn StreamResolver> = music.clone();
+        Self::with_streams(events, music, streams, history_path)
+    }
+
+    fn with_streams(
+        events: EventBus,
+        music: Arc<MusicService>,
+        streams: Arc<dyn StreamResolver>,
+        history_path: PathBuf,
+    ) -> Self {
         let history = std::fs::read(&history_path)
             .ok()
             .and_then(|raw| serde_json::from_slice::<Vec<HistoryEntry>>(&raw).ok())
@@ -195,6 +216,7 @@ impl MediaService {
             events,
             revision: AtomicU64::new(0),
             music,
+            streams,
             liked_cache: Mutex::new(None),
             session: AtomicU64::new(0),
             prefetch: Mutex::new(None),
@@ -288,13 +310,14 @@ impl MediaService {
 
     /// Starts a new transport epoch. The queue now describes a different
     /// listening session, so a batch requested for the previous one is stale.
-    fn begin_session(&self) {
-        self.session.fetch_add(1, Ordering::Relaxed);
+    fn begin_session(&self) -> u64 {
+        let session = self.session.fetch_add(1, Ordering::Relaxed) + 1;
         let mut job = self
             .prefetch
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *job = None;
+        session
     }
 
     /// Claims the right to fetch the next batch in the background.
@@ -498,7 +521,7 @@ impl MediaService {
         batch_id: Option<String>,
     ) -> MediaState {
         // A new explicit play starts a fresh queue and a fresh transport epoch.
-        self.begin_session();
+        let session = self.begin_session();
         if let Some(batch) = batch_id.clone() {
             track.batch_id = Some(batch.clone());
             for item in &mut queue {
@@ -506,11 +529,16 @@ impl MediaService {
             }
         }
         self.apply_cached_likes(&mut track, &mut queue);
-        let resolved = self.music.stream_url(&track.id);
+        let resolved = self.streams.resolve_stream(&track.id, false);
 
         let mut state = self.lock();
+        // A second play may have started while this one was resolving. The
+        // older answer must never overwrite the newer session.
+        if self.session.load(Ordering::Relaxed) != session {
+            return state.clone();
+        }
         match resolved {
-            Ok((url, preview)) => {
+            Ok(stream) => {
                 let previous = state.track.clone();
                 let previous_station = state.station.clone();
                 let previous_batch = previous
@@ -519,15 +547,16 @@ impl MediaService {
                     .or_else(|| state.batch_id.clone());
                 state.owner = owner.to_string();
                 state.track = Some(track.clone());
-                state.url = Some(url);
+                state.url = Some(stream.url);
                 state.queue = queue;
                 state.index = index;
                 state.playing = true;
-                state.preview = preview;
+                state.preview = stream.preview;
                 state.error = None;
                 state.station = station;
                 state.batch_id = batch_id;
                 state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+                state.stream_revision = state.stream_revision.wrapping_add(1);
                 let snapshot = state.clone();
                 drop(state);
                 self.record_history(
@@ -591,8 +620,67 @@ impl MediaService {
         snapshot
     }
 
+    /// Resolves a fresh link for the current track without touching the queue.
+    ///
+    /// The command is used by the interface when the audio element reports a
+    /// network error or an expired link. `track_id` is checked before and after
+    /// the network request, so a slow refresh of an old track can never replace
+    /// the link of a track that started meanwhile.
+    pub fn refresh_current_stream(&self, track_id: &str) -> Result<MediaState, ServiceError> {
+        let session = self.session.load(Ordering::Relaxed);
+        {
+            let state = self.lock();
+            let current = state
+                .track
+                .as_ref()
+                .ok_or_else(|| ServiceError::new("stale", "the player has no current track"))?;
+            if current.id != track_id {
+                return Err(ServiceError::new(
+                    "stale",
+                    "the requested track is no longer current",
+                ));
+            }
+        }
+
+        let stream = self.streams.resolve_stream(track_id, true)?;
+
+        let mut state = self.lock();
+        if self.session.load(Ordering::Relaxed) != session {
+            return Err(ServiceError::new(
+                "stale",
+                "the listening session changed while the link was resolved",
+            ));
+        }
+        let Some(current) = state.track.as_ref() else {
+            return Err(ServiceError::new(
+                "stale",
+                "the player has no current track",
+            ));
+        };
+        if current.id != track_id {
+            return Err(ServiceError::new(
+                "stale",
+                "the requested track is no longer current",
+            ));
+        }
+        state.url = Some(stream.url);
+        state.preview = stream.preview;
+        state.error = None;
+        state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+        state.stream_revision = state.stream_revision.wrapping_add(1);
+        let snapshot = state.clone();
+        drop(state);
+        self.publish(snapshot.clone());
+        Ok(snapshot)
+    }
+
     /// Clears the session and stops the player in the interface.
     pub fn stop(&self) -> MediaState {
+        // Invalidate every in-flight play before the state is cleared. If the
+        // session were bumped after the reset, a slow `play` that began just
+        // before the stop could pass its session check in the window between
+        // the reset and the bump, and resurrect the stopped track.
+        let _ = self.begin_session();
         let mut state = self.lock();
         let owner = state.owner.clone();
         *state = MediaState {
@@ -601,7 +689,6 @@ impl MediaService {
         };
         let snapshot = state.clone();
         drop(state);
-        self.begin_session();
         self.publish_to(&owner, &snapshot);
         snapshot
     }
@@ -821,18 +908,20 @@ impl MediaService {
         let len = start.queue.len() as i32;
         let next = (start.index as i32 + delta).rem_euclid(len.max(1)) as usize;
         let track = start.queue[next].clone();
-        let resolved = self.music.stream_url(&track.id);
+        let session = self.session.load(Ordering::Relaxed);
+        let resolved = self.streams.resolve_stream(&track.id, false);
 
         let mut state = self.lock();
         // A prefetched wave batch may have grown the queue while the URL was
-        // resolved. Any other move makes this step stale.
-        if state.index != start.index
+        // resolved. A new session makes this step stale as well.
+        if self.session.load(Ordering::Relaxed) != session
+            || state.index != start.index
             || state.queue.get(next).map(|item| item.id.as_str()) != Some(track.id.as_str())
         {
             return state.clone();
         }
         match resolved {
-            Ok((url, preview)) => {
+            Ok(stream) => {
                 if let (Some(station), Some(previous)) =
                     (state.station.clone(), start.track.as_ref())
                 {
@@ -844,11 +933,12 @@ impl MediaService {
                 state.index = next;
                 state.batch_id = track.batch_id.clone().or_else(|| state.batch_id.clone());
                 state.track = Some(track.clone());
-                state.url = Some(url);
+                state.url = Some(stream.url);
                 state.playing = true;
-                state.preview = preview;
+                state.preview = stream.preview;
                 state.error = None;
                 state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+                state.stream_revision = state.stream_revision.wrapping_add(1);
                 let snapshot = state.clone();
                 drop(state);
                 self.record_history(
@@ -890,16 +980,19 @@ impl MediaService {
         let index = index.min(start.queue.len() - 1);
         let mut track = start.queue[index].clone();
         self.apply_cached_like(&mut track);
-        let resolved = self.music.stream_url(&track.id);
+        let session = self.session.load(Ordering::Relaxed);
+        let resolved = self.streams.resolve_stream(&track.id, false);
 
         let mut state = self.lock();
         // A prefetched wave batch may have grown the queue while the URL was
         // resolved. A replaced queue item at the same position aborts the jump.
-        if state.queue.get(index).map(|item| item.id.as_str()) != Some(track.id.as_str()) {
+        if self.session.load(Ordering::Relaxed) != session
+            || state.queue.get(index).map(|item| item.id.as_str()) != Some(track.id.as_str())
+        {
             return state.clone();
         }
         match resolved {
-            Ok((url, preview)) => {
+            Ok(stream) => {
                 if let (Some(station), Some(previous)) =
                     (state.station.clone(), start.track.as_ref())
                 {
@@ -916,11 +1009,12 @@ impl MediaService {
                 state.index = index;
                 state.batch_id = track.batch_id.clone().or_else(|| state.batch_id.clone());
                 state.track = Some(track.clone());
-                state.url = Some(url);
+                state.url = Some(stream.url);
                 state.playing = true;
-                state.preview = preview;
+                state.preview = stream.preview;
                 state.error = None;
                 state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+                state.stream_revision = state.stream_revision.wrapping_add(1);
                 let snapshot = state.clone();
                 drop(state);
                 self.record_history(&track, snapshot.station.as_deref(), &snapshot.owner);
@@ -1164,6 +1258,11 @@ fn reason_kind(reason: StepReason) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::services::stream_cache::PreparedStream;
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::mpsc;
+    use std::sync::Condvar;
+    use std::thread;
 
     fn service(name: &str) -> Arc<MediaService> {
         let stamp = SystemTime::now()
@@ -1181,12 +1280,91 @@ mod tests {
         ))
     }
 
+    /// Deterministic resolver used by the refresh tests.
+    struct FakeResolver {
+        calls: Mutex<Vec<(String, bool)>>,
+        answers: Mutex<HashMap<String, VecDeque<Result<PreparedStream, ServiceError>>>>,
+    }
+
+    impl FakeResolver {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                answers: Mutex::new(HashMap::new()),
+            }
+        }
+
+        fn answer(&self, track_id: &str, result: Result<PreparedStream, ServiceError>) {
+            self.answers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(track_id.to_string())
+                .or_default()
+                .push_back(result);
+        }
+    }
+
+    impl StreamResolver for FakeResolver {
+        fn resolve_stream(
+            &self,
+            track_id: &str,
+            force: bool,
+        ) -> Result<PreparedStream, ServiceError> {
+            self.calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((track_id.to_string(), force));
+            if let Some(answer) = self
+                .answers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get_mut(track_id)
+                .and_then(VecDeque::pop_front)
+            {
+                return answer;
+            }
+            Ok(PreparedStream {
+                url: format!("https://cdn.test/{track_id}"),
+                preview: false,
+            })
+        }
+    }
+
+    fn service_with_resolver(name: &str, resolver: Arc<dyn StreamResolver>) -> Arc<MediaService> {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!("project-hub-media-{name}-{stamp}"));
+        let music = Arc::new(
+            MusicService::new(dir.join("secrets").join("yandex-music.bin")).expect("music"),
+        );
+        Arc::new(MediaService::with_streams(
+            EventBus::new(),
+            music,
+            resolver,
+            dir.join("media-history.json"),
+        ))
+    }
+
     fn track(id: &str) -> MediaTrack {
         MediaTrack {
             id: id.to_string(),
             title: id.to_string(),
             ..Default::default()
         }
+    }
+
+    fn current_track(media: &MediaService, ids: &[&str]) {
+        let mut state = media.lock();
+        state.track = Some(track(ids[0]));
+        state.queue = ids.iter().map(|id| track(id)).collect();
+        state.index = 0;
+        state.url = Some("https://cdn.test/original".to_string());
+        state.playing = true;
+        state.revision = 1;
+        state.stream_revision = 1;
+        media.revision.store(1, Ordering::Relaxed);
     }
 
     fn wave_state(media: &MediaService, ids: &[&str]) {
@@ -1397,5 +1575,244 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_none());
         assert_eq!(media.session.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn refresh_updates_only_the_stream() {
+        let resolver = Arc::new(FakeResolver::new());
+        resolver.answer(
+            "a",
+            Ok(PreparedStream {
+                url: "https://cdn.test/fresh".to_string(),
+                preview: false,
+            }),
+        );
+        let media = service_with_resolver("refresh", resolver.clone());
+        current_track(&media, &["a", "b"]);
+
+        let refreshed = media.refresh_current_stream("a").expect("refresh");
+        assert_eq!(refreshed.url.as_deref(), Some("https://cdn.test/fresh"));
+        assert_eq!(refreshed.queue.len(), 2);
+        assert_eq!(refreshed.index, 0);
+        assert!(refreshed.playing);
+        assert_eq!(refreshed.stream_revision, 2);
+        assert_eq!(refreshed.revision, 2);
+        assert_eq!(
+            resolver
+                .calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_slice(),
+            &[("a".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn refresh_rejects_a_track_that_is_not_current() {
+        let resolver = Arc::new(FakeResolver::new());
+        let media = service_with_resolver("refresh-stale", resolver.clone());
+        current_track(&media, &["a", "b"]);
+
+        let error = media
+            .refresh_current_stream("b")
+            .expect_err("another track is current");
+        assert_eq!(error.code, "stale");
+        assert!(resolver
+            .calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+        assert_eq!(
+            media.snapshot().url.as_deref(),
+            Some("https://cdn.test/original")
+        );
+    }
+
+    #[test]
+    fn a_failed_refresh_keeps_the_queue_and_the_old_link() {
+        let resolver = Arc::new(FakeResolver::new());
+        resolver.answer("a", Err(ServiceError::new("network", "offline")));
+        let media = service_with_resolver("refresh-error", resolver);
+        current_track(&media, &["a", "b"]);
+
+        let error = media
+            .refresh_current_stream("a")
+            .expect_err("the resolver is offline");
+        assert_eq!(error.code, "network");
+        let state = media.snapshot();
+        assert_eq!(state.url.as_deref(), Some("https://cdn.test/original"));
+        assert_eq!(state.queue.len(), 2);
+        assert_eq!(state.index, 0);
+        assert_eq!(state.stream_revision, 1);
+    }
+
+    struct BlockingResolver {
+        blocked: String,
+        started: Mutex<Option<mpsc::Sender<()>>>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl StreamResolver for BlockingResolver {
+        fn resolve_stream(
+            &self,
+            track_id: &str,
+            _force: bool,
+        ) -> Result<PreparedStream, ServiceError> {
+            if track_id == self.blocked {
+                if let Some(started) = self
+                    .started
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                {
+                    let _ = started.send(());
+                }
+                let (lock, wake) = &*self.release;
+                let mut released = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                while !*released {
+                    released = wake
+                        .wait(released)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            }
+            Ok(PreparedStream {
+                url: format!("https://cdn.test/{track_id}"),
+                preview: false,
+            })
+        }
+    }
+
+    #[test]
+    fn a_slow_play_cannot_overwrite_a_newer_session() {
+        let (started, waiting) = mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let resolver = Arc::new(BlockingResolver {
+            blocked: "old".to_string(),
+            started: Mutex::new(Some(started)),
+            release: release.clone(),
+        });
+        let media = service_with_resolver("play-race", resolver);
+
+        let old = track("old");
+        let old_media = media.clone();
+        let handle =
+            thread::spawn(move || old_media.play("module", old.clone(), vec![old], 0, None, None));
+        waiting
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the first resolution started");
+
+        let new = track("new");
+        let newer = media.play("module", new.clone(), vec![new], 0, None, None);
+        assert_eq!(
+            newer.track.as_ref().map(|item| item.id.as_str()),
+            Some("new")
+        );
+
+        {
+            let (lock, wake) = &*release;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            wake.notify_all();
+        }
+        let older = handle.join().expect("the first play finished");
+        assert_eq!(
+            older.track.as_ref().map(|item| item.id.as_str()),
+            Some("new")
+        );
+
+        let state = media.snapshot();
+        assert_eq!(
+            state.track.as_ref().map(|item| item.id.as_str()),
+            Some("new")
+        );
+        assert_eq!(
+            state
+                .queue
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["new"]
+        );
+        assert!(state.playing);
+    }
+
+    #[test]
+    fn a_refresh_that_finishes_after_a_new_play_is_stale() {
+        let (started, waiting) = mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let resolver = Arc::new(BlockingResolver {
+            blocked: "a".to_string(),
+            started: Mutex::new(Some(started)),
+            release: release.clone(),
+        });
+        let media = service_with_resolver("refresh-session", resolver);
+        current_track(&media, &["a", "b"]);
+
+        let refreshing = media.clone();
+        let handle = thread::spawn(move || refreshing.refresh_current_stream("a"));
+        waiting
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the refresh resolution started");
+
+        let next = track("b");
+        let newer = media.play("module", next.clone(), vec![next], 0, None, None);
+        assert_eq!(newer.track.as_ref().map(|item| item.id.as_str()), Some("b"));
+
+        {
+            let (lock, wake) = &*release;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            wake.notify_all();
+        }
+        let error = handle
+            .join()
+            .expect("the refresh thread")
+            .expect_err("the old refresh must be stale");
+        assert_eq!(error.code, "stale");
+
+        let state = media.snapshot();
+        assert_eq!(state.track.as_ref().map(|item| item.id.as_str()), Some("b"));
+        assert_eq!(state.url.as_deref(), Some("https://cdn.test/b"));
+        assert_eq!(state.stream_revision, newer.stream_revision);
+        assert_eq!(state.revision, newer.revision);
+    }
+
+    #[test]
+    fn a_refresh_that_finishes_after_stop_is_stale() {
+        let (started, waiting) = mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let resolver = Arc::new(BlockingResolver {
+            blocked: "a".to_string(),
+            started: Mutex::new(Some(started)),
+            release: release.clone(),
+        });
+        let media = service_with_resolver("refresh-stop", resolver);
+        current_track(&media, &["a", "b"]);
+
+        let refreshing = media.clone();
+        let handle = thread::spawn(move || refreshing.refresh_current_stream("a"));
+        waiting
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the refresh resolution started");
+
+        let stopped = media.stop();
+        assert!(stopped.track.is_none());
+        assert!(!stopped.playing);
+
+        {
+            let (lock, wake) = &*release;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            wake.notify_all();
+        }
+        let error = handle
+            .join()
+            .expect("the refresh thread")
+            .expect_err("the stopped session must reject the refresh");
+        assert_eq!(error.code, "stale");
+
+        let state = media.snapshot();
+        assert!(state.track.is_none());
+        assert!(state.url.is_none());
+        assert!(!state.playing);
+        assert_eq!(state.stream_revision, stopped.stream_revision);
+        assert_eq!(state.revision, stopped.revision);
     }
 }

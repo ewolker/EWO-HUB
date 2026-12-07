@@ -27,6 +27,7 @@ use serde_json::{json, Value};
 use super::cursor::{self, hmac_sha256, PageStore};
 use super::genius;
 use super::provider_meters::{ProviderMeters, ProviderOutcome};
+use super::stream_cache::{PreparedStream, StreamCache, StreamResolver};
 use crate::core::config::ConfigStore;
 use crate::core::diagnostics::ProviderStat;
 use crate::core::error::AppResult;
@@ -45,6 +46,15 @@ const LYRICS_SIGN_KEY: &str = "p93jhgh689SBReK6ghtw62";
 /// The lyrics signature is bound to the client that owns the key above.
 const LYRICS_CLIENT: &str = "YandexMusicAndroid/24023621";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// Prepared stream links are reused for a short time. The signed URL itself
+/// lives longer in practice, but a two minute window is enough to cover a
+/// pause/resume or a fast return to the previous track without keeping a stale
+/// link for the whole session.
+const STREAM_CACHE_CAPACITY: usize = 8;
+const STREAM_CACHE_TTL: Duration = Duration::from_secs(120);
+/// A server may ask for a very long pause; the player waits at most this long
+/// before trying again, so a malformed header cannot freeze playback.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(600);
 /// Personal radio station of the account ("Моя волна").
 const WAVE_STATION: &str = "user:onyourwave";
 const MAX_WAVE_TRACKS: usize = 20;
@@ -95,6 +105,10 @@ fn client_secret() -> String {
 pub struct ServiceError {
     pub code: &'static str,
     pub message: String,
+    /// HTTP status when the failure came from a response.
+    pub status: Option<u16>,
+    /// Delay requested by a `Retry-After` header, already capped.
+    pub retry_after: Option<Duration>,
 }
 
 impl ServiceError {
@@ -102,6 +116,8 @@ impl ServiceError {
         Self {
             code,
             message: message.into(),
+            status: None,
+            retry_after: None,
         }
     }
 
@@ -119,6 +135,30 @@ impl ServiceError {
 
     fn unsupported(message: impl Into<String>) -> Self {
         Self::new("unsupported", message)
+    }
+
+    fn with_status(mut self, status: StatusCode) -> Self {
+        self.status = Some(status.as_u16());
+        self
+    }
+
+    fn with_retry_after(mut self, retry_after: Option<Duration>) -> Self {
+        self.retry_after = retry_after;
+        self
+    }
+
+    /// True when a fresh attempt may succeed without user intervention.
+    pub fn is_retryable(&self) -> bool {
+        matches!(self.code, "network" | "rate_limit")
+            || self.status.is_some_and(|status| {
+                status == 408 || status == 429 || (500..=599).contains(&status)
+            })
+    }
+
+    /// Delay requested by the server, in milliseconds, for the interface.
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        self.retry_after
+            .map(|value| value.as_millis().min(u128::from(u64::MAX)) as u64)
     }
 
     pub fn to_value(&self) -> Value {
@@ -221,6 +261,11 @@ pub struct MusicService {
     client: Client,
     token_path: PathBuf,
     pending: Mutex<Option<PendingAuth>>,
+    /// Serializes token refreshes: two requests that see an expired token must
+    /// not rotate the same refresh token at the same time.
+    refresh_lock: Mutex<()>,
+    /// Recent signed stream links, shared by every player command.
+    streams: StreamCache,
     /// Short-lived ordered snapshots of the liked identifiers. The host keeps
     /// them so a changing account cannot reorder or duplicate a page session.
     liked_pages: PageStore<String>,
@@ -251,6 +296,8 @@ impl MusicService {
             client,
             token_path,
             pending: Mutex::new(None),
+            refresh_lock: Mutex::new(()),
+            streams: StreamCache::new(STREAM_CACHE_CAPACITY, STREAM_CACHE_TTL),
             liked_pages: PageStore::new(),
             config,
             meters: ProviderMeters::new(),
@@ -322,6 +369,7 @@ impl MusicService {
     /// Clears the stored token. Called when the module is uninstalled.
     pub fn logout(&self) {
         self.clear_tokens();
+        self.streams.clear();
         if let Ok(mut pending) = self.pending.lock() {
             *pending = None;
         }
@@ -366,60 +414,33 @@ impl MusicService {
             ])
             .send()
             .map_err(|err| ServiceError::network(format!("cannot refresh the token: {err}")))?;
-        let body: Value = response
-            .json()
-            .map_err(|err| ServiceError::api(format!("invalid OAuth response: {err}")))?;
-        let Some(access) = body.get("access_token").and_then(Value::as_str) else {
-            return Ok(None);
-        };
-        let next = TokenSet {
-            access_token: access.to_string(),
-            refresh_token: body
-                .get("refresh_token")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .or_else(|| Some(refresh.to_string())),
-            expires_at: self.now()
-                + body
-                    .get("expires_in")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(3600),
-        };
-        self.save_tokens(&next)?;
-        Ok(Some(next))
+        let status = response.status();
+        let retry_after = retry_after_of(&response);
+        let body = response.text().map_err(|err| {
+            ServiceError::network(format!("cannot read the OAuth response: {err}"))
+        })?;
+        let next = parse_refresh_response(status, retry_after, &body, self.now(), refresh)?;
+        if let Some(tokens) = next.as_ref() {
+            self.save_tokens(tokens)?;
+        }
+        Ok(next)
     }
 
     fn access_token(&self, required: bool) -> Result<Option<String>, ServiceError> {
-        let Some(tokens) = self.load_tokens() else {
-            return if required {
-                Err(ServiceError::auth(
-                    "connect your Yandex Music account first",
-                ))
-            } else {
-                Ok(None)
-            };
-        };
-        if tokens.expires_at > self.now() + 60 {
-            return Ok(Some(tokens.access_token));
-        }
-        match self.refresh(&tokens) {
-            Ok(Some(next)) => Ok(Some(next.access_token)),
-            Ok(None) => {
-                self.clear_tokens();
-                if required {
-                    Err(ServiceError::auth("the Yandex Music session has expired"))
-                } else {
-                    Ok(None)
-                }
-            }
-            Err(err) => {
-                if required {
-                    Err(err)
-                } else {
-                    Ok(None)
-                }
-            }
-        }
+        token_flow(
+            required,
+            self.now(),
+            &self.refresh_lock,
+            || self.load_tokens(),
+            |tokens| self.refresh(tokens),
+            || self.clear_session(),
+        )
+    }
+
+    /// Drops the account token and every link that was signed for it.
+    fn clear_session(&self) {
+        self.clear_tokens();
+        self.streams.clear();
     }
 
     fn send_get(
@@ -483,20 +504,10 @@ impl MusicService {
             .json(body)
             .send()
             .map_err(|err| ServiceError::network(format!("cannot reach Yandex Music: {err}")))?;
-        if response.status() == StatusCode::UNAUTHORIZED {
-            return Err(ServiceError::auth("the Yandex Music token is not valid"));
-        }
-        if response.status() == StatusCode::TOO_MANY_REQUESTS {
-            return Err(ServiceError::new(
-                "rate_limit",
-                "Yandex Music is rate limiting requests, try again later",
-            ));
-        }
         if !response.status().is_success() {
-            return Err(ServiceError::api(format!(
-                "Yandex Music returned HTTP {}",
-                response.status().as_u16()
-            )));
+            let status = response.status();
+            let retry_after = retry_after_of(&response);
+            return Err(http_error(status, retry_after));
         }
         Ok(())
     }
@@ -505,7 +516,7 @@ impl MusicService {
         let token = self.access_token(false)?;
         let mut response = self.send_get(path, params, token.as_deref())?;
         if response.status() == StatusCode::UNAUTHORIZED {
-            let refreshed = self.force_refresh()?;
+            let refreshed = self.force_refresh(token.as_deref().unwrap_or_default())?;
             if let Some(token) = refreshed {
                 response = self.send_get(path, params, Some(&token))?;
             } else {
@@ -522,24 +533,22 @@ impl MusicService {
         let mut response = self.send_get(path, params, Some(&token))?;
         if response.status() == StatusCode::UNAUTHORIZED {
             let refreshed = self
-                .force_refresh()?
+                .force_refresh(&token)?
                 .ok_or_else(|| ServiceError::auth("the Yandex Music session has expired"))?;
             response = self.send_get(path, params, Some(&refreshed))?;
         }
         self.parse(response)
     }
 
-    fn force_refresh(&self) -> Result<Option<String>, ServiceError> {
-        let Some(tokens) = self.load_tokens() else {
-            return Ok(None);
-        };
-        match self.refresh(&tokens)? {
-            Some(next) => Ok(Some(next.access_token)),
-            None => {
-                self.clear_tokens();
-                Ok(None)
-            }
-        }
+    fn force_refresh(&self, stale_token: &str) -> Result<Option<String>, ServiceError> {
+        force_refresh_flow(
+            self.now(),
+            stale_token,
+            &self.refresh_lock,
+            || self.load_tokens(),
+            |tokens| self.refresh(tokens),
+            || self.clear_session(),
+        )
     }
 
     fn api_post_form(&self, path: &str, params: &[(&str, String)]) -> Result<Value, ServiceError> {
@@ -552,24 +561,13 @@ impl MusicService {
 
     fn parse(&self, response: Response) -> Result<Value, ServiceError> {
         let status = response.status();
+        let retry_after = retry_after_of(&response);
         let text = response
             .text()
             .map_err(|err| ServiceError::network(format!("cannot read the response: {err}")))?;
 
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(ServiceError::auth("the Yandex Music token is not valid"));
-        }
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            return Err(ServiceError::new(
-                "rate_limit",
-                "Yandex Music is rate limiting requests, try again later",
-            ));
-        }
         if !status.is_success() {
-            return Err(ServiceError::api(format!(
-                "Yandex Music returned HTTP {}",
-                status.as_u16()
-            )));
+            return Err(http_error(status, retry_after));
         }
         let body: Value = serde_json::from_str(&text)
             .map_err(|err| ServiceError::api(format!("invalid JSON from Yandex Music: {err}")))?;
@@ -696,6 +694,9 @@ impl MusicService {
                         .unwrap_or(3600),
             };
             self.save_tokens(&tokens)?;
+            // A successful login may switch accounts; links signed for the
+            // previous session must not be served by the new one.
+            self.streams.clear();
             if let Ok(mut guard) = self.pending.lock() {
                 *guard = None;
             }
@@ -1496,7 +1497,7 @@ impl MusicService {
             }
         };
         if response.status() == StatusCode::UNAUTHORIZED {
-            let Some(refreshed) = self.force_refresh()? else {
+            let Some(refreshed) = self.force_refresh(&token)? else {
                 return Ok(None);
             };
             response = match self.send_lyrics_get(&path, &params, &refreshed) {
@@ -2047,17 +2048,50 @@ impl MusicService {
         let info_url = string_value(chosen, "downloadInfoUrl")
             .ok_or_else(|| ServiceError::api("Yandex Music did not return an audio URL"))?;
 
-        let xml = self
-            .client
-            .get(info_url)
-            .send()
-            .map_err(|err| ServiceError::network(format!("cannot download the track: {err}")))?
+        let response =
+            self.client.get(info_url).send().map_err(|err| {
+                ServiceError::network(format!("cannot download the track: {err}"))
+            })?;
+        let status = response.status();
+        let retry_after = retry_after_of(&response);
+        if !status.is_success() {
+            return Err(http_error(status, retry_after));
+        }
+        let xml = response
             .text()
             .map_err(|err| ServiceError::network(format!("cannot read the track: {err}")))?;
 
         let url = signed_stream_url(&xml)
             .ok_or_else(|| ServiceError::api("invalid audio server response"))?;
         Ok((url, preview))
+    }
+
+    /// Returns a playable link, reusing a recent one unless `force` is set.
+    ///
+    /// The cache and the single-flight slot live here, next to the signature
+    /// code, so the player only sees a prepared link and never a partially
+    /// resolved one.
+    pub fn stream_url_cached(
+        &self,
+        track_id: &str,
+        force: bool,
+    ) -> Result<PreparedStream, ServiceError> {
+        if !valid_id(track_id) {
+            return Err(ServiceError::new(
+                "input",
+                "the track identifier is invalid",
+            ));
+        }
+        self.streams.resolve(track_id, force, || {
+            let (url, preview) = self.stream_url(track_id)?;
+            Ok(PreparedStream { url, preview })
+        })
+    }
+}
+
+impl StreamResolver for MusicService {
+    fn resolve_stream(&self, track_id: &str, force: bool) -> Result<PreparedStream, ServiceError> {
+        self.stream_url_cached(track_id, force)
     }
 }
 
@@ -2076,6 +2110,197 @@ fn signed_stream_url(xml: &str) -> Option<String> {
     hasher.update(format!("{SIGN_SALT}{path_body}{signature}"));
     let digest = hasher.finalize();
     Some(format!("https://{host}/get-mp3/{digest:x}/{ts}{path}"))
+}
+
+/// Converts a non-success HTTP response into the shared error shape.
+fn http_error(status: StatusCode, retry_after: Option<Duration>) -> ServiceError {
+    if status == StatusCode::UNAUTHORIZED {
+        return ServiceError::auth("the Yandex Music token is not valid")
+            .with_status(status)
+            .with_retry_after(retry_after);
+    }
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return ServiceError::new(
+            "rate_limit",
+            "Yandex Music is rate limiting requests, try again later",
+        )
+        .with_status(status)
+        .with_retry_after(retry_after);
+    }
+    ServiceError::api(format!("Yandex Music returned HTTP {}", status.as_u16()))
+        .with_status(status)
+        .with_retry_after(retry_after)
+}
+
+/// Reads and caps a numeric `Retry-After` header.
+fn retry_after_of(response: &Response) -> Option<Duration> {
+    let value = response.headers().get(reqwest::header::RETRY_AFTER)?;
+    parse_retry_after(value.to_str().ok())
+}
+
+fn parse_retry_after(value: Option<&str>) -> Option<Duration> {
+    let seconds = value?.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER))
+}
+
+/// Parses the OAuth token endpoint answer.
+///
+/// A temporary 5xx or 429 is an error and must reach the caller, because the
+/// caller keeps the current token in that case. Only a definitive rejection
+/// (`invalid_grant` / `invalid_token`) returns `Ok(None)`, which clears the
+/// stored session. This distinction prevents a flaky OAuth server from
+/// logging the listener out.
+fn parse_refresh_response(
+    status: StatusCode,
+    retry_after: Option<Duration>,
+    body: &str,
+    now: i64,
+    previous_refresh: &str,
+) -> Result<Option<TokenSet>, ServiceError> {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return Err(ServiceError::new(
+            "rate_limit",
+            "Yandex OAuth is rate limiting requests, try again later",
+        )
+        .with_status(status)
+        .with_retry_after(retry_after));
+    }
+    if status.is_server_error() {
+        return Err(
+            ServiceError::api(format!("Yandex OAuth returned HTTP {}", status.as_u16()))
+                .with_status(status)
+                .with_retry_after(retry_after),
+        );
+    }
+    let parsed: Value = serde_json::from_str(body).map_err(|err| {
+        ServiceError::api(format!("invalid OAuth response: {err}")).with_status(status)
+    })?;
+    if status.is_success() {
+        let Some(access) = parsed.get("access_token").and_then(Value::as_str) else {
+            return Err(
+                ServiceError::api("the OAuth response has no access token").with_status(status)
+            );
+        };
+        return Ok(Some(TokenSet {
+            access_token: access.to_string(),
+            refresh_token: parsed
+                .get("refresh_token")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| Some(previous_refresh.to_string())),
+            expires_at: now
+                + parsed
+                    .get("expires_in")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(3600),
+        }));
+    }
+    let error = parsed.get("error").and_then(Value::as_str);
+    if matches!(error, Some("invalid_grant") | Some("invalid_token")) {
+        return Ok(None);
+    }
+    Err(
+        ServiceError::api(format!("Yandex OAuth returned HTTP {}", status.as_u16()))
+            .with_status(status)
+            .with_retry_after(retry_after),
+    )
+}
+
+/// Shared token access path with a double-checked refresh lock.
+///
+/// The first check avoids taking the lock while the token is valid. The second
+/// one, after the lock, notices that another request already refreshed the
+/// token, so concurrent callers rotate it only once.
+fn token_flow<L, R, C>(
+    required: bool,
+    now: i64,
+    lock: &Mutex<()>,
+    load: L,
+    refresh: R,
+    clear: C,
+) -> Result<Option<String>, ServiceError>
+where
+    L: Fn() -> Option<TokenSet>,
+    R: Fn(&TokenSet) -> Result<Option<TokenSet>, ServiceError>,
+    C: FnOnce(),
+{
+    let Some(tokens) = load() else {
+        return if required {
+            Err(ServiceError::auth(
+                "connect your Yandex Music account first",
+            ))
+        } else {
+            Ok(None)
+        };
+    };
+    if tokens.expires_at > now + 60 {
+        return Ok(Some(tokens.access_token));
+    }
+    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(tokens) = load() else {
+        return if required {
+            Err(ServiceError::auth(
+                "connect your Yandex Music account first",
+            ))
+        } else {
+            Ok(None)
+        };
+    };
+    if tokens.expires_at > now + 60 {
+        return Ok(Some(tokens.access_token));
+    }
+    match refresh(&tokens) {
+        Ok(Some(next)) => Ok(Some(next.access_token)),
+        Ok(None) => {
+            clear();
+            if required {
+                Err(ServiceError::auth("the Yandex Music session has expired"))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(err) => {
+            if required {
+                Err(err)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Refreshes a token that the API has just rejected with 401.
+///
+/// Another request may have refreshed it while this one was waiting for the
+/// lock; in that case the newer token is returned without a second rotation.
+fn force_refresh_flow<L, R, C>(
+    now: i64,
+    stale_token: &str,
+    lock: &Mutex<()>,
+    load: L,
+    refresh: R,
+    clear: C,
+) -> Result<Option<String>, ServiceError>
+where
+    L: Fn() -> Option<TokenSet>,
+    R: Fn(&TokenSet) -> Result<Option<TokenSet>, ServiceError>,
+    C: FnOnce(),
+{
+    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(tokens) = load() else {
+        return Ok(None);
+    };
+    if tokens.access_token != stale_token && tokens.expires_at > now + 60 {
+        return Ok(Some(tokens.access_token));
+    }
+    match refresh(&tokens) {
+        Ok(Some(next)) => Ok(Some(next.access_token)),
+        Ok(None) => {
+            clear();
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn require_id(args: &Value, key: &str) -> Result<String, ServiceError> {
@@ -3346,6 +3571,9 @@ fn xml_tag(xml: &str, tag: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
 
     #[test]
     fn signed_stream_url_matches_the_client_formula() {
@@ -3704,5 +3932,232 @@ plain: |-
             "1".to_string(),
         ]);
         assert_eq!(ids, ["3", "1", "2"]);
+    }
+
+    fn token(access: &str, refresh: Option<&str>, expires_at: i64) -> TokenSet {
+        TokenSet {
+            access_token: access.to_string(),
+            refresh_token: refresh.map(str::to_string),
+            expires_at,
+        }
+    }
+
+    #[test]
+    fn oauth_rate_limit_keeps_the_tokens_and_the_delay() {
+        let error = parse_refresh_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            Some(Duration::from_secs(17)),
+            "{}",
+            1_000,
+            "refresh",
+        )
+        .expect_err("429 is not a definitive rejection");
+        assert_eq!(error.code, "rate_limit");
+        assert_eq!(error.status, Some(429));
+        assert_eq!(error.retry_after, Some(Duration::from_secs(17)));
+        assert_eq!(error.retry_after_ms(), Some(17_000));
+        assert!(error.is_retryable());
+    }
+
+    #[test]
+    fn oauth_server_error_is_not_a_logout() {
+        let error = parse_refresh_response(StatusCode::BAD_GATEWAY, None, "{}", 1_000, "refresh")
+            .expect_err("5xx is not a definitive rejection");
+        assert_eq!(error.code, "api");
+        assert_eq!(error.status, Some(502));
+        assert!(error.is_retryable());
+    }
+
+    #[test]
+    fn invalid_grant_is_a_definitive_rejection() {
+        let parsed = parse_refresh_response(
+            StatusCode::BAD_REQUEST,
+            None,
+            r#"{"error":"invalid_grant"}"#,
+            1_000,
+            "refresh",
+        )
+        .expect("the response is parsed");
+        assert!(parsed.is_none());
+    }
+
+    #[test]
+    fn a_transient_refresh_error_does_not_clear_the_session() {
+        let lock = Mutex::new(());
+        let cleared = AtomicBool::new(false);
+        let expired = token("old", Some("refresh"), 500);
+        let error = token_flow(
+            true,
+            1_000,
+            &lock,
+            || Some(expired.clone()),
+            |_| Err(ServiceError::network("oauth is down")),
+            || cleared.store(true, Ordering::Relaxed),
+        )
+        .expect_err("the refresh failure reaches the caller");
+        assert_eq!(error.code, "network");
+        assert!(!cleared.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn an_oauth_server_error_in_the_flow_does_not_clear_the_session() {
+        let lock = Mutex::new(());
+        let cleared = AtomicBool::new(false);
+        let expired = token("old", Some("refresh"), 500);
+        let error = token_flow(
+            true,
+            1_000,
+            &lock,
+            || Some(expired.clone()),
+            |_| Err(http_error(StatusCode::BAD_GATEWAY, None)),
+            || cleared.store(true, Ordering::Relaxed),
+        )
+        .expect_err("the server failure reaches the caller");
+        assert_eq!(error.code, "api");
+        assert_eq!(error.status, Some(502));
+        assert!(error.is_retryable());
+        assert!(!cleared.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn invalid_grant_in_the_flow_clears_the_session() {
+        let lock = Mutex::new(());
+        let cleared = AtomicBool::new(false);
+        let expired = token("old", Some("refresh"), 500);
+        let error = token_flow(
+            true,
+            1_000,
+            &lock,
+            || Some(expired.clone()),
+            |_| Ok(None),
+            || cleared.store(true, Ordering::Relaxed),
+        )
+        .expect_err("the session is gone");
+        assert_eq!(error.code, "auth");
+        assert!(cleared.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_waiter_uses_the_token_refreshed_while_it_waited() {
+        let lock = Arc::new(Mutex::new(()));
+        let stored = Arc::new(Mutex::new(Some(token("old", Some("refresh"), 500))));
+        let refresh_calls = Arc::new(AtomicUsize::new(0));
+        let cleared = Arc::new(AtomicBool::new(false));
+        let first_load = Arc::new(AtomicBool::new(true));
+        let (started_tx, started_rx) = mpsc::channel();
+
+        let thread_lock = lock.clone();
+        let thread_stored = stored.clone();
+        let thread_refresh_calls = refresh_calls.clone();
+        let thread_cleared = cleared.clone();
+        let thread_first_load = first_load.clone();
+        let guard = lock.lock().expect("the test holds the refresh lock");
+        let handle = thread::spawn(move || {
+            token_flow(
+                true,
+                1_000,
+                &thread_lock,
+                || {
+                    if thread_first_load.swap(false, Ordering::SeqCst) {
+                        started_tx.send(()).expect("the waiter started");
+                    }
+                    thread_stored
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone()
+                },
+                |_| {
+                    thread_refresh_calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(None)
+                },
+                || thread_cleared.store(true, Ordering::Relaxed),
+            )
+        });
+
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the waiter reached the lock");
+        // Another request refreshed the token while this one was waiting.
+        *stored
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(token("fresh", Some("refresh-2"), 4_000));
+        drop(guard);
+
+        let access = handle
+            .join()
+            .expect("the waiter thread")
+            .expect("the waiter succeeds")
+            .expect("the token is present");
+        assert_eq!(access, "fresh");
+        assert_eq!(refresh_calls.load(Ordering::Relaxed), 0);
+        assert!(!cleared.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_forced_refresh_reuses_a_newer_token() {
+        let lock = Mutex::new(());
+        let cleared = AtomicBool::new(false);
+        let refresh_calls = AtomicUsize::new(0);
+        let newer = token("fresh", Some("refresh-2"), 4_000);
+        let access = force_refresh_flow(
+            1_000,
+            "stale",
+            &lock,
+            || Some(newer.clone()),
+            |_| {
+                refresh_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(None)
+            },
+            || cleared.store(true, Ordering::Relaxed),
+        )
+        .expect("the newer token is returned")
+        .expect("the token is present");
+        assert_eq!(access, "fresh");
+        assert_eq!(refresh_calls.load(Ordering::Relaxed), 0);
+        assert!(!cleared.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_forced_refresh_rotates_an_expired_stale_token() {
+        let lock = Mutex::new(());
+        let cleared = AtomicBool::new(false);
+        let expired = token("old", Some("refresh"), 500);
+        let rotated = token("new", Some("refresh-2"), 4_000);
+        let access = force_refresh_flow(
+            1_000,
+            "old",
+            &lock,
+            || Some(expired.clone()),
+            |tokens| {
+                assert_eq!(tokens.access_token, "old");
+                Ok(Some(rotated.clone()))
+            },
+            || cleared.store(true, Ordering::Relaxed),
+        )
+        .expect("the refresh succeeds")
+        .expect("the token is present");
+        assert_eq!(access, "new");
+        assert!(!cleared.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn retry_after_is_capped() {
+        assert_eq!(
+            parse_retry_after(Some("9999")),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(parse_retry_after(Some("0")), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after(Some("later")), None);
+    }
+
+    #[test]
+    fn a_permanent_http_error_is_not_retryable() {
+        let not_found = http_error(StatusCode::NOT_FOUND, None);
+        assert_eq!(not_found.status, Some(404));
+        assert!(!not_found.is_retryable());
+
+        let no_content = http_error(StatusCode::NO_CONTENT, None);
+        assert!(!no_content.is_retryable());
     }
 }

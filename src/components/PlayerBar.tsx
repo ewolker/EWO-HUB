@@ -1,11 +1,54 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type MouseEvent,
+} from "react";
 
 import { Icon } from "./Icon";
 import { useI18n } from "../i18n";
-import type { MediaTrack } from "../lib/types";
+import {
+  beginStreamLoad,
+  type AudioStreamPort,
+  type PendingStreamLoad,
+  type StreamLoadTimers,
+} from "../lib/audio-stream-loader";
+import {
+  initialStatus,
+  PlaybackRecovery,
+  transportMode,
+  transportShowsPause,
+  type RecoveryFailure,
+  type RecoveryPhase,
+  type RecoveryStatus,
+  type StreamLink,
+} from "../lib/playback-recovery";
 import { useHub } from "../state/app-state";
 
 const VOLUME_STEP = 0.05;
+/** A load that never produces metadata is a failure, not a frozen player. */
+const LOAD_TIMEOUT_MS = 20000;
+const STREAM_TIMERS: StreamLoadTimers = {
+  after: (callback, delayMs) => window.setTimeout(callback, delayMs),
+  cancel: (handle) => window.clearTimeout(handle),
+};
+
+/**
+ * Phases in which a pending recovery job owns the element: a reload by the
+ * declarative effect would race that job. `buffering` and `stalled` are not
+ * included because they can describe an ordinary resume with no job running.
+ */
+function recoveryOwnsLink(phase: RecoveryPhase): boolean {
+  return (
+    phase === "resolving" ||
+    phase === "retrying" ||
+    phase === "waiting-network" ||
+    phase === "failed"
+  );
+}
 
 function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "0:00";
@@ -31,6 +74,9 @@ export function PlayerBar() {
     setVolume,
     navigate,
     controlMedia,
+    refreshMediaStream,
+    registerPlaybackToggle,
+    reportTransportPlaying,
     setPlayback,
     setDockOpen,
     setDockTab,
@@ -49,53 +95,260 @@ export function PlayerBar() {
     volumeValue.current = volume;
   }, [volume]);
 
+  // The link that is currently in the element. The key includes the host
+  // revision, so a refreshed signature reloads even when its URL text is the
+  // same. `ownsElement` is set while the recovery adapter is loading, which
+  // keeps this effect from starting a second load for the same link.
+  const loadedKey = useRef<string | null>(null);
   const loadedTrackId = useRef<string | null>(null);
+  const positionValue = useRef(0);
+  const pendingLoad = useRef<PendingStreamLoad | null>(null);
+  const ownsElement = useRef(false);
+  const phaseValue = useRef<RecoveryPhase>("idle");
+  const [recoveryStatus, setRecoveryStatus] = useState<RecoveryStatus>(initialStatus);
 
-  // One place loads a track. Every caller starts at zero unless explicitly
-  // asked otherwise; no saved seek is ever used as a start position.
-  const loadTrack = useCallback(
-    (nextTrack: MediaTrack | null, src: string, startAt = 0) => {
+  /**
+   * Cancels the pending metadata wait. The promise rejects with `cancelled`,
+   * which the recovery treats as a stale job, and a late `loadedmetadata`
+   * event is ignored because the load is already settled.
+   */
+  const cancelPendingLoad = useCallback(() => {
+    const load = pendingLoad.current;
+    pendingLoad.current = null;
+    ownsElement.current = false;
+    load?.cancel();
+  }, []);
+
+  // Waits for metadata, restores the saved position and only then starts
+  // playback. A reload of the same URL is a full `load()` on purpose: an
+  // element that failed must fetch the resource again.
+  const loadStream = useCallback(
+    (trackId: string, link: StreamLink, position: number): Promise<void> => {
       const audio = audioRef.current;
-      if (!audio) return;
-      const id = nextTrack?.id ?? "";
-      const changed = loadedTrackId.current !== id;
-      if (audio.getAttribute("src") !== src) {
-        audio.src = src;
-        audio.load();
+      if (!audio) {
+        return Promise.reject({
+          code: "media",
+          retryable: true,
+        } satisfies RecoveryFailure);
       }
-      if (changed || startAt > 0) {
-        const limit = (nextTrack?.durationMs ?? 0) / 1000;
-        const start = changed ? clamp(startAt, 0, limit || 0) : startAt;
-        audio.currentTime = start;
-        setPlayback(0, limit);
-        setLyricLine(null);
+      cancelPendingLoad();
+      ownsElement.current = true;
+      loadedTrackId.current = trackId;
+      loadedKey.current = `${link.revision}:${link.url}`;
+
+      const port: AudioStreamPort = {
+        get errorCode() {
+          return audio.error?.code;
+        },
+        get duration() {
+          return audio.duration;
+        },
+        pause: () => audio.pause(),
+        setSource: (nextUrl) => {
+          audio.src = nextUrl;
+          audio.load();
+        },
+        play: () => audio.play(),
+        setPosition: (seconds) => {
+          audio.currentTime = seconds;
+        },
+        listen: (type, listener) => {
+          audio.addEventListener(type, listener);
+          return () => audio.removeEventListener(type, listener);
+        },
+      };
+
+      let settled = false;
+      let created: PendingStreamLoad | null = null;
+      created = beginStreamLoad({
+        audio: port,
+        url: link.url,
+        position,
+        timeoutMs: LOAD_TIMEOUT_MS,
+        timers: STREAM_TIMERS,
+        onPosition: (start, duration) => {
+          positionValue.current = start;
+          setPlayback(start, duration);
+        },
+        onSettled: () => {
+          settled = true;
+          if (pendingLoad.current === created) {
+            pendingLoad.current = null;
+            ownsElement.current = false;
+          }
+        },
+      });
+      pendingLoad.current = created;
+      // A scripted element may settle synchronously inside `setSource`.
+      if (settled) {
+        pendingLoad.current = null;
+        ownsElement.current = false;
       }
-      loadedTrackId.current = id;
+      return created.promise;
     },
-    [setPlayback, setLyricLine],
+    [cancelPendingLoad, setPlayback],
   );
+
+  const resolveStream = useCallback(
+    async (trackId: string): Promise<StreamLink> => {
+      const next = await refreshMediaStream(trackId);
+      if (!next.url) {
+        throw {
+          code: "api",
+          message: "the host returned no stream",
+          retryable: true,
+        } satisfies RecoveryFailure;
+      }
+      return { url: next.url, revision: next.streamRevision };
+    },
+    [refreshMediaStream],
+  );
+
+  const recovery = useMemo(
+    () =>
+      new PlaybackRecovery({
+        resolve: resolveStream,
+        load: loadStream,
+        schedule: (callback, delayMs) => window.setTimeout(callback, delayMs),
+        cancel: (handle) => window.clearTimeout(handle),
+        random: () => Math.random(),
+        isOnline: () => navigator.onLine !== false,
+        report: (status) => {
+          phaseValue.current = status.phase;
+          setRecoveryStatus(status);
+        },
+      }),
+    [resolveStream, loadStream],
+  );
+
+  /**
+   * A declarative `play()` rejection is not necessarily an autoplay block:
+   * the element may have hit an expired link or a decode error. The recovery
+   * classifies the DOM error and decides whether to reload or to ask for a
+   * fresh signature.
+   */
+  const handlePlayRejection = useCallback(
+    (trackId: string, error: unknown) => {
+      recovery.notifyPlayRejected(
+        trackId,
+        error,
+        audioRef.current?.error?.code,
+        positionValue.current,
+      );
+    },
+    [recovery],
+  );
+
+  useEffect(() => {
+    recovery.adopt(
+      track?.id ?? null,
+      url ? { url, revision: media?.streamRevision ?? 0 } : null,
+      playing,
+    );
+  }, [recovery, track?.id, url, media?.streamRevision, playing]);
+
+  useEffect(() => {
+    const online = () => recovery.notifyOnline();
+    const offline = () => recovery.notifyOffline();
+    window.addEventListener("online", online);
+    window.addEventListener("offline", offline);
+    return () => {
+      window.removeEventListener("online", online);
+      window.removeEventListener("offline", offline);
+    };
+  }, [recovery]);
+
+  useEffect(() => () => recovery.manualPause(), [recovery]);
 
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
     if (!url) {
+      // A close/unload must invalidate a metadata wait before the corresponding
+      // host state event arrives. `cancelPendingLoad` rejects the load, so a
+      // late `loadedmetadata` cannot start playback.
+      const hadSource = loadedKey.current !== null;
+      cancelPendingLoad();
       audio.pause();
+      if (hadSource) {
+        audio.removeAttribute("src");
+        audio.load();
+      }
+      loadedKey.current = null;
       loadedTrackId.current = null;
+      positionValue.current = 0;
       return;
     }
-    loadTrack(track, url, 0);
+    // A pause from anywhere (keyboard, dock, host command) must also cancel a
+    // recovery load that has not produced metadata yet; otherwise its handler
+    // would start playback after the pause.
+    if (!playing) cancelPendingLoad();
+    const trackId = track?.id ?? "";
+    const key = `${media?.streamRevision ?? 0}:${url}`;
+    const changed = loadedTrackId.current !== trackId;
+
+    // A new track belongs to a new recovery cycle: its first load is normal.
+    if (changed) {
+      cancelPendingLoad();
+      loadedTrackId.current = trackId;
+      loadedKey.current = key;
+      audio.src = url;
+      audio.load();
+      positionValue.current = 0;
+      setPlayback(0, (track?.durationMs ?? 0) / 1000);
+      setLyricLine(null);
+      if (playing) {
+        const attempt = audio.play();
+        attempt?.catch((error: unknown) => handlePlayRejection(trackId, error));
+      } else {
+        audio.pause();
+      }
+      return;
+    }
+
+    if (loadedKey.current === key) {
+      if (!playing) {
+        audio.pause();
+        return;
+      }
+      if (ownsElement.current || recoveryOwnsLink(phaseValue.current)) return;
+      if (audio.error) {
+        // `play()` cannot revive a resource that failed to load; ask recovery
+        // for a fresh attempt instead of leaving the element dead.
+        recovery.manualPlay();
+        return;
+      }
+      if (audio.paused) {
+        const attempt = audio.play();
+        attempt?.catch((error: unknown) => handlePlayRejection(trackId, error));
+      }
+      return;
+    }
+
+    // The same track got a new link. While recovery is active it loads the
+    // link itself; otherwise this is an external refresh and the shell loads it.
+    if (ownsElement.current || recoveryOwnsLink(phaseValue.current)) return;
+    loadedKey.current = key;
+    audio.src = url;
+    audio.load();
     if (playing) {
       const attempt = audio.play();
-      if (attempt) {
-        attempt.catch(() => {
-          if (audio.getAttribute("src") !== url) return;
-          void controlMedia("pause");
-        });
-      }
+      attempt?.catch((error: unknown) => handlePlayRejection(trackId, error));
     } else {
       audio.pause();
     }
-  }, [url, playing, track, loadTrack, controlMedia]);
+  }, [
+    url,
+    media?.streamRevision,
+    playing,
+    track?.id,
+    track?.durationMs,
+    recovery,
+    cancelPendingLoad,
+    handlePlayRejection,
+    setPlayback,
+    setLyricLine,
+  ]);
 
   useEffect(() => {
     if (audioRef.current) audioRef.current.volume = volume;
@@ -112,11 +365,13 @@ export function PlayerBar() {
       if (!Number.isFinite(limit) || limit <= 0) return;
       const next = clamp(detail.seconds, 0, limit);
       audio.currentTime = next;
+      positionValue.current = next;
+      recovery.notePosition(next);
       setPlayback(next, audio.duration);
     };
     window.addEventListener("hub://seek", onSeek);
     return () => window.removeEventListener("hub://seek", onSeek);
-  }, [track, media?.preview, total, setPlayback]);
+  }, [track, media?.preview, total, setPlayback, recovery]);
 
   const changeVolume = (next: number) => {
     const value = clamp(next, 0, 1);
@@ -131,6 +386,93 @@ export function PlayerBar() {
     if (!media?.owner) return;
     navigate({ name: "module", id: media.owner, action, token: Date.now() });
   };
+
+  const describeRecovery = (status: RecoveryStatus): string => {
+    switch (status.phase) {
+      case "resolving":
+        return status.reason === "decode"
+          ? t("player.recoveryDecode")
+          : t("player.recoveryResolving");
+      case "buffering":
+        return t("player.recoveryBuffering");
+      case "stalled":
+        return t("player.recoveryStalled");
+      case "retrying": {
+        const seconds = Math.max(1, Math.round((status.retryInMs ?? 1000) / 1000));
+        return t("player.recoveryRetrying", { seconds });
+      }
+      case "waiting-network":
+        return t("player.recoveryWaiting");
+      case "failed":
+        if (status.reason === "auth") return t("player.recoveryAuth");
+        if (status.reason === "blocked") return t("player.recoveryBlocked");
+        return t("player.recoveryFailed");
+      default:
+        return "";
+    }
+  };
+
+  const recoveryVisible =
+    recoveryStatus.phase === "resolving" ||
+    recoveryStatus.phase === "buffering" ||
+    recoveryStatus.phase === "stalled" ||
+    recoveryStatus.phase === "retrying" ||
+    recoveryStatus.phase === "waiting-network" ||
+    recoveryStatus.phase === "failed";
+  const recoveryLine = describeRecovery(recoveryStatus);
+
+  const retryNow = useCallback(() => {
+    cancelPendingLoad();
+    if (!playing) void controlMedia("play");
+    recovery.manualPlay();
+  }, [cancelPendingLoad, controlMedia, playing, recovery]);
+
+  const haltRecovery = useCallback(() => {
+    cancelPendingLoad();
+    recovery.manualPause();
+  }, [cancelPendingLoad, recovery]);
+
+  /**
+   * The only user Play/Pause implementation. The player button, the global
+   * Space shortcut and the command palette all reach this function through
+   * `togglePlayback`, so `failed` is always retried instead of toggled.
+   */
+  const toggleTransport = useCallback(() => {
+    const mode = transportMode(recoveryStatus.phase, playing);
+    if (mode === "retry") {
+      retryNow();
+      return;
+    }
+    if (mode === "pause") haltRecovery();
+    void controlMedia(mode);
+  }, [controlMedia, haltRecovery, playing, recoveryStatus.phase, retryNow]);
+  const transportPlaying = transportShowsPause(recoveryStatus.phase, playing);
+
+  const changeTrack = useCallback(
+    (action: "previous" | "next" | "stop") => {
+      // A skip/close must invalidate a pending recovery load immediately, not
+      // only after the host state event arrives over IPC.
+      haltRecovery();
+      void controlMedia(action);
+    },
+    [controlMedia, haltRecovery],
+  );
+
+  useEffect(() => {
+    registerPlaybackToggle(toggleTransport);
+    return () => registerPlaybackToggle(null);
+  }, [registerPlaybackToggle, toggleTransport]);
+
+  useEffect(() => {
+    reportTransportPlaying(transportPlaying);
+  }, [reportTransportPlaying, transportPlaying]);
+
+  useEffect(
+    () => () => {
+      reportTransportPlaying(false);
+    },
+    [reportTransportPlaying],
+  );
 
   const repeatLabel =
     media?.repeat === "one"
@@ -179,17 +521,37 @@ export function PlayerBar() {
         <audio
           ref={audioRef}
           preload="metadata"
-          onTimeUpdate={(event) => setPlayback(event.currentTarget.currentTime, event.currentTarget.duration)}
+          onTimeUpdate={(event) => {
+            const value = event.currentTarget.currentTime;
+            positionValue.current = value;
+            recovery.notePosition(value);
+            setPlayback(value, event.currentTarget.duration);
+          }}
           onLoadedMetadata={(event) => {
             if (Number.isFinite(event.currentTarget.duration)) {
               setPlayback(event.currentTarget.currentTime, event.currentTarget.duration);
             }
           }}
+          onWaiting={() => {
+            if (track && url) recovery.notifyStalled(track.id, positionValue.current);
+          }}
+          onStalled={() => {
+            if (track && url) recovery.notifyStalled(track.id, positionValue.current);
+          }}
+          onPlaying={() => {
+            if (track) recovery.notifyPlaying(track.id);
+          }}
           onEnded={() =>
             void controlMedia((media?.queue.length ?? 0) > 1 || media?.station ? "ended" : "stop")
           }
-          onError={() => {
-            if (media?.playing) void controlMedia("pause");
+          onError={(event) => {
+            if (track && playing) {
+              recovery.notifyMediaError(
+                track.id,
+                event.currentTarget.error?.code ?? 0,
+                positionValue.current,
+              );
+            }
           }}
         />
 
@@ -225,6 +587,27 @@ export function PlayerBar() {
               {media?.error ? (
                 <div className="player-sub player-error" title={media.error}>
                   {media.error}
+                </div>
+              ) : recoveryVisible ? (
+                <div
+                  className={`player-sub player-recovery${
+                    recoveryStatus.phase === "failed" ? " player-recovery-failed" : ""
+                  }`}
+                  title={recoveryLine}
+                >
+                  <span className="player-recovery-text">{recoveryLine}</span>
+                  {recoveryStatus.phase === "failed" ? (
+                    <button type="button" className="player-retry player-link" onClick={retryNow}>
+                      {t("player.recoveryRetry")}
+                    </button>
+                  ) : recoveryStatus.phase === "retrying" ? (
+                    <span className="player-recovery-attempt">
+                      {t("player.recoveryAttempt", {
+                        attempt: recoveryStatus.attempt,
+                        total: recoveryStatus.maxAttempts,
+                      })}
+                    </span>
+                  ) : null}
                 </div>
               ) : (
                 <div className="player-sub">
@@ -279,7 +662,7 @@ export function PlayerBar() {
               <button
                 type="button"
                 className="player-btn"
-                onClick={() => void controlMedia("previous")}
+                onClick={() => changeTrack("previous")}
                 data-tip={t("player.previous")}
                 aria-label={t("player.previous")}
               >
@@ -288,16 +671,16 @@ export function PlayerBar() {
               <button
                 type="button"
                 className="player-btn player-btn-main"
-                onClick={() => void controlMedia("toggle")}
-                data-tip={playing ? t("player.pause") : t("player.play")}
-                aria-label={playing ? t("player.pause") : t("player.play")}
+                onClick={toggleTransport}
+                data-tip={transportPlaying ? t("player.pause") : t("player.play")}
+                aria-label={transportPlaying ? t("player.pause") : t("player.play")}
               >
-                <Icon name={playing ? "pause" : "play"} />
+                <Icon name={transportPlaying ? "pause" : "play"} />
               </button>
               <button
                 type="button"
                 className="player-btn"
-                onClick={() => void controlMedia("next")}
+                onClick={() => changeTrack("next")}
                 data-tip={t("player.next")}
                 aria-label={t("player.next")}
               >
@@ -413,7 +796,7 @@ export function PlayerBar() {
             <button
               type="button"
               className="player-btn"
-              onClick={() => void controlMedia("stop")}
+              onClick={() => changeTrack("stop")}
               data-tip={t("player.close")}
               aria-label={t("player.close")}
             >

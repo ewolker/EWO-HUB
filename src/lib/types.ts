@@ -262,6 +262,8 @@ export interface MediaState {
   shuffle: boolean;
   repeat: "off" | "all" | "one" | "";
   revision: number;
+  /** Bumped when the playable link of the current track changes. */
+  streamRevision: number;
 }
 
 /** Summary of an `.ehub` package shown before installation. */

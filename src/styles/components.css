@@ -972,6 +972,40 @@
   color: var(--amber);
 }
 
+.player-recovery {
+  color: var(--accent);
+}
+
+.player-recovery-failed {
+  color: var(--amber);
+}
+
+.player-recovery-text {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.player-recovery-attempt {
+  flex: none;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.player-retry {
+  flex: none;
+  color: var(--accent);
+  font-size: 9px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.player-retry:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .player-queue {
   color: var(--text-faint);
   font-variant-numeric: tabular-nums;

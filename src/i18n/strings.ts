@@ -276,6 +276,17 @@ const en = {
   "player.lyricsNote": "the text comes from the source above and is not synchronised with the stream",
   "player.seekHint": "←/→ seek 5 s · Shift ←/→ seek 30 s · wheel on volume",
   "player.trackNumber": "{{index}} of {{total}}",
+  "player.recoveryResolving": "refreshing the stream...",
+  "player.recoveryBuffering": "buffering...",
+  "player.recoveryStalled": "connection lost, resuming...",
+  "player.recoveryRetrying": "retrying in {{seconds}} s",
+  "player.recoveryWaiting": "no network, waiting...",
+  "player.recoveryFailed": "playback interrupted",
+  "player.recoveryAttempt": "attempt {{attempt}} of {{total}}",
+  "player.recoveryRetry": "retry",
+  "player.recoveryAuth": "session expired, sign in again",
+  "player.recoveryBlocked": "press play to resume",
+  "player.recoveryDecode": "the stream link expired",
 };
 
 const ru: Record<keyof typeof en, string> = {
@@ -552,6 +563,17 @@ const ru: Record<keyof typeof en, string> = {
   "player.lyricsNote": "текст взят из источника выше и не синхронизирован с потоком",
   "player.seekHint": "←/→ перемотка на 5 с · Shift ←/→ на 30 с · колесо на громкости",
   "player.trackNumber": "{{index}} из {{total}}",
+  "player.recoveryResolving": "обновление потока...",
+  "player.recoveryBuffering": "буферизация...",
+  "player.recoveryStalled": "связь потеряна, продолжаем...",
+  "player.recoveryRetrying": "повтор через {{seconds}} с",
+  "player.recoveryWaiting": "нет сети, ожидание...",
+  "player.recoveryFailed": "воспроизведение прервано",
+  "player.recoveryAttempt": "попытка {{attempt}} из {{total}}",
+  "player.recoveryRetry": "повторить",
+  "player.recoveryAuth": "сеанс истёк, войдите снова",
+  "player.recoveryBlocked": "нажмите «играть»",
+  "player.recoveryDecode": "ссылка на поток устарела",
 };
 
 export const STRINGS = { en, ru };

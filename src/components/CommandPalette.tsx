@@ -16,7 +16,8 @@ export function CommandPalette() {
     overlay,
     setOverlay,
     navigate,
-    media,
+    transportPlaying,
+    togglePlayback,
     controlMedia,
     setDockTab,
     ui,
@@ -35,9 +36,9 @@ export function CommandPalette() {
       { id: "settings", label: t("nav.settings"), group: t("palette.sections"), run: () => navigate({ name: "settings" }) },
       {
         id: "toggle",
-        label: media?.playing ? t("player.pause") : t("player.play"),
+        label: transportPlaying ? t("player.pause") : t("player.play"),
         group: t("palette.player"),
-        run: () => void controlMedia("toggle"),
+        run: togglePlayback,
       },
       { id: "next", label: t("player.next"), group: t("palette.player"), run: () => void controlMedia("next") },
       { id: "previous", label: t("player.previous"), group: t("palette.player"), run: () => void controlMedia("previous") },
@@ -78,7 +79,7 @@ export function CommandPalette() {
       });
     }
     return list;
-  }, [t, navigate, media?.playing, controlMedia, setDockTab, ui.sidebarCollapsed, setSidebarCollapsed, modules, query]);
+  }, [t, navigate, transportPlaying, togglePlayback, controlMedia, setDockTab, ui.sidebarCollapsed, setSidebarCollapsed, modules, query]);
 
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();

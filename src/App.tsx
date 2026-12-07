@@ -42,7 +42,7 @@ function Shell() {
     volume,
     setVolume,
     seek,
-    controlMedia,
+    togglePlayback,
   } = useHub();
   const [wallpaperUrl, setWallpaperUrl] = useState<string | null>(null);
   const [customBase, setCustomBase] = useState("terminal");
@@ -192,7 +192,7 @@ function Shell() {
         case "Space":
           if (focusedButton) return;
           event.preventDefault();
-          void controlMedia("toggle");
+          togglePlayback();
           break;
         case "ArrowLeft":
           event.preventDefault();
@@ -247,7 +247,7 @@ function Shell() {
     setVolume,
     seek,
     media?.track?.id,
-    controlMedia,
+    togglePlayback,
   ]);
 
   return (

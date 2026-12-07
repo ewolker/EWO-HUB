@@ -62,6 +62,14 @@ interface HubContextValue {
   saveSettings: (next: Settings) => Promise<void>;
   patchSettings: (patch: Partial<Settings>) => void;
   controlMedia: (action: string) => Promise<MediaState | null>;
+  /** Re-resolves the current link; failures are handled by the player. */
+  refreshMediaStream: (trackId: string) => Promise<MediaState>;
+  /** Recovery-aware transport state shared by the keyboard and palette. */
+  transportPlaying: boolean;
+  /** Runs the single Play/Pause implementation registered by PlayerBar. */
+  togglePlayback: () => void;
+  registerPlaybackToggle: (handler: (() => void) | null) => void;
+  reportTransportPlaying: (playing: boolean) => void;
   restoreQueue: (queue: MediaTrack[], index: number) => Promise<void>;
   setPlayback: (position: number, duration: number) => void;
   seek: (trackId: string, seconds: number) => void;
@@ -104,6 +112,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [toastAction, setToastAction] = useState<ToastAction | null>(null);
   const [overlay, setOverlay] = useState<"palette" | null>(null);
+  const [transportPlaying, setTransportPlaying] = useState(false);
+  const playbackToggle = useRef<(() => void) | null>(null);
   const settingsTimer = useRef<number | null>(null);
   const pendingSettings = useRef<Settings | null>(null);
   const settingsRef = useRef<Settings | null>(null);
@@ -221,6 +231,31 @@ export function AppProvider({ children }: { children: ReactNode }) {
     },
     [notify],
   );
+
+  const refreshMediaStream = useCallback(async (trackId: string): Promise<MediaState> => {
+    const next = await hub.refreshMediaStream(trackId);
+    setMedia(next);
+    return next;
+  }, []);
+
+  // PlayerBar owns the single audio element and the recovery state machine.
+  // Every other Play/Pause entry point goes through this one registered
+  // handler, so a `failed` recovery is retried instead of being paused.
+  const togglePlayback = useCallback(() => {
+    if (playbackToggle.current) {
+      playbackToggle.current();
+      return;
+    }
+    void controlMedia("toggle");
+  }, [controlMedia]);
+
+  const registerPlaybackToggle = useCallback((handler: (() => void) | null) => {
+    playbackToggle.current = handler;
+  }, []);
+
+  const reportTransportPlaying = useCallback((playing: boolean) => {
+    setTransportPlaying(playing);
+  }, []);
 
   const restoreQueue = useCallback(
     async (queue: MediaTrack[], index: number) => {
@@ -378,6 +413,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       saveSettings,
       patchSettings,
       controlMedia,
+      refreshMediaStream,
+      transportPlaying,
+      togglePlayback,
+      registerPlaybackToggle,
+      reportTransportPlaying,
       restoreQueue,
       setPlayback,
       seek,
@@ -416,6 +456,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       saveSettings,
       patchSettings,
       controlMedia,
+      refreshMediaStream,
+      transportPlaying,
+      togglePlayback,
+      registerPlaybackToggle,
+      reportTransportPlaying,
       restoreQueue,
       setPlayback,
       seek,

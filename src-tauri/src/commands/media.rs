@@ -9,6 +9,47 @@ use tauri::State;
 use crate::core::app::AppContext;
 use crate::core::error::{AppError, AppResult};
 use crate::plugin::services::media::{MediaState, StepReason};
+use crate::plugin::services::music::ServiceError;
+
+/// Serializable failure of a stream refresh.
+///
+/// The interface needs more than a text message: it decides whether a retry
+/// may succeed, and how long a `429` asked it to wait. No URL or token is part
+/// of this payload.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaStreamError {
+    pub code: String,
+    pub message: String,
+    pub status: Option<u16>,
+    pub retry_after_ms: Option<u64>,
+    pub retryable: bool,
+}
+
+impl MediaStreamError {
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            code: "internal".to_string(),
+            message: message.into(),
+            status: None,
+            retry_after_ms: None,
+            retryable: false,
+        }
+    }
+}
+
+impl From<ServiceError> for MediaStreamError {
+    fn from(error: ServiceError) -> Self {
+        let retry_after_ms = error.retry_after_ms();
+        Self {
+            retryable: error.is_retryable(),
+            code: error.code.to_string(),
+            message: error.message,
+            status: error.status,
+            retry_after_ms,
+        }
+    }
+}
 
 /// Current state of the shared player.
 #[tauri::command]
@@ -79,6 +120,23 @@ pub async fn control_media(
             "unknown player command '{other}'"
         ))),
     }
+}
+
+/// Resolves a fresh stream link for the current track.
+///
+/// Playback recovery calls this after a network error. The command is a thin
+/// wrapper: the service checks that the track is still current, resolves one
+/// forced link and never touches the queue or the index.
+#[tauri::command]
+pub async fn refresh_media_stream(
+    context: State<'_, AppContext>,
+    track_id: String,
+) -> Result<MediaState, MediaStreamError> {
+    let media = context.inner().media.clone();
+    tauri::async_runtime::spawn_blocking(move || media.refresh_current_stream(&track_id))
+        .await
+        .map_err(|err| MediaStreamError::internal(format!("player task failed: {err}")))?
+        .map_err(MediaStreamError::from)
 }
 
 fn parse_index(action: &str, part: usize, max: Option<usize>) -> AppResult<usize> {
