@@ -15,6 +15,7 @@ use crate::plugin::services::media::{
     default_source, MediaService, MediaState, MediaTrack, StepReason,
 };
 use crate::plugin::services::music::MusicService;
+use crate::plugin::services::source::LOCAL_SOURCE;
 use crate::plugin::services::track::TrackKey;
 
 /// Fuel budget granted to a single plugin call.
@@ -690,13 +691,32 @@ fn media_call(
 ///
 /// A module sees which track plays and whether it is a preview, but the URL
 /// stays inside the host: the interface receives it through a separate IPC
-/// command that is not reachable from the sandbox.
+/// command that is not reachable from the sandbox. The artwork URL of a local
+/// file is removed as well, because it is an encoded file-system path that no
+/// sandboxed module has any use for.
 fn media_view(state: MediaState) -> Result<Value, i32> {
     let mut value = serde_json::to_value(state).map_err(|_| -6)?;
     if let Some(object) = value.as_object_mut() {
         object.remove("url");
+        if let Some(track) = object.get_mut("track") {
+            hide_local_cover(track);
+        }
+        if let Some(queue) = object.get_mut("queue").and_then(Value::as_array_mut) {
+            for item in queue {
+                hide_local_cover(item);
+            }
+        }
     }
     Ok(value)
+}
+
+fn hide_local_cover(track: &mut Value) {
+    let Some(object) = track.as_object_mut() else {
+        return;
+    };
+    if object.get("source").and_then(Value::as_str) == Some(LOCAL_SOURCE) {
+        object.remove("coverUrl");
+    }
 }
 
 /// Payload of the built-in `metrics` service.
@@ -799,6 +819,39 @@ mod tests {
     #[test]
     fn a_service_error_is_passed_through_without_serializing() {
         assert_eq!(encode_response(Err(-2), 1024), Err(-2));
+    }
+
+    #[test]
+    fn a_module_view_hides_the_stream_and_local_artwork_urls() {
+        let local = MediaTrack {
+            id: "local".to_string(),
+            source: LOCAL_SOURCE.to_string(),
+            title: "local".to_string(),
+            cover_url: Some("http://asset.localhost/C%3A%5Cmusic%5Ccover.jpg".to_string()),
+            ..Default::default()
+        };
+        let yandex = MediaTrack {
+            id: "yandex".to_string(),
+            source: "yandex".to_string(),
+            title: "yandex".to_string(),
+            cover_url: Some("https://avatars.yandex.net/cover.jpg".to_string()),
+            ..Default::default()
+        };
+        let state = MediaState {
+            url: Some("http://asset.localhost/C%3A%5Cmusic%5Csong.mp3".to_string()),
+            track: Some(local.clone()),
+            queue: vec![local, yandex],
+            ..Default::default()
+        };
+
+        let value = media_view(state).expect("the view serializes");
+        assert!(value.get("url").is_none());
+        assert!(value["track"].get("coverUrl").is_none());
+        assert!(value["queue"][0].get("coverUrl").is_none());
+        assert_eq!(
+            value["queue"][1]["coverUrl"],
+            "https://avatars.yandex.net/cover.jpg"
+        );
     }
 
     #[test]

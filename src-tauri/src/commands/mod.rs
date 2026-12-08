@@ -1,5 +1,6 @@
 pub mod app;
 pub mod diagnostics;
+pub mod local_music;
 pub mod media;
 pub mod modules;
 pub mod settings;

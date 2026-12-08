@@ -26,8 +26,9 @@ use serde_json::{json, Value};
 
 use super::cursor::{self, hmac_sha256, PageStore};
 use super::genius;
+use super::local::LocalStreamProvider;
 use super::provider_meters::{ProviderMeters, ProviderOutcome};
-use super::source::{SourceCapability, SourceRegistry, YANDEX_SOURCE};
+use super::source::{SourceCapability, SourceRegistry, LOCAL_SOURCE, YANDEX_SOURCE};
 use super::stream_cache::{PreparedStream, StreamCache, StreamResolver};
 use super::track::TrackKey;
 use crate::core::config::ConfigStore;
@@ -272,6 +273,9 @@ pub struct MusicService {
     /// startup; adding a provider later means registering a descriptor and an
     /// adapter branch, not changing the shared player.
     sources: SourceRegistry,
+    /// Adapter of the local file source. It is attached during bootstrap and
+    /// is absent only in tests that never touch local playback.
+    local_streams: Mutex<Option<Arc<dyn LocalStreamProvider>>>,
     /// Short-lived ordered snapshots of the liked identifiers. The host keeps
     /// them so a changing account cannot reorder or duplicate a page session.
     liked_pages: PageStore<String>,
@@ -304,7 +308,8 @@ impl MusicService {
             pending: Mutex::new(None),
             refresh_lock: Mutex::new(()),
             streams: StreamCache::new(STREAM_CACHE_CAPACITY, STREAM_CACHE_TTL),
-            sources: SourceRegistry::with_yandex(),
+            sources: SourceRegistry::with_builtins(),
+            local_streams: Mutex::new(None),
             liked_pages: PageStore::new(),
             config,
             meters: ProviderMeters::new(),
@@ -350,6 +355,23 @@ impl MusicService {
     /// only afterwards; playback never scans module manifests for providers.
     pub fn sources(&self) -> &SourceRegistry {
         &self.sources
+    }
+
+    /// Attaches the local adapter once the library and the window scope are
+    /// ready. Replacing it is safe; the stream cache keeps the prepared URLs.
+    pub fn attach_local_streams(&self, provider: Arc<dyn LocalStreamProvider>) {
+        let mut slot = self
+            .local_streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(provider);
+    }
+
+    fn local_streams(&self) -> Option<Arc<dyn LocalStreamProvider>> {
+        self.local_streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Executes one operation requested by a module.
@@ -2158,6 +2180,18 @@ impl MusicService {
         let descriptor = self
             .sources
             .require_capability(key.source(), SourceCapability::Stream)?;
+        if descriptor.id.as_str() == LOCAL_SOURCE {
+            let provider = self.local_streams().ok_or_else(|| {
+                ServiceError::new("internal", "the local library is not available")
+            })?;
+            // The local adapter performs its own identifier validation and
+            // availability check. Everything below this point is Yandex-only,
+            // so a missing local file can never be resolved through the cloud
+            // account.
+            return self
+                .streams
+                .resolve(key, force, || provider.prepare_stream(key.track_id()));
+        }
         if descriptor.id.as_str() != YANDEX_SOURCE {
             // A descriptor without an adapter branch is a programming error:
             // registering a source must be paired with its implementation.
@@ -4273,5 +4307,76 @@ plain: |-
 
         let no_content = http_error(StatusCode::NO_CONTENT, None);
         assert!(!no_content.is_retryable());
+    }
+
+    struct CountingLocal {
+        calls: AtomicUsize,
+        error: bool,
+    }
+
+    impl CountingLocal {
+        fn new(error: bool) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                error,
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl LocalStreamProvider for CountingLocal {
+        fn prepare_stream(&self, _track_id: &str) -> Result<PreparedStream, ServiceError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.error {
+                return Err(ServiceError::new("unavailable", "local file is missing"));
+            }
+            Ok(PreparedStream {
+                url: "http://asset.localhost/local-test".to_string(),
+                preview: false,
+            })
+        }
+    }
+
+    fn local_music_service(name: &str) -> MusicService {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!("project-hub-music-{name}-{stamp}"));
+        MusicService::new(dir.join("secrets").join("yandex-music.bin")).expect("music")
+    }
+
+    #[test]
+    fn a_local_stream_uses_the_local_adapter_and_the_shared_cache() {
+        let service = local_music_service("local-stream");
+        let provider = Arc::new(CountingLocal::new(false));
+        service.attach_local_streams(provider.clone());
+        let key = TrackKey::new("local", "a".repeat(64));
+
+        let first = service.stream_url_cached(&key, false).expect("first");
+        let second = service.stream_url_cached(&key, false).expect("second");
+        assert_eq!(first.url, "http://asset.localhost/local-test");
+        assert_eq!(second.url, first.url);
+        assert_eq!(provider.calls(), 1, "the second call uses the cache");
+
+        service.stream_url_cached(&key, true).expect("forced");
+        assert_eq!(provider.calls(), 2, "a forced refresh asks the adapter");
+    }
+
+    #[test]
+    fn an_unavailable_local_stream_never_falls_back_to_yandex() {
+        let service = local_music_service("local-unavailable");
+        let provider = Arc::new(CountingLocal::new(true));
+        service.attach_local_streams(provider.clone());
+        let key = TrackKey::new("local", "b".repeat(64));
+
+        let error = service
+            .stream_url_cached(&key, false)
+            .expect_err("the local adapter must report the failure");
+        assert_eq!(error.code, "unavailable");
+        assert_eq!(provider.calls(), 1);
     }
 }

@@ -14,6 +14,8 @@ use crate::core::state::AppPhase;
 use crate::plugin::api::CORE_API_VERSION;
 use crate::plugin::host::MetricsSnapshot;
 use crate::plugin::manager::PluginManager;
+use crate::plugin::services::local::LocalLibrary;
+use crate::plugin::services::local_music::{LocalMusicService, LocalStreams};
 use crate::plugin::services::media::MediaService;
 use crate::plugin::services::music::MusicService;
 
@@ -26,6 +28,8 @@ pub struct AppContext {
     pub metrics: Arc<RwLock<MetricsSnapshot>>,
     pub music: Arc<MusicService>,
     pub media: Arc<MediaService>,
+    /// Local file source of the shell. Modules never receive this service.
+    pub local_music: Arc<LocalMusicService>,
     pub phase: RwLock<AppPhase>,
     pub startup_ms: AtomicU64,
     pub started: Instant,
@@ -50,12 +54,14 @@ impl AppContext {
         let logs_dir = data_dir.join("logs");
         let themes_dir = data_dir.join("themes");
         let wallpapers_dir = data_dir.join("wallpapers");
+        let music_dir = data_dir.join("music");
         for dir in [
             &plugins_dir,
             &state_dir,
             &logs_dir,
             &themes_dir,
             &wallpapers_dir,
+            &music_dir,
         ] {
             std::fs::create_dir_all(dir)?;
         }
@@ -86,6 +92,14 @@ impl AppContext {
             music.clone(),
             data_dir.join("media-history.json"),
         ));
+
+        // The local source is a shell feature: the library owns the files and
+        // the asset scope, while the shared player only sees a prepared URL.
+        let local_library = Arc::new(LocalLibrary::open(music_dir)?);
+        let local_streams = Arc::new(LocalStreams::new(app.clone(), local_library));
+        local_streams.restore_permissions();
+        music.attach_local_streams(local_streams.clone());
+        let local_music = Arc::new(LocalMusicService::new(local_streams, media.clone()));
 
         let plugins = Arc::new(PluginManager::new(
             app.clone(),
@@ -135,6 +149,7 @@ impl AppContext {
             metrics,
             music,
             media,
+            local_music,
             phase: RwLock::new(AppPhase::Ready),
             startup_ms: AtomicU64::new(startup_ms as u64),
             started,

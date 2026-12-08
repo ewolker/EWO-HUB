@@ -199,6 +199,39 @@ export interface MediaTrack {
   liked?: boolean;
 }
 
+/** A row of the local library. The file path stays inside the host. */
+export interface LocalTrack {
+  id: string;
+  title: string;
+  artist: string;
+  album?: string | null;
+  albumArtist?: string | null;
+  trackNumber?: number | null;
+  year?: number | null;
+  genre?: string | null;
+  durationMs?: number | null;
+  /** Opaque `asset:` URL of the cached artwork. */
+  coverUrl?: string | null;
+  available: boolean;
+}
+
+export interface LocalImportFailure {
+  name: string;
+  message: string;
+}
+
+export interface LocalImportReport {
+  canceled: boolean;
+  imported: number;
+  duplicates: number;
+  failed: LocalImportFailure[];
+}
+
+export interface LocalImportResult {
+  report: LocalImportReport;
+  tracks: LocalTrack[];
+}
+
 export interface TrackLyrics {
   trackId: string;
   source: "yandex" | "genius" | "lyricsovh" | null;

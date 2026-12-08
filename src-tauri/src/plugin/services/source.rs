@@ -16,6 +16,9 @@ use super::music::ServiceError;
 /// Identifier of the built-in Yandex Music source.
 pub const YANDEX_SOURCE: &str = "yandex";
 
+/// Identifier of the local file source owned by the host.
+pub const LOCAL_SOURCE: &str = "local";
+
 /// Stable identifier of a music source.
 ///
 /// Identifiers are lower-case technical strings, never display names: renaming
@@ -73,6 +76,12 @@ impl SourceId {
     /// The built-in Yandex Music source.
     pub fn yandex() -> Self {
         Self(YANDEX_SOURCE.to_string())
+    }
+
+    /// The local file source. Its catalogue lives on this machine, so it has
+    /// no account operations.
+    pub fn local() -> Self {
+        Self(LOCAL_SOURCE.to_string())
     }
 
     pub fn as_str(&self) -> &str {
@@ -193,6 +202,18 @@ impl SourceDescriptor {
         )
     }
 
+    /// Files chosen by the user. The host exposes metadata and a playable
+    /// stream; search, likes and radio have no local meaning.
+    pub fn local() -> Self {
+        Self::new(
+            SourceId::local(),
+            "Local files",
+            SourceCapabilities::none()
+                .with(SourceCapability::Stream)
+                .with(SourceCapability::Metadata),
+        )
+    }
+
     pub const fn supports(&self, capability: SourceCapability) -> bool {
         self.capabilities.supports(capability)
     }
@@ -232,13 +253,23 @@ impl SourceRegistry {
         }
     }
 
-    /// Registry used by the production host: Yandex Music is the first and
-    /// currently the only fully implemented source.
+    /// Registry used by the production host: Yandex Music is the first fully
+    /// implemented source.
     pub fn with_yandex() -> Self {
         let mut registry = Self::new();
         registry
             .descriptors
             .insert(SourceId::yandex(), SourceDescriptor::yandex());
+        registry
+    }
+
+    /// Production registry: the cloud account plus the files owned by this
+    /// machine. Both are registered during startup, before any playback.
+    pub fn with_builtins() -> Self {
+        let mut registry = Self::with_yandex();
+        registry
+            .descriptors
+            .insert(SourceId::local(), SourceDescriptor::local());
         registry
     }
 
@@ -327,6 +358,22 @@ mod tests {
             );
         }
         assert_eq!(registry.len(), 1);
+    }
+
+    #[test]
+    fn local_is_registered_with_stream_and_metadata_only() {
+        let registry = SourceRegistry::with_builtins();
+        let descriptor = registry
+            .get(&SourceId::local())
+            .expect("local is registered");
+
+        assert_eq!(registry.len(), 2);
+        assert_eq!(descriptor.name, "Local files");
+        assert!(descriptor.supports(SourceCapability::Stream));
+        assert!(descriptor.supports(SourceCapability::Metadata));
+        assert!(!descriptor.supports(SourceCapability::Search));
+        assert!(!descriptor.supports(SourceCapability::Likes));
+        assert!(!descriptor.supports(SourceCapability::Radio));
     }
 
     #[test]

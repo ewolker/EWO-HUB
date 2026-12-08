@@ -1222,6 +1222,60 @@ impl MediaService {
         }
     }
 
+    /// Drops every queue entry of `key` after its record was removed from a
+    /// source library. The current link and position are kept when another
+    /// track plays. If the removed recording is playing, the session stops:
+    /// silently switching to a neighbour would be surprising after a delete.
+    pub fn forget_track(self: &Arc<Self>, key: &TrackKey) -> MediaState {
+        let mut state = self.lock();
+        if state
+            .track
+            .as_ref()
+            .is_some_and(|track| track.same_key(key))
+        {
+            drop(state);
+            return self.stop();
+        }
+        let before = state.queue.len();
+        state.queue.retain(|track| !track.same_key(key));
+        if state.queue.len() == before {
+            return state.clone();
+        }
+        if let Some(current) = state.track.as_ref().map(MediaTrack::key) {
+            state.index = state
+                .queue
+                .iter()
+                .position(|track| track.same_key(&current))
+                .unwrap_or(0);
+        } else {
+            state.index = 0;
+        }
+        state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let snapshot = state.clone();
+        drop(state);
+        self.publish(snapshot.clone());
+        self.maybe_prefetch_stream();
+        snapshot
+    }
+
+    /// Appends a track to the existing queue without interrupting playback.
+    ///
+    /// The shell uses it for "add to queue". When there is no session the
+    /// caller starts one instead; the player does not invent an owner here.
+    pub fn append_to_queue(self: &Arc<Self>, track: MediaTrack) -> MediaState {
+        let mut state = self.lock();
+        if state.track.is_none() {
+            return state.clone();
+        }
+        state.queue.push(track);
+        state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let snapshot = state.clone();
+        drop(state);
+        self.publish(snapshot.clone());
+        self.maybe_prefetch_stream();
+        snapshot
+    }
+
     /// Replaces the queue without changing the playing track. Used by undo.
     pub fn restore_queue(self: &Arc<Self>, queue: Vec<MediaTrack>, index: usize) -> MediaState {
         let mut state = self.lock();
@@ -1590,6 +1644,75 @@ mod tests {
             title: id.to_string(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn adding_to_the_queue_keeps_the_current_track_and_its_link() {
+        let resolver = Arc::new(FakeResolver::new());
+        let media = service_with_resolver("append-queue", resolver);
+        let first = track("first");
+        let before = media.play("test.owner", first.clone(), vec![first], 0, None, None);
+
+        let after = media.append_to_queue(track("second"));
+        assert_eq!(
+            after.track.as_ref().map(|item| item.id.as_str()),
+            Some("first")
+        );
+        assert_eq!(after.index, before.index);
+        assert_eq!(after.url, before.url);
+        assert_eq!(after.queue.len(), 2);
+        assert_eq!(after.queue[1].id, "second");
+
+        let empty = service_with_resolver("append-empty", Arc::new(FakeResolver::new()));
+        let unchanged = empty.append_to_queue(track("ignored"));
+        assert!(unchanged.track.is_none());
+        assert!(unchanged.queue.is_empty());
+    }
+
+    #[test]
+    fn forgetting_a_local_queue_entry_keeps_the_other_source_and_the_link() {
+        let media = service("forget-local-queue");
+        let mut local = track("shared");
+        local.source = "local".to_string();
+        current_track(&media, &["first", "shared", "shared"]);
+        {
+            let mut state = media.lock();
+            state.queue[1] = local.clone();
+        }
+
+        let after = media.forget_track(&local.key());
+
+        assert_eq!(after.queue.len(), 2);
+        assert_eq!(after.queue[1].source, "yandex");
+        assert_eq!(after.queue[1].id, "shared");
+        assert_eq!(
+            after.track.as_ref().map(|item| item.id.as_str()),
+            Some("first")
+        );
+        assert_eq!(after.index, 0);
+        assert_eq!(after.url.as_deref(), Some("https://cdn.test/original"));
+        assert!(after.playing);
+    }
+
+    #[test]
+    fn forgetting_the_playing_local_track_stops_the_session() {
+        let media = service("forget-local-current");
+        let mut local = track("local-one");
+        local.source = "local".to_string();
+        current_track(&media, &["local-one", "other"]);
+        {
+            let mut state = media.lock();
+            state.track = Some(local.clone());
+            state.queue[0] = local.clone();
+            state.index = 0;
+        }
+
+        let after = media.forget_track(&local.key());
+
+        assert!(after.track.is_none());
+        assert!(after.queue.is_empty());
+        assert!(!after.playing);
+        assert!(after.url.is_none());
     }
 
     fn current_track(media: &MediaService, ids: &[&str]) {

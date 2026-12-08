@@ -19,11 +19,16 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+# `protocol-asset` enables the runtime asset scope used by the local music
+# library: only files the user explicitly selected are registered.
+tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = "1"
+# Audio metadata only, no decoder. 0.22.2 is the last patch that keeps the
+# project MSRV (edition 2021); later 0.22.x releases require Rust 1.85.
+lofty = { version = "=0.22.2", default-features = false }
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 reqwest = { version = "0.12", features = ["blocking", "json"] }
 md-5 = "0.10"

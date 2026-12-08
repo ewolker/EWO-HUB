@@ -23,12 +23,14 @@ export function CommandPalette() {
     ui,
     setSidebarCollapsed,
     modules,
+    media,
   } = useHub();
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const commands = useMemo<Command[]>(() => {
+    const canLike = (media?.track?.source ?? "yandex") === "yandex";
     const list: Command[] = [
       { id: "home", label: t("nav.home"), group: t("palette.sections"), run: () => navigate({ name: "home" }) },
       { id: "modules", label: t("nav.modules"), group: t("palette.sections"), run: () => navigate({ name: "modules" }) },
@@ -42,7 +44,9 @@ export function CommandPalette() {
       },
       { id: "next", label: t("player.next"), group: t("palette.player"), run: () => void controlMedia("next") },
       { id: "previous", label: t("player.previous"), group: t("palette.player"), run: () => void controlMedia("previous") },
-      { id: "like", label: t("player.like"), group: t("palette.player"), run: () => void controlMedia("like") },
+      ...(canLike
+        ? [{ id: "like", label: t("player.like"), group: t("palette.player"), run: () => void controlMedia("like") }]
+        : []),
       { id: "shuffle", label: t("player.shuffle"), group: t("palette.player"), run: () => void controlMedia("shuffle") },
       { id: "repeat", label: t("player.repeat"), group: t("palette.player"), run: () => void controlMedia("repeat") },
       { id: "text", label: t("dock.text"), group: t("palette.panels"), run: () => setDockTab("text") },
@@ -79,7 +83,7 @@ export function CommandPalette() {
       });
     }
     return list;
-  }, [t, navigate, transportPlaying, togglePlayback, controlMedia, setDockTab, ui.sidebarCollapsed, setSidebarCollapsed, modules, query]);
+  }, [t, navigate, transportPlaying, togglePlayback, controlMedia, setDockTab, ui.sidebarCollapsed, setSidebarCollapsed, modules, media, query]);
 
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();

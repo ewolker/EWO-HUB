@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 
 import { Icon } from "../components/Icon";
+import { LocalMusicPanel } from "../components/LocalMusicPanel";
 import { useI18n } from "../i18n";
 import { hub, onCoreEvent, onModuleView } from "../lib/ipc";
 import type { MediaState, ModuleView } from "../lib/types";
@@ -169,6 +170,9 @@ export function ModulePage({ id }: { id: string }) {
           <Icon name="back" className="icon-sm" />
         </button>
       </nav>
+
+      {/* The local source belongs to the shell: the module never sees a path. */}
+      {id === "yandex.music" ? <LocalMusicPanel /> : null}
 
       <Suspense fallback={<div className="ui-empty">{t("module.loading")}</div>}>
         <ModuleRenderer

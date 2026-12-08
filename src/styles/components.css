@@ -832,6 +832,120 @@
   color: var(--text);
 }
 
+/* ---------------- local music library ---------------- */
+
+.local-panel {
+  margin-bottom: 14px;
+}
+
+.local-report {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-bottom: 10px;
+  font-size: 11px;
+}
+
+.local-failure {
+  overflow-wrap: anywhere;
+}
+
+.local-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.local-row {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+}
+
+.local-row:last-child {
+  border-bottom: none;
+}
+
+.local-row:hover {
+  background: var(--bg-hover);
+}
+
+.local-row-active {
+  box-shadow: inset 2px 0 0 var(--accent);
+  background: var(--accent-soft);
+}
+
+.local-row-unavailable .local-title {
+  color: var(--text-faint);
+}
+
+.local-cover {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-raised);
+  color: var(--text-faint);
+  font-size: 10px;
+  overflow: hidden;
+}
+
+.local-cover img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.local-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.local-title {
+  color: var(--text);
+  font-size: 12px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.local-sub {
+  color: var(--text-faint);
+  font-size: 11px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.local-time {
+  color: var(--text-dim);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.local-status {
+  white-space: nowrap;
+}
+
+.local-actions {
+  display: flex;
+  gap: 4px;
+}
+
 /* ---------------- shared audio player ---------------- */
 
 .player-shell {

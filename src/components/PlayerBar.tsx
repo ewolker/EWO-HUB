@@ -88,6 +88,7 @@ export function PlayerBar() {
   const volumeValue = useRef(volume);
 
   const track = media?.track ?? null;
+  const canLike = (track?.source ?? "yandex") === "yandex";
   const trackIdentity = track ? encodeTrackKey(trackKeyOf(track)) : null;
   const playing = media?.playing ?? false;
   const url = media?.url ?? null;
@@ -604,7 +605,7 @@ export function PlayerBar() {
               )}
               {media?.error ? (
                 <div className="player-sub player-error" title={media.error}>
-                  {media.error}
+                  {track.source === "local" ? t("local.playbackError") : media.error}
                 </div>
               ) : recoveryVisible ? (
                 <div
@@ -704,15 +705,17 @@ export function PlayerBar() {
               >
                 <Icon name="next" />
               </button>
-              <button
-                type="button"
-                className={`player-btn player-like${track.liked ? " active" : ""}`}
-                onClick={() => void controlMedia("like")}
-                data-tip={track.liked ? t("player.unlike") : t("player.like")}
-                aria-label={track.liked ? t("player.unlike") : t("player.like")}
-              >
-                <Icon name="like" />
-              </button>
+              {canLike ? (
+                <button
+                  type="button"
+                  className={`player-btn player-like${track.liked ? " active" : ""}`}
+                  onClick={() => void controlMedia("like")}
+                  data-tip={track.liked ? t("player.unlike") : t("player.like")}
+                  aria-label={track.liked ? t("player.unlike") : t("player.like")}
+                >
+                  <Icon name="like" />
+                </button>
+              ) : null}
               <button
                 type="button"
                 className={`player-btn${media?.shuffle ? " active" : ""}`}

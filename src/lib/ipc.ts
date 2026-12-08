@@ -7,6 +7,8 @@ import type {
   CatalogItem,
   CoreEvent,
   Diagnostics,
+  LocalImportResult,
+  LocalTrack,
   LogEntry,
   MediaState,
   MediaTrack,
@@ -48,6 +50,12 @@ export const hub = {
     invoke<MediaState>("refresh_media_stream", streamRefreshRequest(trackId, source)),
   restoreQueue: (queue: MediaTrack[], index: number) =>
     invoke<MediaState>("restore_queue", { queue, index }),
+  localTracks: () => invoke<LocalTrack[]>("list_local_tracks"),
+  /** Opens the native picker and imports the selection. */
+  importLocalTracks: () => invoke<LocalImportResult>("import_local_tracks"),
+  removeLocalTrack: (id: string) => invoke<LocalTrack[]>("remove_local_track", { id }),
+  playLocalTrack: (id: string) => invoke<MediaState>("play_local_track", { id }),
+  queueLocalTrack: (id: string) => invoke<MediaState>("queue_local_track", { id }),
   trackLyrics: (
     trackId: string,
     title: string,
