@@ -193,6 +193,8 @@ export interface MediaTrack {
   albumId?: string | null;
   coverUrl?: string | null;
   durationMs?: number | null;
+  /** False when the provider knows that the track cannot be streamed. */
+  available?: boolean;
   /** Mirrors the like state of the account. */
   liked?: boolean;
 }

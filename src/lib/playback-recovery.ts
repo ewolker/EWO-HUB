@@ -12,6 +12,8 @@
  * - a network `waiting`/`stalled` event never pauses the player;
  * - a failed link is always reloaded, even when its URL did not change;
  * - a decode error or an expired link asks for one forced re-resolve;
+ * - identity is opaque and source-aware: the player passes a `TrackKey` token,
+ *   so a late answer for the same id in another source is stale;
  * - a successful playback clears the attempt counter;
  * - `online` is only a hint: being online does not prove that the API or the
  *   CDN is reachable, so the next attempt still has to prove it.
@@ -105,11 +107,16 @@ export function transportShowsPause(phase: RecoveryPhase, playing: boolean): boo
 }
 
 export interface RecoveryHost {
-  /** Resolves a fresh stream link for the current track. */
+  /**
+   * Resolves a fresh stream link for the current track. The argument is the
+   * opaque identity adopted earlier; the player encodes `source + trackId`
+   * into it, so this module never compares bare identifiers.
+   */
   resolve(trackId: string): Promise<StreamLink>;
   /**
    * Loads the link into the single audio element, waits for metadata, restores
    * the position, starts playback and resolves once the element is playing.
+   * The identity is passed back unchanged so the player can verify it too.
    */
   load(trackId: string, link: StreamLink, position: number): Promise<void>;
   schedule(callback: () => void, delayMs: number): number;

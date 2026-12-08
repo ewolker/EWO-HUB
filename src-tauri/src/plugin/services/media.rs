@@ -27,11 +27,32 @@ use serde_json::{json, Value};
 use crate::core::events::{EventBus, HubEvent};
 use crate::plugin::services::cursor::{self, PageStore};
 use crate::plugin::services::music::{MusicService, ServiceError};
+use crate::plugin::services::source::YANDEX_SOURCE;
 use crate::plugin::services::stream_cache::StreamResolver;
+use crate::plugin::services::track::TrackKey;
 
 /// Source used by tracks that were created before the field existed.
 pub fn default_source() -> String {
-    "yandex".to_string()
+    YANDEX_SOURCE.to_string()
+}
+
+fn default_available() -> bool {
+    true
+}
+
+/// Reads a stored source without turning an unknown provider into Yandex.
+///
+/// Only an absent, `null` or blank value is treated as legacy Yandex data. Any
+/// non-empty identifier is preserved exactly; the registry decides later
+/// whether it is known.
+fn deserialize_track_source<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value
+        .filter(|source| !source.trim().is_empty())
+        .unwrap_or_else(default_source))
 }
 
 /// Track metadata copied from a module into the shared player.
@@ -40,10 +61,13 @@ pub fn default_source() -> String {
 pub struct MediaTrack {
     #[serde(default)]
     pub id: String,
-    /// Where the track came from. The field is additive: old queues and
-    /// history files without it are read as `"yandex"`, and the source
-    /// registry itself is a later phase.
-    #[serde(default = "default_source")]
+    /// Where the track came from. Old queues and history files without the
+    /// field are read as `"yandex"`; any other value is kept as is and checked
+    /// against the source registry when the track is played.
+    #[serde(
+        default = "default_source",
+        deserialize_with = "deserialize_track_source"
+    )]
     pub source: String,
     #[serde(default)]
     pub title: String,
@@ -61,6 +85,10 @@ pub struct MediaTrack {
     pub cover_url: Option<String>,
     #[serde(default)]
     pub duration_ms: Option<i64>,
+    /// False when the provider knows that the track cannot be streamed (for
+    /// example, a region-restricted Yandex track). Old data is playable.
+    #[serde(default = "default_available")]
+    pub available: bool,
     /// Mirrors the account state of the like button.
     #[serde(default)]
     pub liked: bool,
@@ -82,9 +110,25 @@ impl Default for MediaTrack {
             album_id: None,
             cover_url: None,
             duration_ms: None,
+            available: true,
             liked: false,
             batch_id: None,
         }
+    }
+}
+
+impl MediaTrack {
+    /// Stable identity used by the queue, history, likes and stream cache.
+    pub fn key(&self) -> TrackKey {
+        TrackKey::new(self.source.clone(), self.id.clone())
+    }
+
+    pub fn same_key(&self, key: &TrackKey) -> bool {
+        self.source == key.source() && self.id == key.track_id()
+    }
+
+    pub fn is_yandex(&self) -> bool {
+        self.source == YANDEX_SOURCE
     }
 }
 
@@ -167,7 +211,7 @@ pub enum StepReason {
 struct PrefetchJob {
     session: u64,
     station: String,
-    last_id: String,
+    last_key: TrackKey,
 }
 
 /// Background preparation of the next queue item's playable link.
@@ -178,8 +222,7 @@ struct PrefetchJob {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StreamPrefetchJob {
     session: u64,
-    source: String,
-    track_id: String,
+    key: TrackKey,
 }
 
 /// Stores the active media session and publishes every change on the core bus.
@@ -270,8 +313,13 @@ impl MediaService {
 
     /// Applies the like cache only, without a network request. A module that
     /// starts playback already sends the correct flags, so the host must not
-    /// add another round trip just to repeat them.
+    /// add another round trip just to repeat them. The cache belongs to the
+    /// Yandex account and must never leak onto a same-id track of another
+    /// source.
     fn apply_cached_like(&self, track: &mut MediaTrack) {
+        if !track.is_yandex() {
+            return;
+        }
         let cache = self
             .liked_cache
             .lock()
@@ -290,22 +338,31 @@ impl MediaService {
         let Some((_, ids)) = cache.as_ref() else {
             return;
         };
-        track.liked = ids.iter().any(|id| id == &track.id);
+        if track.is_yandex() {
+            track.liked = ids.iter().any(|id| id == &track.id);
+        }
         for item in queue.iter_mut() {
-            item.liked = ids.iter().any(|id| id == &item.id);
+            if item.is_yandex() {
+                item.liked = ids.iter().any(|id| id == &item.id);
+            }
         }
     }
 
     /// Keeps the local like cache in step with a change made by the player.
-    fn remember_like(&self, track_id: &str, liked: bool) {
+    /// Likes are account state of Yandex; another source can reuse the same
+    /// identifier without inheriting the flag.
+    fn remember_like(&self, key: &TrackKey, liked: bool) {
+        if !key.is_source(YANDEX_SOURCE) {
+            return;
+        }
         let mut cache = self
             .liked_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((_, ids)) = cache.as_mut() {
-            ids.retain(|id| id != track_id);
+            ids.retain(|id| id != key.track_id());
             if liked {
-                ids.push(track_id.to_string());
+                ids.push(key.track_id().to_string());
             }
         }
     }
@@ -336,11 +393,11 @@ impl MediaService {
     }
 
     /// Claims the right to fetch the next batch in the background.
-    fn arm_prefetch(self: &Arc<Self>, station: &str, last_id: &str) {
+    fn arm_prefetch(self: &Arc<Self>, station: &str, last_key: TrackKey) {
         let job = PrefetchJob {
             session: self.session.load(Ordering::Relaxed),
             station: station.to_string(),
-            last_id: last_id.to_string(),
+            last_key,
         };
         let mut current = self
             .prefetch
@@ -430,9 +487,13 @@ impl MediaService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // A paused track that is resumed is not a new play. Two starts of the
-        // same track within a few seconds are one event.
+        // same recording within a few seconds are one event; the same provider
+        // identifier from another source is a different recording.
         if let Some(last) = history.first() {
-            if last.owner == owner && last.track.id == track.id && now - last.played_at < 4_000 {
+            if last.owner == owner
+                && last.track.key() == track.key()
+                && now - last.played_at < 4_000
+            {
                 return;
             }
         }
@@ -465,8 +526,9 @@ impl MediaService {
         let Some(track) = start.track.clone() else {
             return start;
         };
+        let key = track.key();
         let liked = !track.liked;
-        if let Err(err) = self.music.set_like(&track.id, liked) {
+        if let Err(err) = self.music.set_like_for(&key, liked) {
             let mut state = self.lock();
             state.error = Some(err.message);
             state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
@@ -475,15 +537,15 @@ impl MediaService {
             self.publish(snapshot.clone());
             return snapshot;
         }
-        self.remember_like(&track.id, liked);
+        self.remember_like(&key, liked);
         let mut state = self.lock();
         if let Some(current) = state.track.as_mut() {
-            if current.id == track.id {
+            if current.same_key(&key) {
                 current.liked = liked;
             }
         }
         for item in state.queue.iter_mut() {
-            if item.id == track.id {
+            if item.same_key(&key) {
                 item.liked = liked;
             }
         }
@@ -496,18 +558,18 @@ impl MediaService {
 
     /// Updates the like flag without touching the account. The module calls
     /// this after it changed a like itself, so the player bar stays in sync.
-    pub fn set_liked(&self, track_id: &str, liked: bool) -> MediaState {
-        self.remember_like(track_id, liked);
+    pub fn set_liked(&self, key: &TrackKey, liked: bool) -> MediaState {
+        self.remember_like(key, liked);
         let mut state = self.lock();
         let mut changed = false;
         if let Some(current) = state.track.as_mut() {
-            if current.id == track_id && current.liked != liked {
+            if current.same_key(key) && current.liked != liked {
                 current.liked = liked;
                 changed = true;
             }
         }
         for item in state.queue.iter_mut() {
-            if item.id == track_id && item.liked != liked {
+            if item.same_key(key) && item.liked != liked {
                 item.liked = liked;
                 changed = true;
             }
@@ -544,7 +606,7 @@ impl MediaService {
             }
         }
         self.apply_cached_likes(&mut track, &mut queue);
-        let resolved = self.streams.resolve_stream(&track.source, &track.id, false);
+        let resolved = self.streams.resolve_stream(&track.key(), false);
 
         let mut state = self.lock();
         // A second play may have started while this one was resolving. The
@@ -585,7 +647,7 @@ impl MediaService {
                 if let (Some(station), Some(previous)) =
                     (previous_station.as_deref(), previous.as_ref())
                 {
-                    if previous.id != track.id {
+                    if previous.key() != track.key() {
                         self.report(
                             station,
                             "skip",
@@ -642,12 +704,18 @@ impl MediaService {
     /// Resolves a fresh link for the current track without touching the queue.
     ///
     /// The command is used by the interface when the audio element reports a
-    /// network error or an expired link. `track_id` is checked before and after
-    /// the network request, so a slow refresh of an old track can never replace
-    /// the link of a track that started meanwhile.
-    pub fn refresh_current_stream(&self, track_id: &str) -> Result<MediaState, ServiceError> {
+    /// network error or an expired link. The optional source belongs to the
+    /// same identity check: an omitted source is accepted only for the track
+    /// that is actually current, and a supplied source must match it. A slow
+    /// refresh of an old track can never replace the link of a track that
+    /// started meanwhile.
+    pub fn refresh_current_stream(
+        &self,
+        source: Option<&str>,
+        track_id: &str,
+    ) -> Result<MediaState, ServiceError> {
         let session = self.session.load(Ordering::Relaxed);
-        let source = {
+        let key = {
             let state = self.lock();
             let current = state
                 .track
@@ -659,10 +727,16 @@ impl MediaService {
                     "the requested track is no longer current",
                 ));
             }
-            current.source.clone()
+            if source.is_some_and(|source| source != current.source) {
+                return Err(ServiceError::new(
+                    "stale",
+                    "the requested track belongs to another source",
+                ));
+            }
+            current.key()
         };
 
-        let stream = self.streams.resolve_stream(&source, track_id, true)?;
+        let stream = self.streams.resolve_stream(&key, true)?;
 
         let mut state = self.lock();
         if self.session.load(Ordering::Relaxed) != session {
@@ -677,7 +751,7 @@ impl MediaService {
                 "the player has no current track",
             ));
         };
-        if current.id != track_id || current.source != source {
+        if !current.same_key(&key) {
             return Err(ServiceError::new(
                 "stale",
                 "the requested track is no longer current",
@@ -798,14 +872,16 @@ impl MediaService {
         reason: StepReason,
         played_seconds: Option<i64>,
     ) -> MediaState {
-        let last_id = start
+        let last_key = start
             .track
             .as_ref()
-            .map(|track| track.id.clone())
-            .or_else(|| start.queue.last().map(|track| track.id.clone()))
-            .unwrap_or_default();
+            .map(MediaTrack::key)
+            .or_else(|| start.queue.last().map(MediaTrack::key));
+        let Some(last_key) = last_key else {
+            return start.clone();
+        };
         let session = self.session.load(Ordering::Relaxed);
-        let tracks = match self.fetch_wave_batch(station, &last_id) {
+        let tracks = match self.fetch_wave_batch(station, last_key.track_id()) {
             Ok(tracks) => tracks,
             Err(message) => {
                 // A background batch may have arrived while this request was
@@ -818,7 +894,7 @@ impl MediaService {
             }
         };
         let extended = self
-            .append_wave_batch(session, station, &last_id, tracks)
+            .append_wave_batch(session, station, &last_key, tracks)
             .unwrap_or_else(|| self.snapshot());
         if extended.index + 1 >= extended.queue.len() {
             return extended;
@@ -848,7 +924,7 @@ impl MediaService {
         let liked = self.liked_ids();
         for track in &mut tracks {
             track.batch_id = batch_id.clone();
-            if !liked.is_empty() {
+            if track.is_yandex() && !liked.is_empty() {
                 track.liked = liked.iter().any(|id| id == &track.id);
             }
         }
@@ -862,13 +938,13 @@ impl MediaService {
         self: &Arc<Self>,
         session: u64,
         station: &str,
-        last_id: &str,
+        last_key: &TrackKey,
         tracks: Vec<MediaTrack>,
     ) -> Option<MediaState> {
         let mut state = self.lock();
         if self.session.load(Ordering::Relaxed) != session
             || state.station.as_deref() != Some(station)
-            || state.queue.last().map(|track| track.id.as_str()) != Some(last_id)
+            || state.queue.last().map(MediaTrack::key).as_ref() != Some(last_key)
         {
             return None;
         }
@@ -891,12 +967,12 @@ impl MediaService {
         if state.index + 1 != state.queue.len() {
             return;
         }
-        self.arm_prefetch(station, &track.id);
+        self.arm_prefetch(station, track.key());
     }
 
     /// Fetches the next batch and appends it without touching playback.
     fn prefetch_next_batch(self: Arc<Self>, job: PrefetchJob) {
-        let tracks = match self.fetch_wave_batch(&job.station, &job.last_id) {
+        let tracks = match self.fetch_wave_batch(&job.station, job.last_key.track_id()) {
             Ok(tracks) => tracks,
             Err(_) => {
                 // A background failure is not fatal: the synchronous path
@@ -905,7 +981,7 @@ impl MediaService {
                 return;
             }
         };
-        self.append_wave_batch(job.session, &job.station, &job.last_id, tracks);
+        self.append_wave_batch(job.session, &job.station, &job.last_key, tracks);
         self.release_prefetch(&job);
     }
 
@@ -929,18 +1005,14 @@ impl MediaService {
     /// preparation is not retried for the same candidate, so an offline
     /// machine does not spin on the next track.
     fn maybe_prefetch_stream(self: &Arc<Self>) {
-        let (source, track_id, session) = {
+        let (key, session) = {
             let state = self.lock();
-            let Some((source, track_id)) = next_stream_candidate(&state) else {
+            let Some(key) = next_stream_candidate(&state) else {
                 return;
             };
-            (source, track_id, self.session.load(Ordering::Relaxed))
+            (key, self.session.load(Ordering::Relaxed))
         };
-        let job = StreamPrefetchJob {
-            session,
-            source,
-            track_id,
-        };
+        let job = StreamPrefetchJob { session, key };
         {
             let mut slot = self
                 .stream_prefetch
@@ -957,10 +1029,7 @@ impl MediaService {
         let spawned = std::thread::Builder::new()
             .name("media-stream-prefetch".to_string())
             .spawn(move || {
-                let _ =
-                    media
-                        .streams
-                        .resolve_stream(&worker_job.source, &worker_job.track_id, false);
+                let _ = media.streams.resolve_stream(&worker_job.key, false);
                 media.finish_stream_prefetch(worker_job);
             });
         if spawned.is_err() {
@@ -993,10 +1062,8 @@ impl MediaService {
         // worker was finishing must get its own preparation.
         let still_current = {
             let state = self.lock();
-            next_stream_candidate(&state).is_some_and(|(source, track_id)| {
-                source == job.source
-                    && track_id == job.track_id
-                    && self.session.load(Ordering::Relaxed) == job.session
+            next_stream_candidate(&state).is_some_and(|key| {
+                key == job.key && self.session.load(Ordering::Relaxed) == job.session
             })
         };
         if !still_current {
@@ -1015,8 +1082,9 @@ impl MediaService {
         let len = start.queue.len() as i32;
         let next = (start.index as i32 + delta).rem_euclid(len.max(1)) as usize;
         let track = start.queue[next].clone();
+        let key = track.key();
         let session = self.session.load(Ordering::Relaxed);
-        let resolved = self.streams.resolve_stream(&track.source, &track.id, false);
+        let resolved = self.streams.resolve_stream(&key, false);
 
         let mut state = self.lock();
         // A prefetched wave batch may have grown the queue while the URL was
@@ -1026,7 +1094,7 @@ impl MediaService {
             || state
                 .queue
                 .get(next)
-                .is_none_or(|item| !same_recording(item, &track.source, &track.id))
+                .is_none_or(|item| !item.same_key(&key))
         {
             return state.clone();
         }
@@ -1091,8 +1159,9 @@ impl MediaService {
         let index = index.min(start.queue.len() - 1);
         let mut track = start.queue[index].clone();
         self.apply_cached_like(&mut track);
+        let key = track.key();
         let session = self.session.load(Ordering::Relaxed);
-        let resolved = self.streams.resolve_stream(&track.source, &track.id, false);
+        let resolved = self.streams.resolve_stream(&key, false);
 
         let mut state = self.lock();
         // A prefetched wave batch may have grown the queue while the URL was
@@ -1101,7 +1170,7 @@ impl MediaService {
             || state
                 .queue
                 .get(index)
-                .is_none_or(|item| !same_recording(item, &track.source, &track.id))
+                .is_none_or(|item| !item.same_key(&key))
         {
             return state.clone();
         }
@@ -1110,7 +1179,7 @@ impl MediaService {
                 if let (Some(station), Some(previous)) =
                     (state.station.clone(), start.track.as_ref())
                 {
-                    if previous.id != track.id {
+                    if previous.key() != key {
                         let batch_id = previous.batch_id.as_deref().or(state.batch_id.as_deref());
                         self.report(&station, "skip", Some(&previous.id), batch_id, None);
                     }
@@ -1176,6 +1245,7 @@ impl MediaService {
             return start;
         }
         let removed = start.queue[index].clone();
+        let removed_key = removed.key();
         let mut state = self.lock();
         // A prefetched wave batch may have grown the queue meanwhile; the item
         // must still be the one the listener clicked. Keeping the current
@@ -1183,30 +1253,19 @@ impl MediaService {
         if state
             .queue
             .get(index)
-            .is_none_or(|track| !same_recording(track, &removed.source, &removed.id))
+            .is_none_or(|track| !track.same_key(&removed_key))
         {
             return state.clone();
         }
-        let current = state
-            .track
-            .as_ref()
-            .map(|track| (track.source.clone(), track.id.clone()));
+        let current = state.track.as_ref().map(MediaTrack::key);
         state.queue.remove(index);
         let new_index = current
             .as_ref()
-            .and_then(|(source, id)| {
-                state
-                    .queue
-                    .iter()
-                    .position(|track| same_recording(track, source, id))
-            })
+            .and_then(|key| state.queue.iter().position(|track| track.same_key(key)))
             .unwrap_or_else(|| index.min(state.queue.len().saturating_sub(1)));
-        let current_removed = current.as_ref().is_some_and(|(source, id)| {
-            !state
-                .queue
-                .iter()
-                .any(|track| same_recording(track, source, id))
-        });
+        let current_removed = current
+            .as_ref()
+            .is_some_and(|key| !state.queue.iter().any(|track| track.same_key(key)));
         state.index = new_index;
         state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
         let snapshot = state.clone();
@@ -1230,30 +1289,24 @@ impl MediaService {
             return start;
         }
         let item = start.queue[from].clone();
+        let item_key = item.key();
         let mut state = self.lock();
         // A prefetched wave batch may have grown the queue meanwhile; the
         // moved item must still be the one the listener dragged.
         if state
             .queue
             .get(from)
-            .is_none_or(|track| !same_recording(track, &item.source, &item.id))
+            .is_none_or(|track| !track.same_key(&item_key))
         {
             return state.clone();
         }
         let mut queue = state.queue.clone();
         let item = queue.remove(from);
         queue.insert(to.min(queue.len()), item);
-        let current = state
-            .track
-            .as_ref()
-            .map(|track| (track.source.clone(), track.id.clone()));
+        let current = state.track.as_ref().map(MediaTrack::key);
         let index = current
             .as_ref()
-            .and_then(|(source, id)| {
-                queue
-                    .iter()
-                    .position(|track| same_recording(track, source, id))
-            })
+            .and_then(|key| queue.iter().position(|track| track.same_key(key)))
             .unwrap_or(state.index);
         state.queue = queue;
         state.index = index;
@@ -1271,12 +1324,9 @@ impl MediaService {
         let Some(track) = start.track.clone() else {
             return start;
         };
+        let key = track.key();
         let mut state = self.lock();
-        if state
-            .track
-            .as_ref()
-            .is_none_or(|item| !same_recording(item, &track.source, &track.id))
-        {
+        if state.track.as_ref().is_none_or(|item| !item.same_key(&key)) {
             return state.clone();
         }
         state.queue = vec![track];
@@ -1404,15 +1454,9 @@ fn reason_kind(reason: StepReason) -> Option<&'static str> {
     }
 }
 
-/// True when a queue item is the same recording, not merely the same provider
-/// identifier. Two sources may publish different tracks under one identifier.
-fn same_recording(item: &MediaTrack, source: &str, track_id: &str) -> bool {
-    item.source == source && item.id == track_id
-}
-
-/// Returns the source and identifier of the track that will follow the
-/// current one, unless the next choice cannot be known in advance.
-fn next_stream_candidate(state: &MediaState) -> Option<(String, String)> {
+/// Returns the identity of the track that will follow the current one, unless
+/// the next choice cannot be known in advance.
+fn next_stream_candidate(state: &MediaState) -> Option<TrackKey> {
     if !state.playing || state.repeat == "one" {
         return None;
     }
@@ -1423,21 +1467,22 @@ fn next_stream_candidate(state: &MediaState) -> Option<(String, String)> {
         return None;
     }
     let current = state.track.as_ref()?;
+    let current_key = current.key();
     let at_index = state.queue.get(state.index)?;
-    if !same_recording(at_index, &current.source, &current.id) {
+    if !at_index.same_key(&current_key) {
         return None;
     }
     let next = state.queue.get(state.index + 1)?;
-    if same_recording(next, &current.source, &current.id) {
+    if next.same_key(&current_key) {
         return None;
     }
-    Some((next.source.clone(), next.id.clone()))
+    Some(next.key())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugin::services::stream_cache::{PreparedStream, StreamCache, StreamKey};
+    use crate::plugin::services::stream_cache::{PreparedStream, StreamCache};
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::sync::mpsc;
     use std::sync::Condvar;
@@ -1497,10 +1542,11 @@ mod tests {
     impl StreamResolver for FakeResolver {
         fn resolve_stream(
             &self,
-            source: &str,
-            track_id: &str,
+            key: &TrackKey,
             force: bool,
         ) -> Result<PreparedStream, ServiceError> {
+            let source = key.source();
+            let track_id = key.track_id();
             self.calls
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1624,6 +1670,96 @@ mod tests {
     }
 
     #[test]
+    fn history_keeps_the_same_identifier_from_two_sources() {
+        let media = service("history-sources");
+        let mut local = track("42");
+        local.source = "local".to_string();
+
+        media.record_history(&track("42"), None, "module");
+        // The Yandex history entry must not swallow a local track that happens
+        // to use the same identifier.
+        media.record_history(&local, None, "module");
+
+        let page = media
+            .history_page("module", &json!({ "limit": 10 }))
+            .expect("history page");
+        assert_eq!(page.get("total").and_then(Value::as_u64), Some(2));
+        let sources: Vec<&str> = page
+            .get("items")
+            .and_then(Value::as_array)
+            .expect("items")
+            .iter()
+            .filter_map(|entry| entry.pointer("/track/source").and_then(Value::as_str))
+            .collect();
+        assert_eq!(sources, ["local", "yandex"]);
+    }
+
+    #[test]
+    fn a_like_of_one_source_does_not_mark_the_same_id_in_another_source() {
+        let media = service("likes-sources");
+        let mut local = track("42");
+        local.source = "local".to_string();
+        {
+            let mut state = media.lock();
+            state.track = Some(track("42"));
+            state.queue = vec![track("42"), local];
+            state.index = 0;
+        }
+
+        let state = media.set_liked(&TrackKey::new("local", "42"), true);
+        assert!(!state.track.as_ref().expect("current").liked);
+        assert!(!state.queue[0].liked);
+        assert!(state.queue[1].liked);
+    }
+
+    #[test]
+    fn restore_keeps_tracks_of_more_than_one_source() {
+        let media = service("restore-sources");
+        let mut local = track("42");
+        local.source = "local".to_string();
+        {
+            let mut state = media.lock();
+            state.track = Some(local.clone());
+        }
+
+        let restored = media.restore_queue(vec![track("42"), local], 1);
+        assert_eq!(restored.queue.len(), 2);
+        assert_eq!(restored.queue[0].source, "yandex");
+        assert_eq!(restored.queue[1].source, "local");
+        assert_eq!(restored.index, 1);
+        assert_eq!(
+            restored.track.as_ref().map(|item| item.source.as_str()),
+            Some("local")
+        );
+    }
+
+    #[test]
+    fn moving_a_queue_item_keeps_the_source_aware_current_index() {
+        let resolver = Arc::new(FakeResolver::new());
+        let media = service_with_resolver("queue-sources", resolver);
+        let mut local = track("42");
+        local.source = "local".to_string();
+        let queue = vec![track("42"), local.clone(), track("7")];
+
+        let played = media.play("module", local, queue, 1, None, None);
+        assert_eq!(
+            played.track.as_ref().map(|item| item.source.as_str()),
+            Some("local")
+        );
+
+        // Moving the tail item to the front must keep the current local track
+        // at index 2, not jump to the Yandex track with the same identifier.
+        let moved = media.move_track(2, 0);
+        assert_eq!(moved.index, 2);
+        assert_eq!(
+            moved.track.as_ref().map(|item| item.source.as_str()),
+            Some("local")
+        );
+        assert_eq!(moved.queue[1].source, "yandex");
+        assert_eq!(moved.queue[2].source, "local");
+    }
+
+    #[test]
     fn history_pages_keep_order_and_have_no_duplicates() {
         let media = service("history-pages");
         for id in ["a", "b", "c"] {
@@ -1722,7 +1858,12 @@ mod tests {
         next[1].batch_id = Some("batch-2".to_string());
         let session = media.session.load(Ordering::Relaxed);
         let snapshot = media
-            .append_wave_batch(session, "user:onyourwave", "b", next)
+            .append_wave_batch(
+                session,
+                "user:onyourwave",
+                &TrackKey::new("yandex", "b"),
+                next,
+            )
             .expect("append");
         let ids: Vec<&str> = snapshot.queue.iter().map(|item| item.id.as_str()).collect();
         assert_eq!(ids, ["a", "b", "c", "d"]);
@@ -1736,13 +1877,28 @@ mod tests {
         wave_state(&media, &["a", "b"]);
         let session = media.session.load(Ordering::Relaxed);
         assert!(media
-            .append_wave_batch(session + 1, "user:onyourwave", "b", vec![track("c")])
+            .append_wave_batch(
+                session + 1,
+                "user:onyourwave",
+                &TrackKey::new("yandex", "b"),
+                vec![track("c")]
+            )
             .is_none());
         assert!(media
-            .append_wave_batch(session, "user:other", "b", vec![track("c")])
+            .append_wave_batch(
+                session,
+                "user:other",
+                &TrackKey::new("yandex", "b"),
+                vec![track("c")]
+            )
             .is_none());
         assert!(media
-            .append_wave_batch(session, "user:onyourwave", "a", vec![track("c")])
+            .append_wave_batch(
+                session,
+                "user:onyourwave",
+                &TrackKey::new("yandex", "a"),
+                vec![track("c")]
+            )
             .is_none());
         assert_eq!(media.snapshot().queue.len(), 2);
     }
@@ -1753,7 +1909,7 @@ mod tests {
         let job = PrefetchJob {
             session: media.session.load(Ordering::Relaxed),
             station: "user:onyourwave".to_string(),
-            last_id: "a".to_string(),
+            last_key: TrackKey::new("yandex", "a"),
         };
         *media
             .prefetch
@@ -1781,7 +1937,7 @@ mod tests {
         let media = service_with_resolver("refresh", resolver.clone());
         current_track(&media, &["a", "b"]);
 
-        let refreshed = media.refresh_current_stream("a").expect("refresh");
+        let refreshed = media.refresh_current_stream(None, "a").expect("refresh");
         assert_eq!(refreshed.url.as_deref(), Some("https://cdn.test/fresh"));
         assert_eq!(refreshed.queue.len(), 2);
         assert_eq!(refreshed.index, 0);
@@ -1805,7 +1961,7 @@ mod tests {
         current_track(&media, &["a", "b"]);
 
         let error = media
-            .refresh_current_stream("b")
+            .refresh_current_stream(None, "b")
             .expect_err("another track is current");
         assert_eq!(error.code, "stale");
         assert!(resolver
@@ -1820,6 +1976,23 @@ mod tests {
     }
 
     #[test]
+    fn refresh_rejects_a_track_from_another_source_with_the_same_id() {
+        let resolver = Arc::new(FakeResolver::new());
+        let media = service_with_resolver("refresh-source", resolver.clone());
+        current_track(&media, &["a", "b"]);
+
+        let error = media
+            .refresh_current_stream(Some("local"), "a")
+            .expect_err("the current track is Yandex");
+        assert_eq!(error.code, "stale");
+        assert!(resolver
+            .calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+    }
+
+    #[test]
     fn a_failed_refresh_keeps_the_queue_and_the_old_link() {
         let resolver = Arc::new(FakeResolver::new());
         resolver.answer("a", Err(ServiceError::new("network", "offline")));
@@ -1827,7 +2000,7 @@ mod tests {
         current_track(&media, &["a", "b"]);
 
         let error = media
-            .refresh_current_stream("a")
+            .refresh_current_stream(None, "a")
             .expect_err("the resolver is offline");
         assert_eq!(error.code, "network");
         let state = media.snapshot();
@@ -1846,10 +2019,10 @@ mod tests {
     impl StreamResolver for BlockingResolver {
         fn resolve_stream(
             &self,
-            _source: &str,
-            track_id: &str,
+            key: &TrackKey,
             _force: bool,
         ) -> Result<PreparedStream, ServiceError> {
+            let track_id = key.track_id();
             if track_id == self.blocked {
                 if let Some(started) = self
                     .started
@@ -2017,10 +2190,11 @@ mod tests {
     impl StreamResolver for CachedResolver {
         fn resolve_stream(
             &self,
-            source: &str,
-            track_id: &str,
+            key: &TrackKey,
             force: bool,
         ) -> Result<PreparedStream, ServiceError> {
+            let source = key.source();
+            let track_id = key.track_id();
             let call = (source.to_string(), track_id.to_string(), force);
             self.calls
                 .lock()
@@ -2028,8 +2202,7 @@ mod tests {
                 .push(call.clone());
             Self::notify(&self.started, &call);
             let identifier = (source.to_string(), track_id.to_string());
-            let key = StreamKey::new(source, track_id);
-            let result = self.cache.resolve(&key, force, || {
+            let result = self.cache.resolve(key, force, || {
                 self.fetches
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2139,7 +2312,7 @@ mod tests {
         current_track(&media, &["a", "b"]);
 
         let refreshing = media.clone();
-        let handle = thread::spawn(move || refreshing.refresh_current_stream("a"));
+        let handle = thread::spawn(move || refreshing.refresh_current_stream(None, "a"));
         waiting
             .recv_timeout(Duration::from_secs(2))
             .expect("the refresh resolution started");
@@ -2179,7 +2352,7 @@ mod tests {
         current_track(&media, &["a", "b"]);
 
         let refreshing = media.clone();
-        let handle = thread::spawn(move || refreshing.refresh_current_stream("a"));
+        let handle = thread::spawn(move || refreshing.refresh_current_stream(None, "a"));
         waiting
             .recv_timeout(Duration::from_secs(2))
             .expect("the refresh resolution started");
@@ -2205,6 +2378,17 @@ mod tests {
         assert!(!state.playing);
         assert_eq!(state.stream_revision, stopped.stream_revision);
         assert_eq!(state.revision, stopped.revision);
+    }
+
+    #[test]
+    fn an_unknown_source_is_rejected_before_any_stream_request() {
+        let media = service("unknown-stream-source");
+        let error = media
+            .music
+            .stream_url_cached(&TrackKey::new("missing", "42"), false)
+            .expect_err("an unknown source must not fall back to Yandex");
+        assert_eq!(error.code, "unsupported");
+        assert!(error.message.contains("missing"));
     }
 
     #[test]

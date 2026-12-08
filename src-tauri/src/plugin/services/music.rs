@@ -27,7 +27,9 @@ use serde_json::{json, Value};
 use super::cursor::{self, hmac_sha256, PageStore};
 use super::genius;
 use super::provider_meters::{ProviderMeters, ProviderOutcome};
-use super::stream_cache::{PreparedStream, StreamCache, StreamKey, StreamResolver};
+use super::source::{SourceCapability, SourceRegistry, YANDEX_SOURCE};
+use super::stream_cache::{PreparedStream, StreamCache, StreamResolver};
+use super::track::TrackKey;
 use crate::core::config::ConfigStore;
 use crate::core::diagnostics::ProviderStat;
 use crate::core::error::AppResult;
@@ -133,7 +135,7 @@ impl ServiceError {
         Self::new("api", message)
     }
 
-    fn unsupported(message: impl Into<String>) -> Self {
+    pub(crate) fn unsupported(message: impl Into<String>) -> Self {
         Self::new("unsupported", message)
     }
 
@@ -266,6 +268,10 @@ pub struct MusicService {
     refresh_lock: Mutex<()>,
     /// Recent signed stream links, shared by every player command.
     streams: StreamCache,
+    /// Registered music sources and their capabilities. Yandex is present from
+    /// startup; adding a provider later means registering a descriptor and an
+    /// adapter branch, not changing the shared player.
+    sources: SourceRegistry,
     /// Short-lived ordered snapshots of the liked identifiers. The host keeps
     /// them so a changing account cannot reorder or duplicate a page session.
     liked_pages: PageStore<String>,
@@ -298,6 +304,7 @@ impl MusicService {
             pending: Mutex::new(None),
             refresh_lock: Mutex::new(()),
             streams: StreamCache::new(STREAM_CACHE_CAPACITY, STREAM_CACHE_TTL),
+            sources: SourceRegistry::with_yandex(),
             liked_pages: PageStore::new(),
             config,
             meters: ProviderMeters::new(),
@@ -339,8 +346,22 @@ impl MusicService {
         self.meters.snapshot()
     }
 
+    /// Registered music sources. The registry is built at startup and is read
+    /// only afterwards; playback never scans module manifests for providers.
+    pub fn sources(&self) -> &SourceRegistry {
+        &self.sources
+    }
+
     /// Executes one operation requested by a module.
+    ///
+    /// Every catalog, collection, likes and radio operation is dispatched
+    /// through the source registry first. `source` is optional for compatibility
+    /// with existing modules: an absent value means Yandex, exactly like an old
+    /// serialized track. An unknown or explicitly different source is rejected
+    /// before any network request, so a future provider is never served Yandex
+    /// data of a colliding identifier.
     pub fn handle(&self, op: &str, args: &Value) -> Result<Value, ServiceError> {
+        self.require_operation_source(op, args)?;
         match op {
             "status" => self.status(),
             "authStart" => self.auth_start(),
@@ -364,6 +385,38 @@ impl MusicService {
                 "unknown Yandex Music operation '{other}'"
             ))),
         }
+    }
+
+    /// Checks the source registry and the capability of one host operation.
+    fn require_operation_source(&self, op: &str, args: &Value) -> Result<(), ServiceError> {
+        let capability = match op {
+            // Account and session operations belong to the Yandex adapter
+            // itself; they have no cross-source meaning.
+            "status" | "authStart" | "authPoll" | "logout" => return Ok(()),
+            "search" => SourceCapability::Search,
+            "album" | "artist" | "tracks" | "playlist" | "lyrics" | "timedLyrics" => {
+                SourceCapability::Metadata
+            }
+            "liked" | "likedPage" | "likedIds" | "like" => SourceCapability::Likes,
+            "playlists" => SourceCapability::Collection,
+            "wave" | "waveFeedback" => SourceCapability::Radio,
+            other => {
+                return Err(ServiceError::unsupported(format!(
+                    "unknown Yandex Music operation '{other}'"
+                )))
+            }
+        };
+        let source = args
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or(YANDEX_SOURCE);
+        let descriptor = self.sources.require_capability(source, capability)?;
+        if descriptor.id.as_str() != YANDEX_SOURCE {
+            return Err(ServiceError::unsupported(format!(
+                "source '{source}' has no music adapter yet"
+            )));
+        }
+        Ok(())
     }
 
     /// Clears the stored token. Called when the module is uninstalled.
@@ -1032,6 +1085,27 @@ impl MusicService {
     pub fn set_like(&self, track_id: &str, liked: bool) -> Result<(), ServiceError> {
         self.like(&json!({ "trackId": track_id, "liked": liked }))
             .map(|_| ())
+    }
+
+    /// Source-aware like operation. Unknown sources and sources without the
+    /// likes capability are rejected instead of being sent to Yandex.
+    pub fn set_like_for(&self, key: &TrackKey, liked: bool) -> Result<(), ServiceError> {
+        let descriptor = self
+            .sources
+            .require_capability(key.source(), SourceCapability::Likes)?;
+        if descriptor.id.as_str() != YANDEX_SOURCE {
+            return Err(ServiceError::unsupported(format!(
+                "source '{}' has no like adapter",
+                key.source()
+            )));
+        }
+        if !valid_id(key.track_id()) {
+            return Err(ServiceError::new(
+                "input",
+                "the track identifier is invalid",
+            ));
+        }
+        self.set_like(key.track_id(), liked)
     }
 
     /// Returns lyrics for a track.
@@ -2066,45 +2140,48 @@ impl MusicService {
         Ok((url, preview))
     }
 
-    /// Returns a playable link, reusing a recent one unless `force` is set.
+    /// Returns a playable link for a source-local track key.
     ///
     /// The cache and the single-flight slot live here, next to the signature
     /// code, so the player only sees a prepared link and never a partially
-    /// resolved one. The source is part of the key: a future provider may use
-    /// identifiers that collide with Yandex identifiers.
+    /// resolved one. The key contains the source: an identifier that means one
+    /// recording in Yandex and another in a future source is never shared.
+    ///
+    /// The registry is the single place that decides whether a source is known
+    /// and whether it can play streams. An unknown source is rejected with
+    /// `unsupported`; it is never rewritten to `yandex`.
     pub fn stream_url_cached(
         &self,
-        source: &str,
-        track_id: &str,
+        key: &TrackKey,
         force: bool,
     ) -> Result<PreparedStream, ServiceError> {
-        if source != "yandex" {
+        let descriptor = self
+            .sources
+            .require_capability(key.source(), SourceCapability::Stream)?;
+        if descriptor.id.as_str() != YANDEX_SOURCE {
+            // A descriptor without an adapter branch is a programming error:
+            // registering a source must be paired with its implementation.
             return Err(ServiceError::unsupported(format!(
-                "unknown track source '{source}'"
+                "source '{}' has no stream adapter",
+                key.source()
             )));
         }
-        if !valid_id(track_id) {
+        if !valid_id(key.track_id()) {
             return Err(ServiceError::new(
                 "input",
                 "the track identifier is invalid",
             ));
         }
-        let key = StreamKey::new(source, track_id);
-        self.streams.resolve(&key, force, || {
-            let (url, preview) = self.stream_url(track_id)?;
+        self.streams.resolve(key, force, || {
+            let (url, preview) = self.stream_url(key.track_id())?;
             Ok(PreparedStream { url, preview })
         })
     }
 }
 
 impl StreamResolver for MusicService {
-    fn resolve_stream(
-        &self,
-        source: &str,
-        track_id: &str,
-        force: bool,
-    ) -> Result<PreparedStream, ServiceError> {
-        self.stream_url_cached(source, track_id, force)
+    fn resolve_stream(&self, key: &TrackKey, force: bool) -> Result<PreparedStream, ServiceError> {
+        self.stream_url_cached(key, force)
     }
 }
 
@@ -3912,6 +3989,30 @@ plain: |-
             .expect("update");
         assert!(!service.genius_enabled());
         assert!(service.public_lyrics_order().is_empty());
+    }
+
+    #[test]
+    fn an_unknown_source_is_rejected_before_a_music_operation() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!("project-hub-source-{stamp}"));
+        let service = MusicService::new(dir.join("yandex-music.bin")).expect("music");
+
+        let error = service
+            .handle("search", &json!({ "query": "muse", "source": "local" }))
+            .expect_err("local is not registered in this phase");
+        assert_eq!(error.code, "unsupported");
+        assert!(error.message.contains("local"));
+
+        let error = service
+            .handle(
+                "search",
+                &json!({ "query": "muse", "source": "Yandex Music" }),
+            )
+            .expect_err("a display name is not an identifier");
+        assert_eq!(error.code, "unsupported");
     }
 
     #[test]

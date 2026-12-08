@@ -10,6 +10,7 @@ import {
 } from "react";
 
 import { hub, onCoreEvent } from "../lib/ipc";
+import type { TrackKey } from "../lib/track-key";
 import { uiOf, SIDEBAR_MAX, SIDEBAR_MIN, DOCK_MAX, DOCK_MIN } from "../lib/ui-settings";
 import type {
   AppInfo,
@@ -63,7 +64,7 @@ interface HubContextValue {
   patchSettings: (patch: Partial<Settings>) => void;
   controlMedia: (action: string) => Promise<MediaState | null>;
   /** Re-resolves the current link; failures are handled by the player. */
-  refreshMediaStream: (trackId: string) => Promise<MediaState>;
+  refreshMediaStream: (trackId: string, source?: string) => Promise<MediaState>;
   /** Recovery-aware transport state shared by the keyboard and palette. */
   transportPlaying: boolean;
   /** Runs the single Play/Pause implementation registered by PlayerBar. */
@@ -72,7 +73,7 @@ interface HubContextValue {
   reportTransportPlaying: (playing: boolean) => void;
   restoreQueue: (queue: MediaTrack[], index: number) => Promise<void>;
   setPlayback: (position: number, duration: number) => void;
-  seek: (trackId: string, seconds: number) => void;
+  seek: (key: TrackKey, seconds: number) => void;
   setLyricLine: (line: string | null) => void;
   setModuleLyrics: (view: UiTimedLyrics | null) => void;
   setVolume: (value: number) => void;
@@ -232,11 +233,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [notify],
   );
 
-  const refreshMediaStream = useCallback(async (trackId: string): Promise<MediaState> => {
-    const next = await hub.refreshMediaStream(trackId);
-    setMedia(next);
-    return next;
-  }, []);
+  const refreshMediaStream = useCallback(
+    async (trackId: string, source?: string): Promise<MediaState> => {
+      const next = await hub.refreshMediaStream(trackId, source);
+      setMedia(next);
+      return next;
+    },
+    [],
+  );
 
   // PlayerBar owns the single audio element and the recovery state machine.
   // Every other Play/Pause entry point goes through this one registered
@@ -273,9 +277,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (Number.isFinite(duration) && duration > 0) setPlaybackDuration(duration);
   }, []);
 
-  const seek = useCallback((trackId: string, seconds: number) => {
+  const seek = useCallback((key: TrackKey, seconds: number) => {
     window.dispatchEvent(
-      new CustomEvent("hub://seek", { detail: { trackId, seconds } }),
+      new CustomEvent("hub://seek", {
+        detail: { source: key.source, trackId: key.trackId, seconds },
+      }),
     );
   }, []);
 

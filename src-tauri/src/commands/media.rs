@@ -131,12 +131,15 @@ pub async fn control_media(
 pub async fn refresh_media_stream(
     context: State<'_, AppContext>,
     track_id: String,
+    source: Option<String>,
 ) -> Result<MediaState, MediaStreamError> {
     let media = context.inner().media.clone();
-    tauri::async_runtime::spawn_blocking(move || media.refresh_current_stream(&track_id))
-        .await
-        .map_err(|err| MediaStreamError::internal(format!("player task failed: {err}")))?
-        .map_err(MediaStreamError::from)
+    tauri::async_runtime::spawn_blocking(move || {
+        media.refresh_current_stream(source.as_deref(), &track_id)
+    })
+    .await
+    .map_err(|err| MediaStreamError::internal(format!("player task failed: {err}")))?
+    .map_err(MediaStreamError::from)
 }
 
 fn parse_index(action: &str, part: usize, max: Option<usize>) -> AppResult<usize> {

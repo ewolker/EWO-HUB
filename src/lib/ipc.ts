@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+import { streamRefreshRequest } from "./track-key";
 import type {
   AppInfo,
   CatalogItem,
@@ -43,8 +44,8 @@ export const hub = {
   mediaState: () => invoke<MediaState>("get_media_state"),
   controlMedia: (action: string) => invoke<MediaState>("control_media", { action }),
   /** Resolves a fresh link for the current track, used by playback recovery. */
-  refreshMediaStream: (trackId: string) =>
-    invoke<MediaState>("refresh_media_stream", { trackId }),
+  refreshMediaStream: (trackId: string, source?: string) =>
+    invoke<MediaState>("refresh_media_stream", streamRefreshRequest(trackId, source)),
   restoreQueue: (queue: MediaTrack[], index: number) =>
     invoke<MediaState>("restore_queue", { queue, index }),
   trackLyrics: (

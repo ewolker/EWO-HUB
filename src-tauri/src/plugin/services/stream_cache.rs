@@ -15,6 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::music::ServiceError;
+use super::track::TrackKey;
 
 /// A playable link resolved by a host service.
 #[derive(Debug, Clone)]
@@ -24,38 +25,13 @@ pub struct PreparedStream {
     pub preview: bool,
 }
 
-/// Identity of a playable item.
-///
-/// The same provider identifier may appear in queues of different sources, so
-/// the source is part of the cache key and of the single-flight registry. The
-/// track identifier alone is not enough to decide that two entries are the
-/// same song.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct StreamKey {
-    source: String,
-    track_id: String,
-}
-
-impl StreamKey {
-    pub fn new(source: impl Into<String>, track_id: impl Into<String>) -> Self {
-        Self {
-            source: source.into(),
-            track_id: track_id.into(),
-        }
-    }
-}
-
 /// Resolves a stream link on behalf of the shared player.
 ///
 /// The trait keeps the player independent of the concrete music service, so a
 /// unit test can simulate a slow or failing resolver without a network call.
+/// The key carries both the source and the source-local track identifier.
 pub trait StreamResolver: Send + Sync {
-    fn resolve_stream(
-        &self,
-        source: &str,
-        track_id: &str,
-        force: bool,
-    ) -> Result<PreparedStream, ServiceError>;
+    fn resolve_stream(&self, key: &TrackKey, force: bool) -> Result<PreparedStream, ServiceError>;
 }
 
 struct CacheEntry {
@@ -72,10 +48,10 @@ struct Flight {
 }
 
 struct Inner {
-    entries: HashMap<StreamKey, CacheEntry>,
+    entries: HashMap<TrackKey, CacheEntry>,
     /// Least recently used keys first.
-    order: VecDeque<StreamKey>,
-    flights: HashMap<StreamKey, Arc<Flight>>,
+    order: VecDeque<TrackKey>,
+    flights: HashMap<TrackKey, Arc<Flight>>,
     /// Bumped by `clear`; a result fetched before a logout is not inserted
     /// into the cache that belongs to the next account.
     epoch: u64,
@@ -93,7 +69,7 @@ enum Claim {
 /// remove a newer flight that was created after a `clear`.
 struct FlightGuard<'a> {
     cache: &'a StreamCache,
-    key: &'a StreamKey,
+    key: &'a TrackKey,
     flight: Arc<Flight>,
     completed: bool,
 }
@@ -195,7 +171,7 @@ impl StreamCache {
     /// waiters but are never cached.
     pub fn resolve<F>(
         &self,
-        key: &StreamKey,
+        key: &TrackKey,
         force: bool,
         fetch: F,
     ) -> Result<PreparedStream, ServiceError>
@@ -250,13 +226,13 @@ impl StreamCache {
     }
 
     #[cfg(test)]
-    fn cached_at(&self, key: &StreamKey, now: Instant) -> Option<PreparedStream> {
+    fn cached_at(&self, key: &TrackKey, now: Instant) -> Option<PreparedStream> {
         let mut inner = self.lock();
         touch_entry(&mut inner, key, now, self.ttl)
     }
 
     #[cfg(test)]
-    fn insert_at(&self, key: &StreamKey, stream: PreparedStream, at: Instant) {
+    fn insert_at(&self, key: &TrackKey, stream: PreparedStream, at: Instant) {
         let mut inner = self.lock();
         insert_entry(&mut inner, key, stream, at, self.capacity);
     }
@@ -284,7 +260,7 @@ fn wait_for_flight(flight: &Flight) -> Result<PreparedStream, ServiceError> {
 
 fn touch_entry(
     inner: &mut Inner,
-    key: &StreamKey,
+    key: &TrackKey,
     now: Instant,
     ttl: Duration,
 ) -> Option<PreparedStream> {
@@ -305,7 +281,7 @@ fn touch_entry(
 
 fn insert_entry(
     inner: &mut Inner,
-    key: &StreamKey,
+    key: &TrackKey,
     stream: PreparedStream,
     fetched_at: Instant,
     capacity: usize,
@@ -323,7 +299,7 @@ fn insert_entry(
     }
 }
 
-fn remove_entry(inner: &mut Inner, key: &StreamKey) {
+fn remove_entry(inner: &mut Inner, key: &TrackKey) {
     inner.entries.remove(key);
     inner.order.retain(|item| item != key);
 }
@@ -347,12 +323,12 @@ mod tests {
         ServiceError::new("network", message)
     }
 
-    fn key(track_id: &str) -> StreamKey {
-        StreamKey::new("yandex", track_id)
+    fn key(track_id: &str) -> TrackKey {
+        TrackKey::new("yandex", track_id)
     }
 
-    fn key_of(source: &str, track_id: &str) -> StreamKey {
-        StreamKey::new(source, track_id)
+    fn key_of(source: &str, track_id: &str) -> TrackKey {
+        TrackKey::new(source, track_id)
     }
 
     #[test]

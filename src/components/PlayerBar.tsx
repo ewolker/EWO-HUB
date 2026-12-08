@@ -26,6 +26,7 @@ import {
   type RecoveryStatus,
   type StreamLink,
 } from "../lib/playback-recovery";
+import { decodeTrackKey, encodeTrackKey, trackKeyOf } from "../lib/track-key";
 import { useHub } from "../state/app-state";
 
 const VOLUME_STEP = 0.05;
@@ -87,6 +88,7 @@ export function PlayerBar() {
   const volumeValue = useRef(volume);
 
   const track = media?.track ?? null;
+  const trackIdentity = track ? encodeTrackKey(trackKeyOf(track)) : null;
   const playing = media?.playing ?? false;
   const url = media?.url ?? null;
   const total = playbackDuration > 0 ? playbackDuration : (track?.durationMs ?? 0) / 1000;
@@ -100,7 +102,7 @@ export function PlayerBar() {
   // same. `ownsElement` is set while the recovery adapter is loading, which
   // keeps this effect from starting a second load for the same link.
   const loadedKey = useRef<string | null>(null);
-  const loadedTrackId = useRef<string | null>(null);
+  const loadedIdentity = useRef<string | null>(null);
   const positionValue = useRef(0);
   const pendingLoad = useRef<PendingStreamLoad | null>(null);
   const ownsElement = useRef(false);
@@ -123,7 +125,7 @@ export function PlayerBar() {
   // playback. A reload of the same URL is a full `load()` on purpose: an
   // element that failed must fetch the resource again.
   const loadStream = useCallback(
-    (trackId: string, link: StreamLink, position: number): Promise<void> => {
+    (identity: string, link: StreamLink, position: number): Promise<void> => {
       const audio = audioRef.current;
       if (!audio) {
         return Promise.reject({
@@ -133,7 +135,7 @@ export function PlayerBar() {
       }
       cancelPendingLoad();
       ownsElement.current = true;
-      loadedTrackId.current = trackId;
+      loadedIdentity.current = identity;
       loadedKey.current = `${link.revision}:${link.url}`;
 
       const port: AudioStreamPort = {
@@ -190,8 +192,16 @@ export function PlayerBar() {
   );
 
   const resolveStream = useCallback(
-    async (trackId: string): Promise<StreamLink> => {
-      const next = await refreshMediaStream(trackId);
+    async (identity: string): Promise<StreamLink> => {
+      const key = decodeTrackKey(identity);
+      if (!key) {
+        throw {
+          code: "unsupported",
+          message: "the player lost the source of the current track",
+          retryable: false,
+        } satisfies RecoveryFailure;
+      }
+      const next = await refreshMediaStream(key.trackId, key.source);
       if (!next.url) {
         throw {
           code: "api",
@@ -228,9 +238,9 @@ export function PlayerBar() {
    * fresh signature.
    */
   const handlePlayRejection = useCallback(
-    (trackId: string, error: unknown) => {
+    (identity: string, error: unknown) => {
       recovery.notifyPlayRejected(
-        trackId,
+        identity,
         error,
         audioRef.current?.error?.code,
         positionValue.current,
@@ -241,11 +251,11 @@ export function PlayerBar() {
 
   useEffect(() => {
     recovery.adopt(
-      track?.id ?? null,
+      trackIdentity,
       url ? { url, revision: media?.streamRevision ?? 0 } : null,
       playing,
     );
-  }, [recovery, track?.id, url, media?.streamRevision, playing]);
+  }, [recovery, trackIdentity, url, media?.streamRevision, playing]);
 
   useEffect(() => {
     const online = () => recovery.notifyOnline();
@@ -275,7 +285,7 @@ export function PlayerBar() {
         audio.load();
       }
       loadedKey.current = null;
-      loadedTrackId.current = null;
+      loadedIdentity.current = null;
       positionValue.current = 0;
       return;
     }
@@ -283,14 +293,14 @@ export function PlayerBar() {
     // recovery load that has not produced metadata yet; otherwise its handler
     // would start playback after the pause.
     if (!playing) cancelPendingLoad();
-    const trackId = track?.id ?? "";
+    const identity = trackIdentity ?? "";
     const key = `${media?.streamRevision ?? 0}:${url}`;
-    const changed = loadedTrackId.current !== trackId;
+    const changed = loadedIdentity.current !== identity;
 
     // A new track belongs to a new recovery cycle: its first load is normal.
     if (changed) {
       cancelPendingLoad();
-      loadedTrackId.current = trackId;
+      loadedIdentity.current = identity;
       loadedKey.current = key;
       audio.src = url;
       audio.load();
@@ -299,7 +309,7 @@ export function PlayerBar() {
       setLyricLine(null);
       if (playing) {
         const attempt = audio.play();
-        attempt?.catch((error: unknown) => handlePlayRejection(trackId, error));
+        attempt?.catch((error: unknown) => handlePlayRejection(identity, error));
       } else {
         audio.pause();
       }
@@ -320,7 +330,7 @@ export function PlayerBar() {
       }
       if (audio.paused) {
         const attempt = audio.play();
-        attempt?.catch((error: unknown) => handlePlayRejection(trackId, error));
+        attempt?.catch((error: unknown) => handlePlayRejection(identity, error));
       }
       return;
     }
@@ -333,7 +343,7 @@ export function PlayerBar() {
     audio.load();
     if (playing) {
       const attempt = audio.play();
-      attempt?.catch((error: unknown) => handlePlayRejection(trackId, error));
+      attempt?.catch((error: unknown) => handlePlayRejection(identity, error));
     } else {
       audio.pause();
     }
@@ -341,7 +351,7 @@ export function PlayerBar() {
     url,
     media?.streamRevision,
     playing,
-    track?.id,
+    trackIdentity,
     track?.durationMs,
     recovery,
     cancelPendingLoad,
@@ -356,9 +366,17 @@ export function PlayerBar() {
 
   useEffect(() => {
     const onSeek = (event: Event) => {
-      const detail = (event as CustomEvent<{ trackId: string; seconds: number }>).detail;
+      const detail = (
+        event as CustomEvent<{ source?: string; trackId: string; seconds: number }>
+      ).detail;
       if (!detail || !Number.isFinite(detail.seconds)) return;
-      if (!track || detail.trackId !== track.id) return;
+      if (!track || !trackIdentity) return;
+      const key = trackKeyOf(track);
+      if (detail.trackId !== key.trackId) return;
+      // An event without a source comes from a legacy caller and addresses the
+      // current track by its id. An explicit different source is a different
+      // recording with the same id and must never move this element.
+      if (detail.source !== undefined && detail.source !== key.source) return;
       const audio = audioRef.current;
       if (!audio) return;
       const limit = media?.preview ? 30 : total > 0 ? total : audio.duration;
@@ -371,7 +389,7 @@ export function PlayerBar() {
     };
     window.addEventListener("hub://seek", onSeek);
     return () => window.removeEventListener("hub://seek", onSeek);
-  }, [track, media?.preview, total, setPlayback, recovery]);
+  }, [track, trackIdentity, media?.preview, total, setPlayback, recovery]);
 
   const changeVolume = (next: number) => {
     const value = clamp(next, 0, 1);
@@ -533,21 +551,21 @@ export function PlayerBar() {
             }
           }}
           onWaiting={() => {
-            if (track && url) recovery.notifyStalled(track.id, positionValue.current);
+            if (trackIdentity && url) recovery.notifyStalled(trackIdentity, positionValue.current);
           }}
           onStalled={() => {
-            if (track && url) recovery.notifyStalled(track.id, positionValue.current);
+            if (trackIdentity && url) recovery.notifyStalled(trackIdentity, positionValue.current);
           }}
           onPlaying={() => {
-            if (track) recovery.notifyPlaying(track.id);
+            if (trackIdentity) recovery.notifyPlaying(trackIdentity);
           }}
           onEnded={() =>
             void controlMedia((media?.queue.length ?? 0) > 1 || media?.station ? "ended" : "stop")
           }
           onError={(event) => {
-            if (track && playing) {
+            if (trackIdentity && playing) {
               recovery.notifyMediaError(
-                track.id,
+                trackIdentity,
                 event.currentTarget.error?.code ?? 0,
                 positionValue.current,
               );

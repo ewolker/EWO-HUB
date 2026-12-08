@@ -46,7 +46,7 @@ export function QueuePanel() {
 
   const renderTrack = (track: MediaTrack, index: number) => (
     <div
-      key={`${track.id}-${index}`}
+      key={`${track.source ?? "yandex"}-${track.id}-${index}`}
       className={`dock-track${index === currentIndex ? " active" : ""}`}
       draggable
       onDragStart={() => setDragIndex(index)}

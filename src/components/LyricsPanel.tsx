@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Icon } from "./Icon";
 import { useI18n } from "../i18n";
 import { hub } from "../lib/ipc";
+import { normalizeTrackSource, trackKeyOf } from "../lib/track-key";
 import type { StringKey } from "../i18n/strings";
 import type { TimedLine, TrackLyrics, TrackTimedLyrics } from "../lib/types";
 import { useHub } from "../state/app-state";
@@ -62,6 +63,13 @@ export function LyricsPanel() {
     if (boxRef.current) boxRef.current.scrollTop = 0;
     if (!track) return;
     const current = track;
+    // The core lyrics endpoint belongs to Yandex Music. A future source with a
+    // colliding identifier must not receive the lyrics of the Yandex track;
+    // module-provided timed lyrics still work for any source.
+    if (normalizeTrackSource(current.source) !== "yandex") {
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
     setLoading(true);
     const args = [
@@ -87,7 +95,15 @@ export function LyricsPanel() {
     return () => {
       cancelled = true;
     };
-  }, [track?.id, track?.title, track?.album, track?.durationMs, notify, setLyricLine]);
+  }, [
+    track?.id,
+    track?.source,
+    track?.title,
+    track?.album,
+    track?.durationMs,
+    notify,
+    setLyricLine,
+  ]);
 
   const plainText = plain && track && plain.trackId === track.id ? plain.text ?? "" : "";
   const moduleLines =
@@ -250,7 +266,7 @@ export function LyricsPanel() {
               type="button"
               key={`${line.startMs}-${index}`}
               className={`dock-lyric${index === activeIndex ? " active" : ""}${index < activeIndex ? " past" : ""}`}
-              onClick={() => track && seek(track.id, line.startMs / 1000)}
+              onClick={() => track && seek(trackKeyOf(track), line.startMs / 1000)}
               title={t("player.seek")}
             >
               <span className="dock-lyric-marker" />

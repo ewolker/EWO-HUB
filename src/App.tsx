@@ -10,6 +10,7 @@ import { I18nProvider } from "./i18n";
 import { applyBaseColor } from "./lib/base-color";
 import { rgba } from "./lib/color";
 import { hub } from "./lib/ipc";
+import { trackKeyOf } from "./lib/track-key";
 import { HomePage } from "./pages/HomePage";
 import { ModulePage } from "./pages/ModulePage";
 import { ModulesPage } from "./pages/ModulesPage";
@@ -196,11 +197,15 @@ function Shell() {
           break;
         case "ArrowLeft":
           event.preventDefault();
-          seek(media?.track?.id ?? "", playbackPosition - (event.shiftKey ? 30 : 5));
+          if (media?.track) {
+            seek(trackKeyOf(media.track), playbackPosition - (event.shiftKey ? 30 : 5));
+          }
           break;
         case "ArrowRight":
           event.preventDefault();
-          seek(media?.track?.id ?? "", playbackPosition + (event.shiftKey ? 30 : 5));
+          if (media?.track) {
+            seek(trackKeyOf(media.track), playbackPosition + (event.shiftKey ? 30 : 5));
+          }
           break;
         case "ArrowUp":
           event.preventDefault();

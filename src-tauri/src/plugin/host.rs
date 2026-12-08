@@ -11,8 +11,11 @@ use crate::core::events::{EventBus, HubEvent};
 use crate::core::logging::{now_ms, Logger};
 use crate::plugin::api::CORE_API_VERSION;
 use crate::plugin::permissions::{self, PermissionSet};
-use crate::plugin::services::media::{MediaService, MediaState, MediaTrack, StepReason};
+use crate::plugin::services::media::{
+    default_source, MediaService, MediaState, MediaTrack, StepReason,
+};
 use crate::plugin::services::music::MusicService;
+use crate::plugin::services::track::TrackKey;
 
 /// Fuel budget granted to a single plugin call.
 ///
@@ -643,7 +646,23 @@ fn media_call(
                 return Err(-1);
             }
             let liked = args.get("liked").and_then(Value::as_bool).unwrap_or(false);
-            media_view(media.set_liked(track_id, liked))
+            // A module may pass the source explicitly. Old modules send only
+            // the identifier; the current track's source is used when it
+            // matches, otherwise the field is treated as legacy Yandex data.
+            let source = args
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    media
+                        .snapshot()
+                        .track
+                        .filter(|track| track.id == track_id)
+                        .map(|track| track.source)
+                        .unwrap_or_else(default_source)
+                });
+            let key = TrackKey::new(source, track_id);
+            media_view(media.set_liked(&key, liked))
         }
         "history" => Ok(json!(media.history_for(module_id))),
         "state" => media_view(media.snapshot()),

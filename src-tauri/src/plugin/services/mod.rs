@@ -6,4 +6,6 @@ pub mod media;
 pub mod music;
 pub(crate) mod provider_meters;
 pub mod secure_store;
+pub mod source;
 mod stream_cache;
+pub mod track;
