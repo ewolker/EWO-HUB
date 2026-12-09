@@ -16,6 +16,8 @@ use crate::plugin::host::MetricsSnapshot;
 use crate::plugin::manager::PluginManager;
 use crate::plugin::services::local::LocalLibrary;
 use crate::plugin::services::local_music::{LocalMusicService, LocalStreams};
+use crate::plugin::services::local_playlists::LocalPlaylists;
+use crate::plugin::services::local_roots::LocalRoots;
 use crate::plugin::services::media::MediaService;
 use crate::plugin::services::music::MusicService;
 
@@ -95,11 +97,19 @@ impl AppContext {
 
         // The local source is a shell feature: the library owns the files and
         // the asset scope, while the shared player only sees a prepared URL.
-        let local_library = Arc::new(LocalLibrary::open(music_dir)?);
+        let local_library = Arc::new(LocalLibrary::open(music_dir.clone())?);
         let local_streams = Arc::new(LocalStreams::new(app.clone(), local_library));
         local_streams.restore_permissions();
         music.attach_local_streams(local_streams.clone());
-        let local_music = Arc::new(LocalMusicService::new(local_streams, media.clone()));
+        let local_roots = Arc::new(LocalRoots::open(music_dir.clone())?);
+        let local_playlists = Arc::new(LocalPlaylists::open(music_dir)?);
+        let local_music = Arc::new(LocalMusicService::new(
+            local_streams,
+            media.clone(),
+            local_roots,
+            local_playlists,
+            app.clone(),
+        ));
 
         let plugins = Arc::new(PluginManager::new(
             app.clone(),

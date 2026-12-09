@@ -199,9 +199,21 @@ export interface MediaTrack {
   liked?: boolean;
 }
 
+/** Sparse user edits of a local recording. */
+export interface LocalTrackMetadata {
+  title?: string | null;
+  artist?: string | null;
+  album?: string | null;
+  albumArtist?: string | null;
+  trackNumber?: number | null;
+  year?: number | null;
+  genre?: string | null;
+}
+
 /** A row of the local library. The file path stays inside the host. */
 export interface LocalTrack {
   id: string;
+  /** Effective values: the original tag unless an override is present. */
   title: string;
   artist: string;
   album?: string | null;
@@ -213,6 +225,44 @@ export interface LocalTrack {
   /** Opaque `asset:` URL of the cached artwork. */
   coverUrl?: string | null;
   available: boolean;
+  addedAt: number;
+  original: LocalTrackMetadata;
+  overrides?: LocalTrackMetadata | null;
+}
+
+export interface LocalFacets {
+  artists: string[];
+  albums: string[];
+  genres: string[];
+}
+
+export interface LocalQuery {
+  text: string;
+  availability: "all" | "available" | "unavailable";
+  artist?: string | null;
+  album?: string | null;
+  genre?: string | null;
+  sort: "title" | "artist" | "album" | "duration" | "added";
+  direction: "asc" | "desc";
+}
+
+export interface LocalQueryResult {
+  tracks: LocalTrack[];
+  facets: LocalFacets;
+  total: number;
+  available: number;
+  unavailable: number;
+}
+
+export interface LocalRoot {
+  id: string;
+  path: string;
+  addedAt: number;
+}
+
+export interface LocalRootsResult {
+  canceled: boolean;
+  roots: LocalRoot[];
 }
 
 export interface LocalImportFailure {
@@ -230,6 +280,77 @@ export interface LocalImportReport {
 export interface LocalImportResult {
   report: LocalImportReport;
   tracks: LocalTrack[];
+}
+
+export interface LocalScanFailure {
+  name: string;
+  message: string;
+}
+
+export interface LocalScanReport {
+  canceled: boolean;
+  complete: boolean;
+  found: number;
+  imported: number;
+  duplicates: number;
+  unsupported: number;
+  errors: number;
+  failures: LocalScanFailure[];
+}
+
+export interface LocalScanResult {
+  report: LocalScanReport;
+  tracks: LocalTrack[];
+}
+
+export interface LocalScanProgress {
+  phase: "walking" | "importing" | "done";
+  scanned: number;
+  total: number;
+  imported: number;
+  duplicates: number;
+  unsupported: number;
+  errors: number;
+}
+
+export interface LocalPlaylistItem {
+  index: number;
+  trackId: string;
+  source: string;
+  title: string;
+  artist: string;
+  album?: string | null;
+  durationMs?: number | null;
+  coverUrl?: string | null;
+  available: boolean;
+}
+
+export interface LocalPlaylist {
+  id: string;
+  name: string;
+  createdAt: number;
+  updatedAt: number;
+  items: LocalPlaylistItem[];
+  playable: number;
+}
+
+export interface LocalRelinkDifference {
+  field: string;
+  before: string;
+  after: string;
+}
+
+export interface LocalRelinkPreview {
+  trackId: string;
+  fileName: string;
+  requiresConfirmation: boolean;
+  differences: LocalRelinkDifference[];
+}
+
+export interface LocalRelinkResult {
+  track: LocalTrack;
+  tracks: LocalTrack[];
+  playlists: LocalPlaylist[];
 }
 
 export interface TrackLyrics {

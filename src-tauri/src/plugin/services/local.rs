@@ -5,16 +5,18 @@
 //! system: a file appears here only after an import, and a missing file stays
 //! in the list with `available = false` so the listener can see what happened.
 //!
-//! The JSON store is written atomically. Track identifiers are a hash of the
-//! normalized canonical path: stable across restarts, independent of the path
-//! text and never exposed as a file-system location to the interface. Cover
-//! art is copied into a content-addressed cache next to the library; original
-//! files are only ever read.
+//! The JSON store is written atomically. A new record derives its identifier
+//! from a hash of the normalized canonical path: stable across restarts,
+//! independent of the path text and never exposed as a file-system location to
+//! the interface. Older records keep their stored identifier and a relink
+//! never changes it, so a playlist entry survives a moved file. Cover art is
+//! copied into a content-addressed cache next to the library; original files
+//! are only ever read.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,6 +25,7 @@ use lofty::prelude::{Accessor, AudioFile, ItemKey, TaggedFileExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::local_store;
 use super::music::ServiceError;
 use super::stream_cache::PreparedStream;
 
@@ -30,6 +33,9 @@ const LIBRARY_FILE: &str = "library.json";
 const COVERS_DIR: &str = "covers";
 const AUDIO_EXTENSIONS: [&str; 4] = ["mp3", "flac", "wav", "m4a"];
 const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TRACKS: usize = 100_000;
+const MAX_TEXT: usize = 512;
+const LIBRARY_VERSION: u32 = 1;
 const IMPORT_WORKERS: usize = 4;
 
 static COVER_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -39,9 +45,12 @@ static COVER_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalTrack {
-    /// Hash of the normalized canonical path.
+    /// Stable identifier. New records derive it from the normalized canonical
+    /// path; old records keep the identifier they were stored with, so a relink
+    /// never changes the key of an existing playlist entry.
     pub id: String,
     pub path: String,
+    /// Tag values read from the file. They are never changed by an edit.
     pub title: String,
     #[serde(default)]
     pub artist: String,
@@ -64,6 +73,93 @@ pub struct LocalTrack {
     pub available: bool,
     #[serde(default)]
     pub added_at: i64,
+    /// User edits. Only the fields the listener changed are present.
+    #[serde(default)]
+    pub overrides: Option<TrackMetadata>,
+}
+
+/// Editable metadata of a local recording. Every field is optional because the
+/// same shape is used for a sparse override set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TrackMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album_artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_number: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub year: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
+}
+
+impl TrackMetadata {
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.artist.is_none()
+            && self.album.is_none()
+            && self.album_artist.is_none()
+            && self.track_number.is_none()
+            && self.year.is_none()
+            && self.genre.is_none()
+    }
+}
+
+/// Effective values: the original tag unless the listener overrode a field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveMetadata {
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    pub track_number: Option<u32>,
+    pub year: Option<u32>,
+    pub genre: Option<String>,
+}
+
+impl LocalTrack {
+    pub fn original_metadata(&self) -> TrackMetadata {
+        TrackMetadata {
+            title: Some(self.title.clone()),
+            artist: non_empty(&self.artist),
+            album: self.album.clone(),
+            album_artist: self.album_artist.clone(),
+            track_number: self.track_number,
+            year: self.year,
+            genre: self.genre.clone(),
+        }
+    }
+
+    pub fn effective_metadata(&self) -> EffectiveMetadata {
+        let overrides = self.overrides.as_ref();
+        EffectiveMetadata {
+            title: overrides
+                .and_then(|value| value.title.clone())
+                .unwrap_or_else(|| self.title.clone()),
+            artist: overrides
+                .and_then(|value| value.artist.clone())
+                .unwrap_or_else(|| self.artist.clone()),
+            album: overrides
+                .and_then(|value| value.album.clone())
+                .or_else(|| self.album.clone()),
+            album_artist: overrides
+                .and_then(|value| value.album_artist.clone())
+                .or_else(|| self.album_artist.clone()),
+            track_number: overrides
+                .and_then(|value| value.track_number)
+                .or(self.track_number),
+            year: overrides.and_then(|value| value.year).or(self.year),
+            genre: overrides
+                .and_then(|value| value.genre.clone())
+                .or_else(|| self.genre.clone()),
+        }
+    }
 }
 
 /// Metadata read from one file.
@@ -162,15 +258,63 @@ pub struct ImportFailure {
     pub message: String,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+/// One changed field of a relink candidate. Field names are stable keys for
+/// the interface, not sentences.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelinkDifference {
+    pub field: String,
+    pub before: String,
+    pub after: String,
+}
+
+/// A replacement file that has been inspected but not applied yet. It stays
+/// inside the host; the shell receives only the preview.
+#[derive(Debug, Clone)]
+pub struct RelinkPlan {
+    pub track_id: String,
+    pub path: PathBuf,
+    pub probed: ProbedTrack,
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    pub track_number: Option<u32>,
+    pub year: Option<u32>,
+    pub genre: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub differences: Vec<RelinkDifference>,
+    pub requires_confirmation: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct LibraryState {
     #[serde(default)]
+    version: u32,
+    #[serde(default)]
     tracks: Vec<LocalTrack>,
+}
+
+impl Default for LibraryState {
+    fn default() -> Self {
+        Self {
+            version: LIBRARY_VERSION,
+            tracks: Vec::new(),
+        }
+    }
 }
 
 enum PreparedImport {
     Duplicate(String),
     Track(Box<LocalTrack>),
+}
+
+/// Result of an import run. `applied` is false when the batch was canceled or
+/// could not be persisted, so a scan must not reconcile availability then.
+pub(crate) struct IngestOutcome {
+    pub summary: ImportSummary,
+    pub cancelled: bool,
+    pub applied: bool,
 }
 
 /// Persistent local library and its cover cache.
@@ -195,18 +339,9 @@ impl LocalLibrary {
         let covers_dir = root.join(COVERS_DIR);
         std::fs::create_dir_all(&covers_dir)?;
         let path = root.join(LIBRARY_FILE);
-        let mut state = match std::fs::read(&path) {
-            Ok(raw) => match serde_json::from_slice::<LibraryState>(&raw) {
-                Ok(state) => state,
-                Err(_) => {
-                    let broken = path.with_extension("corrupt.json");
-                    let _ = std::fs::rename(&path, broken);
-                    LibraryState::default()
-                }
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => LibraryState::default(),
-            Err(err) => return Err(err.into()),
-        };
+        let mut state: LibraryState = local_store::load(&path)
+            .map_err(crate::core::error::AppError::Config)?
+            .unwrap_or_default();
         let changed = sanitize(&mut state);
         let library = Self {
             path,
@@ -252,10 +387,22 @@ impl LocalLibrary {
     /// Re-checks every stored path. A missing file keeps its record and is
     /// marked unavailable; a restored file becomes playable again.
     pub fn refresh_availability(&self) -> bool {
+        // File checks happen before the lock: a slow or disconnected drive
+        // must not block playback or a metadata edit.
+        let checks: HashMap<String, bool> = self
+            .tracks()
+            .into_iter()
+            .map(|track| {
+                let available = Path::new(&track.path).is_file();
+                (track.id, available)
+            })
+            .collect();
         let mut state = self.lock();
         let mut changed = false;
         for track in &mut state.tracks {
-            let available = Path::new(&track.path).is_file();
+            let Some(available) = checks.get(&track.id).copied() else {
+                continue;
+            };
             if track.available != available {
                 track.available = available;
                 changed = true;
@@ -296,18 +443,41 @@ impl LocalLibrary {
     /// Imports files selected by the user. Tag reading runs on a small bounded
     /// worker pool; the library itself is updated once, under one lock.
     pub fn import(&self, paths: &[PathBuf]) -> ImportSummary {
+        self.import_with_control(paths, None, &|_| {}).summary
+    }
+
+    /// Imports a batch and reports whether it was committed. The optional
+    /// cancellation flag stops the workers before the state is changed.
+    pub(crate) fn import_with_control(
+        &self,
+        paths: &[PathBuf],
+        cancel: Option<&AtomicBool>,
+        on_progress: &(dyn Fn(usize) + Sync),
+    ) -> IngestOutcome {
         if paths.is_empty() {
-            return ImportSummary::default();
+            return IngestOutcome {
+                summary: ImportSummary::default(),
+                cancelled: false,
+                applied: true,
+            };
         }
-        let existing: HashSet<String> = self.tracks().into_iter().map(|track| track.id).collect();
+        let existing: HashMap<String, String> = self
+            .tracks()
+            .into_iter()
+            .map(|track| (normalized_key(Path::new(&track.path)), track.id))
+            .collect();
         let workers = paths.len().clamp(1, IMPORT_WORKERS);
         let next = AtomicUsize::new(0);
+        let done = AtomicUsize::new(0);
         let results: Mutex<Vec<(usize, Result<PreparedImport, ImportFailure>)>> =
             Mutex::new(Vec::with_capacity(paths.len()));
 
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| loop {
+                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        break;
+                    }
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     let Some(path) = paths.get(index) else {
                         break;
@@ -317,9 +487,19 @@ impl LocalLibrary {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .push((index, outcome));
+                    let completed = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    on_progress(completed);
                 });
             }
         });
+
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return IngestOutcome {
+                summary: ImportSummary::default(),
+                cancelled: true,
+                applied: false,
+            };
+        }
 
         let mut results = results
             .into_inner()
@@ -331,6 +511,7 @@ impl LocalLibrary {
         let mut next_state = guard.clone();
         let mut additions = Vec::new();
         let mut restored = Vec::new();
+        let mut skipped = 0usize;
         for (_, outcome) in results {
             match outcome {
                 Ok(PreparedImport::Duplicate(id)) => {
@@ -344,8 +525,15 @@ impl LocalLibrary {
                 }
                 Ok(PreparedImport::Track(track)) => {
                     let track = *track;
-                    if next_state.tracks.iter().any(|item| item.id == track.id) {
+                    let duplicate = next_state.tracks.iter().any(|item| {
+                        item.id == track.id
+                            || normalized_key(Path::new(&item.path))
+                                == normalized_key(Path::new(&track.path))
+                    });
+                    if duplicate {
                         summary.duplicates += 1;
+                    } else if next_state.tracks.len() >= MAX_TRACKS {
+                        skipped += 1;
                     } else {
                         additions.push(track.id.clone());
                         next_state.tracks.push(track);
@@ -354,6 +542,14 @@ impl LocalLibrary {
                 }
                 Err(failure) => summary.failures.push(failure),
             }
+        }
+        if skipped > 0 {
+            summary.failures.push(ImportFailure {
+                name: "library".to_string(),
+                message: format!(
+                    "{skipped} recordings were not added: the library is limited to {MAX_TRACKS}"
+                ),
+            });
         }
 
         if !additions.is_empty() || !restored.is_empty() {
@@ -366,17 +562,25 @@ impl LocalLibrary {
                     name: "library".to_string(),
                     message: err.message,
                 });
-                return summary;
+                return IngestOutcome {
+                    summary,
+                    cancelled: false,
+                    applied: false,
+                };
             }
         }
         *guard = next_state;
-        summary
+        IngestOutcome {
+            summary,
+            cancelled: false,
+            applied: true,
+        }
     }
 
     fn prepare(
         &self,
         input: &Path,
-        existing: &HashSet<String>,
+        existing: &HashMap<String, String>,
     ) -> Result<PreparedImport, ImportFailure> {
         let name = display_name(input);
         if !is_supported_audio(input) {
@@ -389,42 +593,265 @@ impl LocalLibrary {
             name: name.clone(),
             message,
         })?;
-        let id = track_id_for(&path);
-        if existing.contains(&id) {
-            return Ok(PreparedImport::Duplicate(id));
+        let key = normalized_key(&path);
+        if let Some(id) = existing.get(&key) {
+            return Ok(PreparedImport::Duplicate(id.clone()));
         }
         let probed = self.probe.probe(&path).map_err(|message| ImportFailure {
             name: name.clone(),
             message,
         })?;
-        let title = clean(probed.title.as_deref())
+        Ok(PreparedImport::Track(Box::new(self.track_from_probe(
+            &path,
+            &probed,
+            track_id_for(&path),
+            now_ms(),
+        ))))
+    }
+
+    fn track_from_probe(
+        &self,
+        path: &Path,
+        probed: &ProbedTrack,
+        id: String,
+        added_at: i64,
+    ) -> LocalTrack {
+        let title = clean_bounded(probed.title.as_deref(), MAX_TEXT)
             .or_else(|| {
-                path.file_stem()
-                    .and_then(OsStr::to_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_string)
+                file_stem_title(path).map(|title| title.chars().take(MAX_TEXT).collect::<String>())
             })
             .unwrap_or_else(|| "Untitled".to_string());
         let cover = probed
             .cover
             .as_ref()
             .and_then(|cover| self.store_cover(cover));
-        Ok(PreparedImport::Track(Box::new(LocalTrack {
+        LocalTrack {
             id,
             path: path.to_string_lossy().into_owned(),
             title,
-            artist: clean(probed.artist.as_deref()).unwrap_or_default(),
-            album: clean(probed.album.as_deref()),
-            album_artist: clean(probed.album_artist.as_deref()),
+            artist: clean_bounded(probed.artist.as_deref(), MAX_TEXT).unwrap_or_default(),
+            album: clean_bounded(probed.album.as_deref(), MAX_TEXT),
+            album_artist: clean_bounded(probed.album_artist.as_deref(), MAX_TEXT),
             track_number: probed.track_number,
             year: probed.year,
-            genre: clean(probed.genre.as_deref()),
+            genre: clean_bounded(probed.genre.as_deref(), 128),
             duration_ms: probed.duration_ms.filter(|millis| *millis > 0),
             cover,
             available: true,
-            added_at: now_ms(),
-        })))
+            added_at,
+            overrides: None,
+        }
+    }
+
+    /// Applies a completed scan to availability. Only the recordings under the
+    /// scanned folders are touched, and only when the caller guarantees that
+    /// every folder was traversed successfully.
+    pub(crate) fn apply_scan_availability(
+        &self,
+        roots: &[String],
+        found: &HashSet<String>,
+    ) -> Result<bool, ServiceError> {
+        let scopes: Vec<String> = roots
+            .iter()
+            .map(|root| normalized_key(Path::new(root)))
+            .collect();
+        let mut state = self.lock();
+        let mut next = state.clone();
+        let mut changed = false;
+        for track in &mut next.tracks {
+            let path = normalized_key(Path::new(&track.path));
+            if !scopes.iter().any(|scope| path_is_within(&path, scope)) {
+                continue;
+            }
+            let available = found.contains(&path);
+            if track.available != available {
+                track.available = available;
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+        self.save_locked(&next)?;
+        *state = next;
+        Ok(true)
+    }
+
+    /// Replaces every user override for one record. The audio file is untouched.
+    pub fn update_metadata(
+        &self,
+        id: &str,
+        metadata: TrackMetadata,
+    ) -> Result<LocalTrack, ServiceError> {
+        let metadata = clean_metadata(metadata);
+        let mut state = self.lock();
+        let mut next = state.clone();
+        let track = next
+            .tracks
+            .iter_mut()
+            .find(|track| track.id == id)
+            .ok_or_else(|| ServiceError::new("not_found", "local track is not in the library"))?;
+        track.overrides = if metadata.is_empty() {
+            None
+        } else {
+            Some(metadata)
+        };
+        let updated = track.clone();
+        self.save_locked(&next)?;
+        *state = next;
+        Ok(updated)
+    }
+
+    pub fn reset_metadata(&self, id: &str) -> Result<LocalTrack, ServiceError> {
+        self.update_metadata(id, TrackMetadata::default())
+    }
+
+    /// Inspects a candidate file for relink without changing the record.
+    pub fn plan_relink(&self, id: &str, input: &Path) -> Result<RelinkPlan, ServiceError> {
+        let track = self
+            .get(id)
+            .ok_or_else(|| ServiceError::new("not_found", "local track is not in the library"))?;
+        if !is_supported_audio(input) {
+            return Err(ServiceError::new(
+                "input",
+                "the replacement has an unsupported audio format",
+            ));
+        }
+        let path = canonical_path(input).map_err(|message| ServiceError::new("input", message))?;
+        if !path.is_file() {
+            return Err(ServiceError::new(
+                "input",
+                "the replacement file is not accessible",
+            ));
+        }
+        let probed = self
+            .probe
+            .probe(&path)
+            .map_err(|message| ServiceError::new("input", message))?;
+        let candidate = self.track_from_probe(&path, &probed, track.id.clone(), track.added_at);
+        let current = track.effective_metadata();
+        let replacement = candidate.effective_metadata();
+        let mut differences = Vec::new();
+        push_difference(
+            &mut differences,
+            "title",
+            &current.title,
+            &replacement.title,
+        );
+        push_difference(
+            &mut differences,
+            "artist",
+            &current.artist,
+            &replacement.artist,
+        );
+        push_difference(
+            &mut differences,
+            "album",
+            current.album.as_deref().unwrap_or_default(),
+            replacement.album.as_deref().unwrap_or_default(),
+        );
+        push_difference(
+            &mut differences,
+            "albumArtist",
+            current.album_artist.as_deref().unwrap_or_default(),
+            replacement.album_artist.as_deref().unwrap_or_default(),
+        );
+        push_difference(
+            &mut differences,
+            "duration",
+            &duration_text(track.duration_ms),
+            &duration_text(candidate.duration_ms),
+        );
+        let title_changed = normalize_text(&current.title) != normalize_text(&replacement.title);
+        let artist_changed = normalize_text(&current.artist) != normalize_text(&replacement.artist);
+        let duration_changed = match (track.duration_ms, candidate.duration_ms) {
+            (Some(before), Some(after)) => (before - after).abs() > 15_000,
+            _ => false,
+        };
+        Ok(RelinkPlan {
+            track_id: track.id.clone(),
+            path,
+            probed,
+            title: candidate.title,
+            artist: candidate.artist,
+            album: candidate.album,
+            album_artist: candidate.album_artist,
+            track_number: candidate.track_number,
+            year: candidate.year,
+            genre: candidate.genre,
+            duration_ms: candidate.duration_ms,
+            differences,
+            requires_confirmation: title_changed || artist_changed || duration_changed,
+        })
+    }
+
+    /// Applies a plan after the previous state was written successfully. The
+    /// identifier and user overrides are preserved; only the file location and
+    /// the tags read from the new file change.
+    pub fn apply_relink(&self, plan: &RelinkPlan) -> Result<LocalTrack, ServiceError> {
+        let mut state = self.lock();
+        let mut next = state.clone();
+        let index = next
+            .tracks
+            .iter()
+            .position(|track| track.id == plan.track_id)
+            .ok_or_else(|| ServiceError::new("not_found", "local track is not in the library"))?;
+        if !plan.path.is_file() {
+            return Err(ServiceError::new(
+                "unavailable",
+                "the replacement file is not accessible",
+            ));
+        }
+        let key = normalized_key(&plan.path);
+        if next
+            .tracks
+            .iter()
+            .enumerate()
+            .any(|(other, track)| other != index && normalized_key(Path::new(&track.path)) == key)
+        {
+            return Err(ServiceError::new(
+                "input",
+                "the replacement file is already in the library",
+            ));
+        }
+        let previous_cover = next.tracks[index].cover.clone();
+        let cover = plan
+            .probed
+            .cover
+            .as_ref()
+            .and_then(|cover| self.store_cover(cover));
+        let track = &mut next.tracks[index];
+        track.path = plan.path.to_string_lossy().into_owned();
+        track.title = plan.title.clone();
+        track.artist = plan.artist.clone();
+        track.album = plan.album.clone();
+        track.album_artist = plan.album_artist.clone();
+        track.track_number = plan.track_number;
+        track.year = plan.year;
+        track.genre = plan.genre.clone();
+        track.duration_ms = plan.duration_ms;
+        track.cover = cover;
+        track.available = true;
+        let updated = track.clone();
+        self.save_locked(&next)?;
+        *state = next;
+        drop(state);
+        if previous_cover.as_deref() != updated.cover.as_deref() {
+            if let Some(cover) = previous_cover {
+                if !self.cover_in_use(&cover) {
+                    if let Some(path) = self.cover_path(&cover) {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
+        }
+        Ok(updated)
+    }
+
+    fn cover_in_use(&self, cover: &str) -> bool {
+        self.tracks()
+            .iter()
+            .any(|track| track.cover.as_deref() == Some(cover))
     }
 
     /// Stores artwork under a content hash. Two files with the same picture
@@ -500,24 +927,7 @@ impl LocalLibrary {
     }
 
     fn save_locked(&self, state: &LibraryState) -> Result<(), ServiceError> {
-        let data = serde_json::to_vec_pretty(state).map_err(|err| {
-            ServiceError::new(
-                "internal",
-                format!("cannot serialize the local library: {err}"),
-            )
-        })?;
-        let temp = self.path.with_extension("json.tmp");
-        std::fs::write(&temp, data).map_err(|err| {
-            ServiceError::new("io", format!("cannot write the local library: {err}"))
-        })?;
-        if let Err(err) = std::fs::rename(&temp, &self.path) {
-            let _ = std::fs::remove_file(&temp);
-            return Err(ServiceError::new(
-                "io",
-                format!("cannot replace the local library: {err}"),
-            ));
-        }
-        Ok(())
+        local_store::save(&self.path, state, "the local library")
     }
 }
 
@@ -555,7 +965,7 @@ fn encode_uri_component(value: &str) -> String {
 
 /// A canonical path without the Windows extended-length prefix. Keeping the
 /// simplified form matches the paths used by the dialog and the asset scope.
-fn canonical_path(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn canonical_path(path: &Path) -> Result<PathBuf, String> {
     let canonical = std::fs::canonicalize(path)
         .map_err(|_| "the file cannot be opened or does not exist".to_string())?;
     let simplified = simplify(&canonical);
@@ -565,7 +975,7 @@ fn canonical_path(path: &Path) -> Result<PathBuf, String> {
     Ok(simplified)
 }
 
-fn simplify(path: &Path) -> PathBuf {
+pub(crate) fn simplify(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         return PathBuf::from(format!(r"\\{rest}"));
@@ -576,7 +986,7 @@ fn simplify(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn track_id_for(path: &Path) -> String {
+pub(crate) fn track_id_for(path: &Path) -> String {
     let mut hasher = Sha256::new();
     hasher.update(normalized_key(path).as_bytes());
     format!("{:x}", hasher.finalize())
@@ -584,7 +994,7 @@ fn track_id_for(path: &Path) -> String {
 
 /// Canonical paths are compared case-insensitively on Windows and with one
 /// separator style, so the same file cannot be imported twice.
-fn normalized_key(path: &Path) -> String {
+pub(crate) fn normalized_key(path: &Path) -> String {
     let text = path.to_string_lossy().replace('\\', "/");
     if cfg!(windows) {
         text.to_lowercase()
@@ -600,7 +1010,7 @@ pub fn is_valid_track_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn is_supported_audio(path: &Path) -> bool {
+pub(crate) fn is_supported_audio(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
         .is_some_and(|extension| {
@@ -611,23 +1021,157 @@ fn is_supported_audio(path: &Path) -> bool {
 }
 
 fn sanitize(state: &mut LibraryState) -> bool {
+    let mut changed = state.version != LIBRARY_VERSION;
+    state.version = LIBRARY_VERSION;
+    if state.tracks.len() > MAX_TRACKS {
+        state.tracks.truncate(MAX_TRACKS);
+        changed = true;
+    }
     let mut ids = HashSet::new();
     let mut paths = HashSet::new();
-    let mut changed = false;
-    state.tracks.retain(|track| {
+    state.tracks.retain_mut(|track| {
         let path = Path::new(&track.path);
+        // Older builds derived the identifier from the path, but a relink
+        // legitimately leaves it at the previous value. The identifier only has
+        // to be opaque and unique; the path still has to be local and safe.
         let keep = is_valid_track_id(&track.id)
             && path.is_absolute()
+            && track.path.len() <= 32_767
             && is_supported_audio(path)
-            && track.id == track_id_for(path)
             && ids.insert(track.id.clone())
             && paths.insert(normalized_key(path));
         if !keep {
             changed = true;
+            return false;
         }
-        keep
+        if normalize_track(track) {
+            changed = true;
+        }
+        true
     });
     changed
+}
+
+fn normalize_track(track: &mut LocalTrack) -> bool {
+    let mut changed = false;
+    let title =
+        clean_bounded(Some(&track.title), MAX_TEXT).unwrap_or_else(|| "Untitled".to_string());
+    if title != track.title {
+        track.title = title;
+        changed = true;
+    }
+    let artist = clean_bounded(Some(&track.artist), MAX_TEXT).unwrap_or_default();
+    if artist != track.artist {
+        track.artist = artist;
+        changed = true;
+    }
+    for (value, max) in [
+        (&mut track.album, MAX_TEXT),
+        (&mut track.album_artist, MAX_TEXT),
+        (&mut track.genre, 128),
+    ] {
+        let cleaned = value
+            .as_deref()
+            .and_then(|text| clean_bounded(Some(text), max));
+        if *value != cleaned {
+            *value = cleaned;
+            changed = true;
+        }
+    }
+    if track.duration_ms.is_some_and(|value| value <= 0) {
+        track.duration_ms = None;
+        changed = true;
+    }
+    if track
+        .overrides
+        .as_ref()
+        .is_some_and(|value| value.is_empty())
+    {
+        track.overrides = None;
+        changed = true;
+    }
+    if let Some(metadata) = track.overrides.clone() {
+        let cleaned = clean_metadata(metadata.clone());
+        if cleaned != metadata {
+            changed = true;
+        }
+        track.overrides = if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned)
+        };
+    }
+    changed
+}
+
+fn clean_metadata(mut metadata: TrackMetadata) -> TrackMetadata {
+    metadata.title = clean_owned(metadata.title, MAX_TEXT);
+    metadata.artist = clean_owned(metadata.artist, MAX_TEXT);
+    metadata.album = clean_owned(metadata.album, MAX_TEXT);
+    metadata.album_artist = clean_owned(metadata.album_artist, MAX_TEXT);
+    metadata.genre = clean_owned(metadata.genre, 128);
+    metadata.track_number = metadata
+        .track_number
+        .filter(|value| *value > 0 && *value <= 9_999);
+    metadata.year = metadata
+        .year
+        .filter(|value| (1_000..=9_999).contains(value));
+    metadata
+}
+
+fn clean_owned(value: Option<String>, max: usize) -> Option<String> {
+    value
+        .map(|text| text.trim().chars().take(max).collect::<String>())
+        .filter(|text| !text.is_empty())
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn file_stem_title(path: &Path) -> Option<String> {
+    path.file_stem()
+        .and_then(OsStr::to_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn normalize_text(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn duration_text(value: Option<i64>) -> String {
+    value
+        .filter(|value| *value > 0)
+        .map(|value| {
+            let seconds = value / 1_000;
+            format!("{}:{:02}", seconds / 60, seconds % 60)
+        })
+        .unwrap_or_default()
+}
+
+fn push_difference(out: &mut Vec<RelinkDifference>, field: &str, before: &str, after: &str) {
+    if normalize_text(before) == normalize_text(after) {
+        return;
+    }
+    out.push(RelinkDifference {
+        field: field.to_string(),
+        before: before.trim().to_string(),
+        after: after.trim().to_string(),
+    });
+}
+
+fn path_is_within(path: &str, scope: &str) -> bool {
+    path == scope
+        || path
+            .strip_prefix(scope)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn clean(value: Option<&str>) -> Option<String> {
@@ -635,6 +1179,10 @@ fn clean(value: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
+}
+
+fn clean_bounded(value: Option<&str>, max: usize) -> Option<String> {
+    clean(value).map(|value| value.chars().take(max).collect())
 }
 
 fn cover_extension(mime: &str, data: &[u8]) -> Option<&'static str> {
@@ -739,6 +1287,39 @@ mod tests {
                 genre: self.genre.clone(),
                 duration_ms: self.duration_ms,
                 cover: self.cover.clone(),
+            })
+        }
+    }
+
+    struct NameProbe;
+
+    impl TrackProbe for NameProbe {
+        fn probe(&self, path: &Path) -> Result<ProbedTrack, String> {
+            Ok(ProbedTrack {
+                title: path.file_stem().and_then(OsStr::to_str).map(str::to_string),
+                artist: Some("Artist".to_string()),
+                duration_ms: Some(120_000),
+                ..Default::default()
+            })
+        }
+    }
+
+    /// Returns the same tags for every file and a duration that depends on the
+    /// parent folder, so a relink can differ only by length.
+    struct DurationProbe;
+
+    impl TrackProbe for DurationProbe {
+        fn probe(&self, path: &Path) -> Result<ProbedTrack, String> {
+            let long = path
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(OsStr::to_str)
+                == Some("long");
+            Ok(ProbedTrack {
+                title: path.file_stem().and_then(OsStr::to_str).map(str::to_string),
+                artist: Some("Artist".to_string()),
+                duration_ms: Some(if long { 200_000 } else { 120_000 }),
+                ..Default::default()
             })
         }
     }
@@ -1076,15 +1657,14 @@ mod tests {
     }
 
     #[test]
-    fn a_store_entry_with_a_foreign_path_is_dropped() {
-        let root = temp_root("foreign-path");
+    fn an_old_opaque_identifier_survives_a_restart_even_when_it_is_not_a_path_hash() {
+        let root = temp_root("old-id");
         let path = write_file(&root, "song.mp3");
-        let other = write_file(&root, "other.mp3");
         let canonical = canonical_path(&path).expect("canonical");
         let state = serde_json::json!({
             "tracks": [{
-                "id": track_id_for(&canonical),
-                "path": other.to_string_lossy(),
+                "id": "a".repeat(64),
+                "path": canonical.to_string_lossy(),
                 "title": "Tampered",
                 "available": true
             }]
@@ -1096,7 +1676,41 @@ mod tests {
         .expect("write");
 
         let library = open(&root, FakeProbe::default());
-        assert!(library.tracks().is_empty(), "the id must match its path");
+        let tracks = library.tracks();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, "a".repeat(64));
+        assert_eq!(tracks[0].title, "Tampered");
+    }
+
+    #[test]
+    fn a_store_entry_with_a_relative_or_foreign_path_is_dropped() {
+        let root = temp_root("foreign-path");
+        write_file(&root, "song.mp3");
+        let state = serde_json::json!({
+            "version": 1,
+            "tracks": [
+                {
+                    "id": "b".repeat(64),
+                    "path": "song.mp3",
+                    "title": "Relative",
+                    "available": true
+                },
+                {
+                    "id": "c".repeat(64),
+                    "path": "C:\\Windows\\System32\\drivers\\etc\\hosts",
+                    "title": "Foreign",
+                    "available": true
+                }
+            ]
+        });
+        std::fs::write(
+            root.join("library.json"),
+            serde_json::to_vec_pretty(&state).expect("json"),
+        )
+        .expect("write");
+
+        let library = open(&root, FakeProbe::default());
+        assert!(library.tracks().is_empty());
     }
 
     #[test]
@@ -1206,5 +1820,309 @@ mod tests {
         assert_eq!(tracks.len(), 2);
         assert_eq!(Path::new(&tracks[0].path), first.as_path());
         assert_eq!(Path::new(&tracks[1].path), second.as_path());
+    }
+
+    #[test]
+    fn an_override_changes_the_effective_values_and_keeps_the_originals() {
+        let root = temp_root("override");
+        let path = write_file(&root, "song.mp3");
+        let library = open(&root, FakeProbe::default());
+        library.import(&[path]);
+        let id = library.tracks()[0].id.clone();
+
+        let updated = library
+            .update_metadata(
+                &id,
+                TrackMetadata {
+                    title: Some("  New title  ".to_string()),
+                    artist: Some("New artist".to_string()),
+                    album: Some("New album".to_string()),
+                    year: Some(2001),
+                    ..Default::default()
+                },
+            )
+            .expect("update");
+        let metadata = updated.effective_metadata();
+        assert_eq!(metadata.title, "New title");
+        assert_eq!(metadata.artist, "New artist");
+        assert_eq!(metadata.album.as_deref(), Some("New album"));
+        assert_eq!(metadata.year, Some(2001));
+        assert_eq!(
+            updated.original_metadata().title.as_deref(),
+            Some("Tagged title")
+        );
+        assert_eq!(
+            updated.original_metadata().artist.as_deref(),
+            Some("Tagged artist")
+        );
+
+        drop(library);
+        let reopened = open(&root, FakeProbe::default());
+        let restored = &reopened.tracks()[0];
+        assert_eq!(restored.effective_metadata().title, "New title");
+        assert_eq!(
+            restored
+                .overrides
+                .as_ref()
+                .and_then(|value| value.title.as_deref()),
+            Some("New title")
+        );
+    }
+
+    #[test]
+    fn a_metadata_edit_does_not_touch_the_audio_file() {
+        let root = temp_root("metadata-file");
+        let path = write_file(&root, "song.mp3");
+        let original = std::fs::read(&path).expect("read");
+        let library = open(&root, FakeProbe::default());
+        library.import(std::slice::from_ref(&path));
+        let id = library.tracks()[0].id.clone();
+        library
+            .update_metadata(
+                &id,
+                TrackMetadata {
+                    title: Some("Edited".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("edit");
+        assert_eq!(std::fs::read(&path).expect("read again"), original);
+        assert_eq!(library.tracks()[0].title, "Tagged title");
+    }
+
+    #[test]
+    fn resetting_metadata_restores_the_original_fields() {
+        let root = temp_root("reset");
+        let path = write_file(&root, "song.mp3");
+        let library = open(&root, FakeProbe::default());
+        library.import(&[path]);
+        let id = library.tracks()[0].id.clone();
+        library
+            .update_metadata(
+                &id,
+                TrackMetadata {
+                    title: Some("Edited".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("edit");
+        assert_eq!(library.tracks()[0].effective_metadata().title, "Edited");
+        library.reset_metadata(&id).expect("reset");
+        let track = &library.tracks()[0];
+        assert!(track.overrides.is_none());
+        assert_eq!(track.effective_metadata().title, "Tagged title");
+    }
+
+    #[test]
+    fn an_override_is_bounded_and_empty_values_clear_the_field() {
+        let root = temp_root("bounded");
+        let path = write_file(&root, "song.mp3");
+        let library = open(&root, FakeProbe::default());
+        library.import(&[path]);
+        let id = library.tracks()[0].id.clone();
+        let long = "x".repeat(MAX_TEXT + 100);
+        let updated = library
+            .update_metadata(
+                &id,
+                TrackMetadata {
+                    title: Some(long),
+                    artist: Some("   ".to_string()),
+                    track_number: Some(0),
+                    year: Some(12),
+                    ..Default::default()
+                },
+            )
+            .expect("edit");
+        assert_eq!(
+            updated
+                .overrides
+                .as_ref()
+                .and_then(|value| value.title.as_ref())
+                .map(|value| value.chars().count()),
+            Some(MAX_TEXT)
+        );
+        assert!(updated
+            .overrides
+            .as_ref()
+            .is_some_and(|value| value.artist.is_none()));
+        assert!(updated
+            .overrides
+            .as_ref()
+            .is_some_and(|value| value.track_number.is_none()));
+        assert!(updated
+            .overrides
+            .as_ref()
+            .is_some_and(|value| value.year.is_none()));
+    }
+
+    #[test]
+    fn a_relink_preserves_the_identifier_and_the_user_override() {
+        let root = temp_root("relink");
+        let old = write_file(&root, "old.mp3");
+        let replacement = write_file(&root, "new.mp3");
+        let library =
+            LocalLibrary::open_with_probe(root.clone(), Arc::new(NameProbe)).expect("library");
+        library.import(std::slice::from_ref(&old));
+        let track = library.tracks()[0].clone();
+        library
+            .update_metadata(
+                &track.id,
+                TrackMetadata {
+                    album: Some("Manual album".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("edit");
+        std::fs::remove_file(&old).expect("remove old");
+        library.refresh_availability();
+        assert!(!library.tracks()[0].available);
+
+        let plan = library.plan_relink(&track.id, &replacement).expect("plan");
+        assert!(plan.requires_confirmation, "the title changed");
+        assert!(plan
+            .differences
+            .iter()
+            .any(|difference| difference.field == "title"));
+        let relinked = library.apply_relink(&plan).expect("relink");
+        assert_eq!(relinked.id, track.id);
+        assert_eq!(Path::new(&relinked.path), replacement.as_path());
+        assert!(relinked.available);
+        assert_eq!(
+            relinked
+                .overrides
+                .as_ref()
+                .and_then(|value| value.album.as_deref()),
+            Some("Manual album")
+        );
+        assert_eq!(relinked.effective_metadata().title, "new");
+        assert_eq!(library.tracks().len(), 1);
+    }
+
+    #[test]
+    fn a_relink_to_a_path_already_in_the_library_is_rejected_before_saving() {
+        let root = temp_root("relink-duplicate");
+        let old = write_file(&root, "old.mp3");
+        let used = write_file(&root, "used.mp3");
+        let library =
+            LocalLibrary::open_with_probe(root.clone(), Arc::new(NameProbe)).expect("library");
+        library.import(&[old.clone(), used.clone()]);
+        let tracks = library.tracks();
+        let id = tracks[0].id.clone();
+        let before = serde_json::to_string(&library.tracks()).expect("snapshot");
+        let plan = library.plan_relink(&id, &used).expect("plan");
+        let error = library.apply_relink(&plan).expect_err("duplicate");
+        assert_eq!(error.code, "input");
+        assert_eq!(
+            serde_json::to_string(&library.tracks()).expect("after"),
+            before
+        );
+    }
+
+    #[test]
+    fn a_relink_rejects_an_unsupported_extension_and_a_missing_file() {
+        let root = temp_root("relink-input");
+        let music = root.join("music");
+        std::fs::create_dir_all(&music).expect("music");
+        let old = write_file(&music, "old.mp3");
+        let library =
+            LocalLibrary::open_with_probe(root.clone(), Arc::new(NameProbe)).expect("library");
+        library.import(std::slice::from_ref(&old));
+        let id = library.tracks()[0].id.clone();
+
+        let text = write_file(&root, "notes.txt");
+        assert_eq!(
+            library.plan_relink(&id, &text).expect_err("extension").code,
+            "input"
+        );
+        let missing = root.join("missing.mp3");
+        assert_eq!(
+            library
+                .plan_relink(&id, &missing)
+                .expect_err("missing")
+                .code,
+            "input"
+        );
+        assert!(library.tracks()[0].available);
+        assert_eq!(library.tracks()[0].path, old.to_string_lossy());
+    }
+
+    #[test]
+    fn a_relink_with_only_a_long_duration_mismatch_requires_confirmation() {
+        let root = temp_root("relink-duration");
+        let short = root.join("short");
+        let long = root.join("long");
+        std::fs::create_dir_all(&short).expect("short");
+        std::fs::create_dir_all(&long).expect("long");
+        let old = write_file(&short, "song.mp3");
+        let replacement = write_file(&long, "song.mp3");
+        let library =
+            LocalLibrary::open_with_probe(root.clone(), Arc::new(DurationProbe)).expect("library");
+        library.import(std::slice::from_ref(&old));
+        let track = library.tracks()[0].clone();
+        assert_eq!(track.duration_ms, Some(120_000));
+
+        let plan = library.plan_relink(&track.id, &replacement).expect("plan");
+        assert!(plan.requires_confirmation);
+        assert!(plan
+            .differences
+            .iter()
+            .any(|difference| difference.field == "duration"));
+        assert!(plan
+            .differences
+            .iter()
+            .all(|difference| difference.field == "duration"));
+        let relinked = library.apply_relink(&plan).expect("relink");
+        assert_eq!(relinked.duration_ms, Some(200_000));
+        assert_eq!(relinked.id, track.id);
+    }
+
+    #[test]
+    fn an_old_library_is_migrated_to_the_versioned_schema() {
+        let root = temp_root("migration");
+        let path = write_file(&root, "song.mp3");
+        let canonical = canonical_path(&path).expect("canonical");
+        let state = serde_json::json!({
+            "tracks": [{
+                "id": track_id_for(&canonical),
+                "path": canonical.to_string_lossy(),
+                "title": "Old title",
+                "artist": "Old artist",
+                "available": true,
+                "addedAt": 1
+            }]
+        });
+        std::fs::write(
+            root.join("library.json"),
+            serde_json::to_vec_pretty(&state).expect("json"),
+        )
+        .expect("write");
+
+        let library = open(&root, FakeProbe::default());
+        assert_eq!(library.tracks().len(), 1);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("library.json")).expect("read"))
+                .expect("json");
+        assert_eq!(
+            saved.get("version").and_then(|value| value.as_u64()),
+            Some(u64::from(LIBRARY_VERSION))
+        );
+        assert!(library.tracks()[0].overrides.is_none());
+    }
+
+    #[test]
+    fn a_relinked_record_with_a_new_path_is_not_imported_again() {
+        let root = temp_root("relink-scan-duplicate");
+        let old = write_file(&root, "old.mp3");
+        let replacement = write_file(&root, "new.mp3");
+        let library =
+            LocalLibrary::open_with_probe(root.clone(), Arc::new(NameProbe)).expect("library");
+        library.import(std::slice::from_ref(&old));
+        let id = library.tracks()[0].id.clone();
+        let plan = library.plan_relink(&id, &replacement).expect("plan");
+        library.apply_relink(&plan).expect("relink");
+        let summary = library.import(&[replacement]);
+        assert_eq!(summary.imported, 0);
+        assert_eq!(summary.duplicates, 1);
+        assert_eq!(library.tracks().len(), 1);
     }
 }

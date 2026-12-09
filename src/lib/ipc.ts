@@ -8,7 +8,17 @@ import type {
   CoreEvent,
   Diagnostics,
   LocalImportResult,
+  LocalPlaylist,
+  LocalQuery,
+  LocalQueryResult,
+  LocalRelinkPreview,
+  LocalRelinkResult,
+  LocalRoot,
+  LocalRootsResult,
+  LocalScanProgress,
+  LocalScanResult,
   LocalTrack,
+  LocalTrackMetadata,
   LogEntry,
   MediaState,
   MediaTrack,
@@ -51,8 +61,38 @@ export const hub = {
   restoreQueue: (queue: MediaTrack[], index: number) =>
     invoke<MediaState>("restore_queue", { queue, index }),
   localTracks: () => invoke<LocalTrack[]>("list_local_tracks"),
+  queryLocalTracks: (query: LocalQuery) =>
+    invoke<LocalQueryResult>("query_local_tracks", { query }),
   /** Opens the native picker and imports the selection. */
   importLocalTracks: () => invoke<LocalImportResult>("import_local_tracks"),
+  localRoots: () => invoke<LocalRoot[]>("list_local_roots"),
+  addLocalRoot: () => invoke<LocalRootsResult>("add_local_root"),
+  removeLocalRoot: (id: string) => invoke<LocalRoot[]>("remove_local_root", { id }),
+  scanLocalMusic: (roots: string[]) => invoke<LocalScanResult>("scan_local_music", { roots }),
+  cancelLocalScan: () => invoke<boolean>("cancel_local_scan"),
+  updateLocalMetadata: (id: string, metadata: LocalTrackMetadata) =>
+    invoke<LocalTrack>("update_local_metadata", { id, metadata }),
+  resetLocalMetadata: (id: string) => invoke<LocalTrack>("reset_local_metadata", { id }),
+  localPlaylists: () => invoke<LocalPlaylist[]>("list_local_playlists"),
+  createLocalPlaylist: (name: string) =>
+    invoke<LocalPlaylist[]>("create_local_playlist", { name }),
+  renameLocalPlaylist: (id: string, name: string) =>
+    invoke<LocalPlaylist[]>("rename_local_playlist", { id, name }),
+  deleteLocalPlaylist: (id: string) =>
+    invoke<LocalPlaylist[]>("delete_local_playlist", { id }),
+  addLocalPlaylistTrack: (playlistId: string, trackId: string) =>
+    invoke<LocalPlaylist[]>("add_local_playlist_track", { playlistId, trackId }),
+  removeLocalPlaylistTrack: (playlistId: string, index: number) =>
+    invoke<LocalPlaylist[]>("remove_local_playlist_track", { playlistId, index }),
+  moveLocalPlaylistTrack: (playlistId: string, from: number, to: number) =>
+    invoke<LocalPlaylist[]>("move_local_playlist_track", { playlistId, from, to }),
+  playLocalPlaylist: (id: string) => invoke<MediaState>("play_local_playlist", { id }),
+  queueLocalPlaylist: (id: string) => invoke<MediaState>("queue_local_playlist", { id }),
+  chooseLocalReplacement: (id: string) =>
+    invoke<LocalRelinkPreview | null>("choose_local_replacement", { id }),
+  confirmLocalRelink: (id: string, accepted: boolean) =>
+    invoke<LocalRelinkResult>("confirm_local_relink", { id, accepted }),
+  cancelLocalRelink: () => invoke<void>("cancel_local_relink"),
   removeLocalTrack: (id: string) => invoke<LocalTrack[]>("remove_local_track", { id }),
   playLocalTrack: (id: string) => invoke<MediaState>("play_local_track", { id }),
   queueLocalTrack: (id: string) => invoke<MediaState>("queue_local_track", { id }),
@@ -106,4 +146,11 @@ export function onModuleView(handler: (view: ModuleView) => void): Promise<Unlis
 /** Subscribes to the core event bus. */
 export function onCoreEvent(handler: (event: CoreEvent) => void): Promise<UnlistenFn> {
   return listen<CoreEvent>("hub://event", (event) => handler(event.payload));
+}
+
+/** Receives throttled progress of an active local scan. */
+export function onLocalScanProgress(
+  handler: (progress: LocalScanProgress) => void,
+): Promise<UnlistenFn> {
+  return listen<LocalScanProgress>("hub://local-scan", (event) => handler(event.payload));
 }
