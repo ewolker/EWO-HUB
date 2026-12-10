@@ -28,7 +28,8 @@ use super::cursor::{self, hmac_sha256, PageStore};
 use super::genius;
 use super::local::LocalStreamProvider;
 use super::provider_meters::{ProviderMeters, ProviderOutcome};
-use super::source::{SourceCapability, SourceRegistry, LOCAL_SOURCE, YANDEX_SOURCE};
+use super::hitmoz::HitMozService;
+use super::source::{SourceCapability, SourceRegistry, HITMOZ_SOURCE, LOCAL_SOURCE, YANDEX_SOURCE};
 use super::stream_cache::{PreparedStream, StreamCache, StreamResolver};
 use super::track::TrackKey;
 use crate::core::config::ConfigStore;
@@ -128,11 +129,11 @@ impl ServiceError {
         Self::new("auth", message)
     }
 
-    fn network(message: impl Into<String>) -> Self {
+    pub(crate) fn network(message: impl Into<String>) -> Self {
         Self::new("network", message)
     }
 
-    fn api(message: impl Into<String>) -> Self {
+    pub(crate) fn api(message: impl Into<String>) -> Self {
         Self::new("api", message)
     }
 
@@ -278,6 +279,9 @@ pub struct MusicService {
     /// Adapter of the local file source. It is attached during bootstrap and
     /// is absent only in tests that never touch local playback.
     local_streams: Mutex<Option<Arc<dyn LocalStreamProvider>>>,
+    /// Adapter of the HitMoz catalogue. It is attached during bootstrap and
+    /// is absent only in tests that never search the catalogue.
+    hitmoz: Mutex<Option<Arc<HitMozService>>>,
     /// Short-lived ordered snapshots of the liked identifiers. The host keeps
     /// them so a changing account cannot reorder or duplicate a page session.
     liked_pages: PageStore<String>,
@@ -312,6 +316,7 @@ impl MusicService {
             streams: StreamCache::new(STREAM_CACHE_CAPACITY, STREAM_CACHE_TTL),
             sources: SourceRegistry::with_builtins(),
             local_streams: Mutex::new(None),
+            hitmoz: Mutex::new(None),
             liked_pages: PageStore::new(),
             config,
             meters: ProviderMeters::new(),
@@ -371,6 +376,23 @@ impl MusicService {
 
     fn local_streams(&self) -> Option<Arc<dyn LocalStreamProvider>> {
         self.local_streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Attaches the HitMoz catalogue once the shell is ready. Replacing it is
+    /// safe; the stream cache keeps the prepared URLs.
+    pub fn attach_hitmoz(&self, service: Arc<HitMozService>) {
+        let mut slot = self
+            .hitmoz
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(service);
+    }
+
+    fn hitmoz(&self) -> Option<Arc<HitMozService>> {
+        self.hitmoz
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -2186,6 +2208,17 @@ impl MusicService {
             return self
                 .streams
                 .resolve(key, force, || provider.prepare_stream(key.track_id()));
+        }
+        if descriptor.id.as_str() == HITMOZ_SOURCE {
+            let service = self.hitmoz().ok_or_else(|| {
+                ServiceError::new("internal", "the HitMoz catalogue is not available")
+            })?;
+            // The catalogue answers with the files of its delivery network.
+            // The adapter confirms that a file is a whole recording before it
+            // becomes a playable link.
+            return self
+                .streams
+                .resolve(key, force, || service.prepare_stream(key.track_id()));
         }
         if descriptor.id.as_str() != YANDEX_SOURCE {
             // A descriptor without an adapter branch is a programming error:

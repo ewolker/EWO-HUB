@@ -15,6 +15,7 @@ use crate::plugin::api::CORE_API_VERSION;
 use crate::plugin::host::MetricsSnapshot;
 use crate::plugin::manager::PluginManager;
 use crate::plugin::services::collection::CollectionService;
+use crate::plugin::services::hitmoz::HitMozService;
 use crate::plugin::services::liked_order::LikedOrder;
 use crate::plugin::services::likes::LikeStore;
 use crate::plugin::services::local::LocalLibrary;
@@ -37,6 +38,9 @@ pub struct AppContext {
     pub local_music: Arc<LocalMusicService>,
     /// Unified collection of local and Yandex tracks.
     pub collection: Arc<CollectionService>,
+    /// External catalogue of whole recordings. It has no account and no
+    /// module, so the shell owns the adapter itself.
+    pub hitmoz: Arc<HitMozService>,
     pub phase: RwLock<AppPhase>,
     pub startup_ms: AtomicU64,
     pub started: Instant,
@@ -94,6 +98,11 @@ impl AppContext {
             data_dir.join("secrets").join("yandex-music.bin"),
             config.clone(),
         )?);
+        // The HitMoz catalogue is an external source of whole recordings.
+        // It needs no account and no module, so the adapter is attached to
+        // the shared player right here.
+        let hitmoz = Arc::new(HitMozService::new()?);
+        music.attach_hitmoz(hitmoz.clone());
         // Likes of the local library and future providers live in the shell,
         // never in the Yandex account and never inside a module sandbox.
         let likes = Arc::new(LikeStore::open(music_dir.clone())?);
@@ -181,6 +190,7 @@ impl AppContext {
             media,
             local_music,
             collection,
+            hitmoz,
             phase: RwLock::new(AppPhase::Ready),
             startup_ms: AtomicU64::new(startup_ms as u64),
             started,

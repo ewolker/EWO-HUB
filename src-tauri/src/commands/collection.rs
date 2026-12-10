@@ -11,8 +11,22 @@ use crate::core::error::{AppError, AppResult};
 use crate::plugin::services::collection::{
     CollectionLikesPage, CollectionPlaylist, CollectionSnapshot, CollectionTrack,
 };
+use crate::plugin::services::hitmoz::SearchMode;
 use crate::plugin::services::media::MediaState;
 use crate::plugin::services::music::ServiceError;
+
+/// How many rows of the external catalogue one search returns.
+const HITMOZ_LIMIT: usize = 30;
+
+/// The page of a track of the external catalogue.
+///
+/// The address is built from the identifier, so the page is known without
+/// asking the site.
+#[tauri::command]
+pub async fn get_hitmoz_page(context: State<'_, AppContext>, id: String) -> AppResult<String> {
+    let service = context.inner().hitmoz.clone();
+    blocking(move || service.page_url(&id).map_err(command_error)).await
+}
 
 fn command_error(error: ServiceError) -> AppError {
     match error.code {
@@ -48,6 +62,40 @@ pub async fn get_music_collection_liked_page(
 ) -> AppResult<CollectionLikesPage> {
     let service = context.inner().collection.clone();
     blocking(move || service.liked_page(&cursor, limit).map_err(command_error)).await
+}
+
+/// Searches the HitMoz catalogue for recordings outside the account.
+///
+/// The request runs in the core: the interface receives the rows of the
+/// catalogue and never the markup of the site. The rows are candidates, the
+/// file behind a row is confirmed as a whole recording when it is played.
+#[tauri::command]
+pub async fn search_hitmoz(
+    context: State<'_, AppContext>,
+    query: String,
+    mode: Option<String>,
+    limit: Option<usize>,
+) -> AppResult<Vec<CollectionTrack>> {
+    let service = context.inner().hitmoz.clone();
+    let mode = SearchMode::parse(mode.as_deref().unwrap_or("title"));
+    let limit = limit.unwrap_or(HITMOZ_LIMIT);
+    blocking(move || {
+        service
+            .search(&query, mode, limit)
+            .map(|tracks| tracks.into_iter().map(CollectionTrack::from_hitmoz).collect())
+            .map_err(command_error)
+    })
+    .await
+}
+
+/// The direct link to the file of a HitMoz track.
+///
+/// The file is confirmed as a whole recording before it leaves the core, so
+/// a cut of the track is never handed out as a download.
+#[tauri::command]
+pub async fn get_hitmoz_download(context: State<'_, AppContext>, id: String) -> AppResult<String> {
+    let service = context.inner().hitmoz.clone();
+    blocking(move || service.download_link(&id).map_err(command_error)).await
 }
 
 /// Toggles a like. Yandex stays account state, other sources are stored here.

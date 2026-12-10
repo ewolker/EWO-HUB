@@ -15,6 +15,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::hitmoz::HitMozTrack;
 use super::likes::{LikeRecord, LikeSnapshot, LikeStore};
 use super::liked_order::{now_ms, LikedOrder};
 use super::local_music::{LocalMusicService, LocalTrackView};
@@ -131,6 +132,35 @@ impl CollectionTrack {
             self.duration_ms = None;
         }
         self
+    }
+
+    /// Builds a row of the HitMoz catalogue.
+    ///
+    /// The source stays in the row, so the player, the likes and the playlist
+    /// store always know which provider the recording comes from. The row is
+    /// a candidate: the file behind it is confirmed as a whole recording when
+    /// the track is played, not here.
+    pub fn from_hitmoz(track: HitMozTrack) -> Self {
+        let artists = if track.artist.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![track.artist]
+        };
+        Self {
+            source: track.source,
+            id: track.id,
+            title: track.title,
+            artists,
+            artist_ids: Vec::new(),
+            genres: Vec::new(),
+            album: None,
+            album_id: None,
+            duration_ms: track.duration_ms,
+            cover_url: track.cover_url,
+            available: true,
+            liked: false,
+            version: None,
+        }
     }
 
     fn snapshot(&self) -> PlaylistSnapshot {

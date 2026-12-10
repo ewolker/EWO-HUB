@@ -19,6 +19,9 @@ pub const YANDEX_SOURCE: &str = "yandex";
 /// Identifier of the local file source owned by the host.
 pub const LOCAL_SOURCE: &str = "local";
 
+/// Identifier of the HitMoz catalogue of whole recordings.
+pub const HITMOZ_SOURCE: &str = "hitmoz";
+
 /// Stable identifier of a music source.
 ///
 /// Identifiers are lower-case technical strings, never display names: renaming
@@ -84,6 +87,11 @@ impl SourceId {
         Self(LOCAL_SOURCE.to_string())
     }
 
+    /// The HitMoz catalogue. It is a public site without an account.
+    pub fn hitmoz() -> Self {
+        Self(HITMOZ_SOURCE.to_string())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -122,16 +130,18 @@ pub enum SourceCapability {
     Collection = 3,
     Likes = 4,
     Radio = 5,
+    Download = 6,
 }
 
 impl SourceCapability {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Stream,
         Self::Metadata,
         Self::Search,
         Self::Collection,
         Self::Likes,
         Self::Radio,
+        Self::Download,
     ];
 
     pub const fn bit(self) -> u16 {
@@ -146,6 +156,7 @@ impl SourceCapability {
             Self::Collection => "collection",
             Self::Likes => "likes",
             Self::Radio => "radio",
+            Self::Download => "download",
         }
     }
 }
@@ -194,11 +205,37 @@ impl SourceDescriptor {
     }
 
     /// The first fully implemented source.
+    ///
+    /// The account has no download operation, so the capability is listed
+    /// instead of taking every bit of the set.
     pub fn yandex() -> Self {
         Self::new(
             SourceId::yandex(),
             "Yandex Music",
-            SourceCapabilities::all(),
+            SourceCapabilities::none()
+                .with(SourceCapability::Stream)
+                .with(SourceCapability::Metadata)
+                .with(SourceCapability::Search)
+                .with(SourceCapability::Collection)
+                .with(SourceCapability::Likes)
+                .with(SourceCapability::Radio),
+        )
+    }
+
+    /// The HitMoz catalogue: search, metadata and whole recordings.
+    ///
+    /// The site has no account, so it has no likes, no playlists and no
+    /// radio. It does publish the files themselves, so the download is a
+    /// separate capability.
+    pub fn hitmoz() -> Self {
+        Self::new(
+            SourceId::hitmoz(),
+            "HitMoz",
+            SourceCapabilities::none()
+                .with(SourceCapability::Stream)
+                .with(SourceCapability::Metadata)
+                .with(SourceCapability::Search)
+                .with(SourceCapability::Download),
         )
     }
 
@@ -270,6 +307,9 @@ impl SourceRegistry {
         registry
             .descriptors
             .insert(SourceId::local(), SourceDescriptor::local());
+        registry
+            .descriptors
+            .insert(SourceId::hitmoz(), SourceDescriptor::hitmoz());
         registry
     }
 
@@ -350,13 +390,23 @@ mod tests {
             .expect("yandex is registered");
 
         assert_eq!(descriptor.name, "Yandex Music");
-        for capability in SourceCapability::ALL {
+        for capability in [
+            SourceCapability::Stream,
+            SourceCapability::Metadata,
+            SourceCapability::Search,
+            SourceCapability::Collection,
+            SourceCapability::Likes,
+            SourceCapability::Radio,
+        ] {
             assert!(
                 descriptor.supports(capability),
                 "Yandex must support {}",
                 capability.as_str()
             );
         }
+        // The link of a track belongs to the session of the player, so the
+        // account has no download operation.
+        assert!(!descriptor.supports(SourceCapability::Download));
         assert_eq!(registry.len(), 1);
     }
 
@@ -367,12 +417,31 @@ mod tests {
             .get(&SourceId::local())
             .expect("local is registered");
 
-        assert_eq!(registry.len(), 2);
+        assert_eq!(registry.len(), 3);
         assert_eq!(descriptor.name, "Local files");
         assert!(descriptor.supports(SourceCapability::Stream));
         assert!(descriptor.supports(SourceCapability::Metadata));
         assert!(!descriptor.supports(SourceCapability::Search));
         assert!(!descriptor.supports(SourceCapability::Likes));
+        assert!(!descriptor.supports(SourceCapability::Radio));
+    }
+
+    #[test]
+    fn hitmoz_is_registered_with_search_and_download_only() {
+        let registry = SourceRegistry::with_builtins();
+        let descriptor = registry
+            .get(&SourceId::hitmoz())
+            .expect("hitmoz is registered");
+
+        assert_eq!(descriptor.name, "HitMoz");
+        assert!(descriptor.supports(SourceCapability::Stream));
+        assert!(descriptor.supports(SourceCapability::Metadata));
+        assert!(descriptor.supports(SourceCapability::Search));
+        assert!(descriptor.supports(SourceCapability::Download));
+        // The catalogue has no account, so it has no likes, no playlists and
+        // no radio.
+        assert!(!descriptor.supports(SourceCapability::Likes));
+        assert!(!descriptor.supports(SourceCapability::Collection));
         assert!(!descriptor.supports(SourceCapability::Radio));
     }
 

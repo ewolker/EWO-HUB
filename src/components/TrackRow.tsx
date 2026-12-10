@@ -10,6 +10,7 @@ export function sourceKey(source: string): StringKey | null {
   if (source === "yandex") return "collection.source.yandex";
   if (source === "local") return "collection.source.local";
   if (source === "external") return "collection.source.external";
+  if (source === "hitmoz") return "collection.source.hitmoz";
   return null;
 }
 

@@ -81,6 +81,13 @@ export const hub = {
   musicCollection: () => invoke<CollectionSnapshot>("get_music_collection"),
   musicCollectionLikedPage: (cursor: string, limit = 100) =>
     invoke<CollectionLikesPage>("get_music_collection_liked_page", { cursor, limit }),
+  /** Searches the external catalogue of whole recordings. */
+  searchHitmoz: (query: string, mode: "title" | "artist" = "title", limit = 30) =>
+    invoke<CollectionTrack[]>("search_hitmoz", { query, mode, limit }),
+  /** The direct link to the whole recording of an external track. */
+  hitmozDownload: (id: string) => invoke<string>("get_hitmoz_download", { id }),
+  /** The page of an external track on the site of the catalogue. */
+  hitmozPage: (id: string) => invoke<string>("get_hitmoz_page", { id }),
   setCollectionLike: (track: CollectionTrack, liked: boolean) =>
     invoke<CollectionTrack>("set_collection_like", { track, liked }),
   playCollectionTracks: (tracks: CollectionTrack[], index: number) =>
