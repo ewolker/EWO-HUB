@@ -58,6 +58,9 @@ fn main() {
     let client = Client::builder()
         .timeout(TIMEOUT)
         .user_agent("EWO-HUB/1.0 (hitmoz probe)")
+        // The catalogue is a public site: the probe asks for it directly,
+        // the same way the core of the shell does.
+        .no_proxy()
         .build()
         .expect("http client");
     // A second client does not follow redirects: it shows whether the site
@@ -65,6 +68,7 @@ fn main() {
     let strict = Client::builder()
         .timeout(TIMEOUT)
         .user_agent("EWO-HUB/1.0 (hitmoz probe)")
+        .no_proxy()
         .redirect(Policy::none())
         .build()
         .expect("http client");
