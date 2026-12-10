@@ -31,6 +31,7 @@ export function LyricsPanel() {
   const { t } = useI18n();
   const {
     media,
+    modules,
     playbackPosition,
     seek,
     ui,
@@ -63,21 +64,18 @@ export function LyricsPanel() {
     if (boxRef.current) boxRef.current.scrollTop = 0;
     if (!track) return;
     const current = track;
-    // The core lyrics endpoint belongs to Yandex Music. A future source with a
-    // colliding identifier must not receive the lyrics of the Yandex track;
-    // module-provided timed lyrics still work for any source.
-    if (normalizeTrackSource(current.source) !== "yandex") {
-      setLoading(false);
-      return;
-    }
     let cancelled = false;
     setLoading(true);
+    // The source travels with the request. The Yandex endpoint is keyed by the
+    // id of the account, so a local file has no such id and is answered by the
+    // name based providers only.
     const args = [
       current.id,
       current.title,
       current.artists.join(", "),
       current.album ?? null,
       current.durationMs ?? null,
+      normalizeTrackSource(current.source),
     ] as const;
     void Promise.all([hub.trackLyrics(...args), hub.trackTimedLyrics(...args)])
       .then(([plainResult, timedResult]) => {
@@ -192,12 +190,22 @@ export function LyricsPanel() {
   const sourceKey = inKaraoke ? timed?.source : plain?.source;
   const sourceLabel = sourceKey ? t(SOURCE_KEYS[sourceKey] ?? "dock.text") : null;
 
+  // The search belongs to the music module. The owner of a queue is not a
+  // module and cannot show a result list.
+  const musicModule = modules.find(
+    (module) => module.id === "yandex.music" && module.enabled,
+  )?.id;
+
   const searchTrack = () => {
-    if (!track) return;
+    if (!track || !musicModule) return;
+    const query = [track.title, ...track.artists]
+      .filter((part) => part.trim().length > 0)
+      .join(" ");
+    if (!query) return;
     navigate({
       name: "module",
-      id: media?.owner ?? "yandex.music",
-      action: `search:${track.title}`,
+      id: musicModule,
+      action: `search:${query}`,
       token: Date.now(),
     });
   };
@@ -297,9 +305,11 @@ export function LyricsPanel() {
         ) : (
           <div className="dock-empty">
             <p className="dock-note">{t("player.noLyrics")}</p>
-            <button type="button" className="btn btn-sm" onClick={searchTrack}>
-              {t("dock.search")}
-            </button>
+            {musicModule ? (
+              <button type="button" className="btn btn-sm" onClick={searchTrack}>
+                {t("dock.search")}
+              </button>
+            ) : null}
           </div>
         )}
       </div>

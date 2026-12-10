@@ -1141,6 +1141,7 @@ impl MusicService {
     /// A missing text is a normal answer, not a broken player.
     pub fn lyrics(&self, args: &Value) -> Result<Value, ServiceError> {
         let track_id = require_id(args, "trackId")?;
+        let source = lyrics_source(args);
         let title = args
             .get("title")
             .and_then(Value::as_str)
@@ -1165,9 +1166,13 @@ impl MusicService {
             .filter(|value| *value > 0);
 
         // The signed endpoint is keyed by id, so its text belongs to this very
-        // track even when its title is a remix or a live recording.
-        if let Ok(Some(text)) = self.yandex_lyrics(&track_id) {
-            return Ok(lyrics_result(&track_id, "yandex", text, None));
+        // track even when its title is a remix or a live recording. A track of
+        // another source has no Yandex id: only the name based providers can
+        // answer for it.
+        if source == YANDEX_SOURCE {
+            if let Ok(Some(text)) = self.yandex_lyrics(&track_id) {
+                return Ok(lyrics_result(&track_id, "yandex", text, None));
+            }
         }
 
         // A short preview or an edited version cannot be told apart in a
@@ -2594,6 +2599,19 @@ fn lyrics_ovh_url(title: &str, artist: &str) -> Result<reqwest::Url, ServiceErro
     Ok(url)
 }
 
+/// The source of a lyrics request.
+///
+/// Yandex is the default: the endpoint of the account is keyed by the track
+/// id of that account. A track of another source has no such id, so only the
+/// name based providers can answer for it.
+fn lyrics_source(args: &Value) -> &str {
+    args.get("source")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(YANDEX_SOURCE)
+}
+
 /// Builds the public Genius search URL.
 fn genius_search_url(query: &str) -> Result<String, ServiceError> {
     let mut url = reqwest::Url::parse("https://genius.com/api/search/multi")
@@ -3886,6 +3904,13 @@ mod tests {
         let text =
             normalize_lyrics("first\r\nsecond\r\n\r\n\r\nthird  \r\n").expect("lyrics are kept");
         assert_eq!(text, "first\nsecond\n\nthird");
+    }
+
+    #[test]
+    fn a_lyrics_request_without_a_source_belongs_to_yandex() {
+        assert_eq!(lyrics_source(&json!({})), YANDEX_SOURCE);
+        assert_eq!(lyrics_source(&json!({ "source": "  " })), YANDEX_SOURCE);
+        assert_eq!(lyrics_source(&json!({ "source": "local" })), "local");
     }
 
     #[test]

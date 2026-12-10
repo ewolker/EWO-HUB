@@ -1367,6 +1367,17 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
         return;
     }
 
+    // A search that carries its query comes from the shell: the lyrics dock
+    // sends the title of a track it could not find.
+    if let Some(query) = action.strip_prefix("search:") {
+        let query = query.trim().to_string();
+        state.insert("query".to_string(), json!(query));
+        state.insert("page".to_string(), json!(0));
+        set_view(state, "search");
+        run_search(state);
+        return;
+    }
+
     if action == "search" {
         state.insert("page".to_string(), json!(0));
         run_search(state);

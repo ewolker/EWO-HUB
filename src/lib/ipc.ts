@@ -132,6 +132,7 @@ export const hub = {
     artist: string,
     album?: string | null,
     durationMs?: number | null,
+    source?: string | null,
   ) =>
     invoke<TrackLyrics>("get_track_lyrics", {
       trackId,
@@ -139,6 +140,7 @@ export const hub = {
       artist,
       album: album ?? null,
       durationMs: durationMs ?? null,
+      source: source ?? null,
     }),
   trackTimedLyrics: (
     trackId: string,
@@ -146,6 +148,7 @@ export const hub = {
     artist: string,
     album?: string | null,
     durationMs?: number | null,
+    source?: string | null,
   ) =>
     invoke<TrackTimedLyrics>("get_track_timed_lyrics", {
       trackId,
@@ -153,6 +156,7 @@ export const hub = {
       artist,
       album: album ?? null,
       durationMs: durationMs ?? null,
+      source: source ?? null,
     }),
   openExternal: (url: string) => invoke<void>("open_external_url", { url }),
   catalog: () => invoke<CatalogItem[]>("get_catalog"),
