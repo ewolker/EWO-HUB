@@ -166,7 +166,8 @@ Source-aware операции:
 * `play`, `jump`, `step`, `restore_queue` — сравнение текущего трека по `TrackKey`;
 * `remove_at`, `move_track`, `clear_queue` — позиция текущего трека ищется по ключу;
 * история — записи с одинаковым `id` из разных источников не схлопываются;
-* лайки — кэш аккаунта Яндекса применяется только к трекам `source = "yandex"`;
+* лайки — кэш аккаунта Яндекса применяется только к трекам `source = "yandex"`,
+  остальные источники читают persisted `LikeStore` по `TrackKey`;
 * `refresh_media_stream(trackId, source?)` — принимает источник, проверяет его до и
   после сетевого запроса и не подменяет неизвестный источник Яндексом;
 * prefetch — ключ следующего трека включает `source`, поэтому совпадающий `id` из
@@ -196,6 +197,22 @@ Year, Genre, Duration и встроенная обложка. Обложки с�
 Удаление записи убирает её из общей очереди. Если удалённый трек играл, сессия
 останавливается, а не переключается на соседний трек без выбора пользователя.
 Оригинальный файл при этом остаётся на месте.
+
+### Единая коллекция EWO HUB
+
+Оболочка собирает локальную библиотеку, лайки аккаунта и плейлисты EWO HUB в
+`CollectionService` (`plugin/services/collection.rs`). Модуль получает только узел
+`{ "type": "collection", "section": ... }`; данные, абсолютные пути и токены
+остаются в shell.
+
+* `TrackKey` включает источник: одинаковый `id` у Яндекса и локального файла — разные записи.
+* Лайки Яндекса — состояние аккаунта (`MusicService::set_like_for`). Лайки локальных и
+  будущих источников хранит `LikeStore` в `<data>/music/likes.json` вместе со snapshot
+  метаданных; это не синхронизация с Яндексом.
+* Плейлисты (`local_playlists.rs`) хранят `TrackKey` + snapshot, поэтому принимают треки
+  любого источника и переживают недоступность записи.
+* Строка коллекции, очереди и плеера помечает не-Yandex источник звёздочкой; подсказка
+  называет источник и доступна с клавиатуры.
 
 ## 6. Подключение нового источника
 
@@ -259,13 +276,18 @@ registry.register(local)?;
 | `src-tauri/src/plugin/services/local.rs` | локальная библиотека: теги, JSON-стор, дедупликация, обложки, availability |
 | `src-tauri/src/plugin/services/local_music.rs` | asset-скоуп, view без путей, play/queue/remove |
 | `src-tauri/src/plugin/services/media.rs` | source-aware очередь, история, лайки, prefetch |
+| `src-tauri/src/plugin/services/likes.rs` | persisted лайки источников без аккаунта и snapshot метаданных |
+| `src-tauri/src/plugin/services/local_playlists.rs` | persisted плейлисты EWO HUB по `TrackKey` |
+| `src-tauri/src/plugin/services/collection.rs` | единая коллекция: локальные, Yandex, лайки, плейлисты, play/queue |
 | `src-tauri/src/commands/media.rs` | IPC `refresh_media_stream` с `source?` |
 | `src-tauri/src/commands/local_music.rs` | shell-IPC локальной библиотеки и файловый диалог |
+| `src-tauri/src/commands/collection.rs` | shell-IPC коллекции; модулям недоступен |
 | `src-tauri/src/plugin/host.rs` | `setLiked` с `source?`, совместимость модулей |
 | `src/lib/track-key.ts` | TypeScript `TrackKey` и legacy-нормализация |
 | `src/lib/playback-recovery.ts` | сравнение непрозрачной source-aware identity |
 | `src/components/PlayerBar.tsx` | передача источника в refresh, seek и recovery |
-| `src/components/LocalMusicPanel.tsx` | список локальных треков, импорт, play, queue, remove |
+| `src/components/MusicCollection.tsx` | host-коллекция: вкладки, поиск, лайки, плейлисты, локальное управление |
+| `src/components/TrackRow.tsx` | единая строка трека, звёздочка источника, контекстные действия |
 
 ## 9. Совместимость
 

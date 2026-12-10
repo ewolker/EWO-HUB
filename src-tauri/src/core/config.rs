@@ -20,6 +20,15 @@ pub(crate) fn is_hex_color(value: &str) -> bool {
 
 /// Keeps an optional base tone only when it is a valid hex colour.
 pub(crate) fn sanitize_base_color(value: Option<String>) -> Option<String> {
+    sanitize_hex_color(value)
+}
+
+/// Keeps an optional text colour only when it is a valid hex colour.
+pub(crate) fn sanitize_text_color(value: Option<String>) -> Option<String> {
+    sanitize_hex_color(value)
+}
+
+fn sanitize_hex_color(value: Option<String>) -> Option<String> {
     value
         .filter(|value| is_hex_color(value))
         .map(|value| value.to_ascii_lowercase())
@@ -134,6 +143,9 @@ pub struct Settings {
     /// Optional base tone of the theme. `None` keeps the theme's own palette.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_color: Option<String>,
+    /// Optional main text colour. `None` follows the active theme palette.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_color: Option<String>,
     pub startup_page: String,
     pub reduced_motion: bool,
     pub font_scale: f64,
@@ -159,6 +171,7 @@ impl Default for Settings {
             accent: "green".to_string(),
             custom_accent: default_custom_accent(),
             base_color: None,
+            text_color: None,
             startup_page: "home".to_string(),
             reduced_motion: false,
             font_scale: 1.0,
@@ -239,6 +252,7 @@ impl ConfigStore {
         // A hand-edited or corrupted base tone must not leak into the UI as an
         // invalid CSS colour; dropping it falls back to the theme palette.
         config.settings.base_color = sanitize_base_color(config.settings.base_color.take());
+        config.settings.text_color = sanitize_text_color(config.settings.text_color.take());
 
         Ok(Self {
             path,

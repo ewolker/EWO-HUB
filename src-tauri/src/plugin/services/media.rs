@@ -26,8 +26,9 @@ use serde_json::{json, Value};
 
 use crate::core::events::{EventBus, HubEvent};
 use crate::plugin::services::cursor::{self, PageStore};
+use crate::plugin::services::likes::{LikeSnapshot, LikeStore};
 use crate::plugin::services::music::{MusicService, ServiceError};
-use crate::plugin::services::source::YANDEX_SOURCE;
+use crate::plugin::services::source::{LOCAL_SOURCE, YANDEX_SOURCE};
 use crate::plugin::services::stream_cache::StreamResolver;
 use crate::plugin::services::track::TrackKey;
 
@@ -38,6 +39,18 @@ pub fn default_source() -> String {
 
 fn default_available() -> bool {
     true
+}
+
+/// Metadata stored with a local like, so the row survives a missing file.
+fn like_snapshot(track: &MediaTrack) -> LikeSnapshot {
+    LikeSnapshot {
+        title: track.title.clone(),
+        artists: track.artists.clone(),
+        genres: Vec::new(),
+        album: track.album.clone(),
+        duration_ms: track.duration_ms,
+        cover_url: track.cover_url.clone(),
+    }
 }
 
 /// Reads a stored source without turning an unknown provider into Yandex.
@@ -129,6 +142,39 @@ impl MediaTrack {
 
     pub fn is_yandex(&self) -> bool {
         self.source == YANDEX_SOURCE
+    }
+
+    /// Copies the fields that can change while the recording identity stays.
+    ///
+    /// The stream link, the queue position, the like flag and the batch marker
+    /// belong to the session, not to the metadata, so they are left alone.
+    fn update_visible_from(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        if self.title != other.title {
+            self.title = other.title.clone();
+            changed = true;
+        }
+        if self.artists != other.artists {
+            self.artists = other.artists.clone();
+            changed = true;
+        }
+        if self.album != other.album {
+            self.album = other.album.clone();
+            changed = true;
+        }
+        if self.cover_url != other.cover_url {
+            self.cover_url = other.cover_url.clone();
+            changed = true;
+        }
+        if self.duration_ms != other.duration_ms {
+            self.duration_ms = other.duration_ms;
+            changed = true;
+        }
+        if self.available != other.available {
+            self.available = other.available;
+            changed = true;
+        }
+        changed
     }
 }
 
@@ -239,6 +285,8 @@ pub struct MediaService {
     /// Account likes copied into the player. Kept briefly so a radio batch
     /// that the host requests on its own still shows the right like state.
     liked_cache: Mutex<Option<(Instant, Vec<String>)>>,
+    /// Local likes of sources without an account of their own.
+    likes: Arc<LikeStore>,
     /// Bumped by every explicit play and stop. A prefetch of an older session
     /// must not append its tracks to the queue that replaced it.
     session: AtomicU64,
@@ -252,13 +300,24 @@ pub struct MediaService {
 
 impl MediaService {
     pub fn new(events: EventBus, music: Arc<MusicService>, history_path: PathBuf) -> Self {
+        Self::with_likes(events, music, Arc::new(LikeStore::memory()), history_path)
+    }
+
+    /// Builds a player that shares the persistent like store of the shell.
+    pub fn with_likes(
+        events: EventBus,
+        music: Arc<MusicService>,
+        likes: Arc<LikeStore>,
+        history_path: PathBuf,
+    ) -> Self {
         let streams: Arc<dyn StreamResolver> = music.clone();
-        Self::with_streams(events, music, streams, history_path)
+        Self::with_streams(events, music, likes, streams, history_path)
     }
 
     fn with_streams(
         events: EventBus,
         music: Arc<MusicService>,
+        likes: Arc<LikeStore>,
         streams: Arc<dyn StreamResolver>,
         history_path: PathBuf,
     ) -> Self {
@@ -275,6 +334,7 @@ impl MediaService {
             music,
             streams,
             liked_cache: Mutex::new(None),
+            likes,
             session: AtomicU64::new(0),
             prefetch: Mutex::new(None),
             stream_prefetch: Mutex::new(None),
@@ -311,41 +371,41 @@ impl MediaService {
         ids
     }
 
-    /// Applies the like cache only, without a network request. A module that
-    /// starts playback already sends the correct flags, so the host must not
-    /// add another round trip just to repeat them. The cache belongs to the
-    /// Yandex account and must never leak onto a same-id track of another
-    /// source.
+    /// Applies the like state without a network request.
+    ///
+    /// Yandex flags come from the short-lived account cache, every other source
+    /// from the persistent local like store. The cache belongs to the account
+    /// and must never leak onto a same-id track of another source.
     fn apply_cached_like(&self, track: &mut MediaTrack) {
-        if !track.is_yandex() {
-            return;
-        }
-        let cache = self
-            .liked_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((_, ids)) = cache.as_ref() {
-            track.liked = ids.iter().any(|id| id == &track.id);
+        if track.is_yandex() {
+            let cache = self
+                .liked_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((_, ids)) = cache.as_ref() {
+                track.liked = ids.iter().any(|id| id == &track.id);
+            }
+        } else {
+            track.liked = self.likes.contains(&track.key());
         }
     }
 
     /// Same as [`Self::apply_cached_like`] for a whole module-provided list.
     fn apply_cached_likes(&self, track: &mut MediaTrack, queue: &mut [MediaTrack]) {
-        let cache = self
+        self.apply_cached_like(track);
+        for item in queue.iter_mut() {
+            self.apply_cached_like(item);
+        }
+    }
+
+    /// Seeds the account cache with a set the shell already fetched, so the
+    /// player bar is correct before the module makes its own like request.
+    pub fn remember_account_likes(&self, ids: Vec<String>) {
+        let mut cache = self
             .liked_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some((_, ids)) = cache.as_ref() else {
-            return;
-        };
-        if track.is_yandex() {
-            track.liked = ids.iter().any(|id| id == &track.id);
-        }
-        for item in queue.iter_mut() {
-            if item.is_yandex() {
-                item.liked = ids.iter().any(|id| id == &item.id);
-            }
-        }
+        *cache = Some((Instant::now(), ids));
     }
 
     /// Keeps the local like cache in step with a change made by the player.
@@ -520,7 +580,11 @@ impl MediaService {
         }
     }
 
-    /// Toggles the like flag of the current track through the account service.
+    /// Toggles the like flag of the current track.
+    ///
+    /// Yandex likes are account state and are sent to the account. Every other
+    /// source is stored by the shell, so a local file keeps its like after a
+    /// restart and never pretends to be a Yandex sync.
     pub fn toggle_like(&self) -> MediaState {
         let start = self.snapshot();
         let Some(track) = start.track.clone() else {
@@ -528,7 +592,14 @@ impl MediaService {
         };
         let key = track.key();
         let liked = !track.liked;
-        if let Err(err) = self.music.set_like_for(&key, liked) {
+        let outcome: Result<(), ServiceError> = if track.is_yandex() {
+            self.music.set_like_for(&key, liked)
+        } else {
+            self.likes
+                .set(key.clone(), like_snapshot(&track), liked)
+                .map(|_| ())
+        };
+        if let Err(err) = outcome {
             let mut state = self.lock();
             state.error = Some(err.message);
             state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
@@ -582,6 +653,38 @@ impl MediaService {
         drop(state);
         self.publish(snapshot.clone());
         snapshot
+    }
+
+    /// Applies edited local metadata to the current track and its queue rows.
+    ///
+    /// Only the visible fields of the same `TrackKey` change. The stream link,
+    /// the queue position, the like flag and the history identity stay intact,
+    /// so saving a title never restarts playback.
+    pub fn update_track_metadata(&self, updated: &MediaTrack) -> Option<MediaState> {
+        if updated.source != LOCAL_SOURCE {
+            return None;
+        }
+        let key = updated.key();
+        let mut state = self.lock();
+        let mut changed = false;
+        if let Some(current) = state.track.as_mut() {
+            if current.same_key(&key) {
+                changed |= current.update_visible_from(updated);
+            }
+        }
+        for item in state.queue.iter_mut() {
+            if item.same_key(&key) {
+                changed |= item.update_visible_from(updated);
+            }
+        }
+        if !changed {
+            return None;
+        }
+        state.revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let snapshot = state.clone();
+        drop(state);
+        self.publish(snapshot.clone());
+        Some(snapshot)
     }
 
     /// Starts a new session or replaces the current track.
@@ -1633,6 +1736,7 @@ mod tests {
         Arc::new(MediaService::with_streams(
             EventBus::new(),
             music,
+            Arc::new(LikeStore::memory()),
             resolver,
             dir.join("media-history.json"),
         ))
@@ -1833,6 +1937,63 @@ mod tests {
         assert!(!state.track.as_ref().expect("current").liked);
         assert!(!state.queue[0].liked);
         assert!(state.queue[1].liked);
+    }
+
+    #[test]
+    fn a_locally_liked_track_stays_liked_after_a_new_play() {
+        let media = service_with_resolver("likes-seed", Arc::new(FakeResolver::new()));
+        let mut local = track("42");
+        local.source = "local".to_string();
+
+        let first = media.play("module", local.clone(), vec![local.clone()], 0, None, None);
+        assert!(!first.track.as_ref().expect("current").liked);
+        let liked = media.toggle_like();
+        assert!(liked.track.as_ref().expect("current").liked);
+
+        // A new explicit play must read the like store again, so the player
+        // never loses a local like between sessions.
+        let second = media.play("module", local.clone(), vec![local], 0, None, None);
+        assert!(second.track.as_ref().expect("current").liked);
+    }
+
+    #[test]
+    fn editing_local_metadata_updates_the_player_without_re_resolving_the_stream() {
+        let media = service_with_resolver("metadata-sync", Arc::new(FakeResolver::new()));
+        let mut local = track("42");
+        local.source = "local".to_string();
+        local.title = "Old title".to_string();
+        local.artists = vec!["Old artist".to_string()];
+        let played = media.play(
+            "module",
+            local.clone(),
+            vec![track("7"), local.clone()],
+            1,
+            None,
+            None,
+        );
+        let url = played.url.clone();
+
+        let mut updated = local;
+        updated.title = "New title".to_string();
+        updated.artists = vec!["New artist".to_string()];
+        updated.album = Some("Album".to_string());
+        updated.cover_url = Some("asset://cover".to_string());
+
+        let state = media
+            .update_track_metadata(&updated)
+            .expect("the open session is published");
+        let current = state.track.as_ref().expect("current track");
+        assert_eq!(current.title, "New title");
+        assert_eq!(current.artists, ["New artist"]);
+        assert_eq!(current.album.as_deref(), Some("Album"));
+        assert_eq!(state.queue[1].title, "New title");
+        assert_eq!(state.queue[0].title, "7");
+        assert_eq!(state.url, url);
+
+        // A Yandex track with the same identifier must not inherit the edit.
+        let mut yandex = track("42");
+        yandex.title = "Yandex title".to_string();
+        assert!(media.update_track_metadata(&yandex).is_none());
     }
 
     #[test]

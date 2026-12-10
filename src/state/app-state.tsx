@@ -29,6 +29,7 @@ export type Route =
   | { name: "module"; id: string; action?: string; token?: number };
 
 export type ToastAction = { label: string; run: () => void };
+export type ToastTone = "error" | "ok";
 
 const VOLUME_KEY = "ewo.player.volume";
 
@@ -54,6 +55,7 @@ interface HubContextValue {
   route: Route;
   error: string | null;
   toastAction: ToastAction | null;
+  toastTone: ToastTone;
   overlay: "palette" | null;
   ui: UiSettings;
   navigate: (route: Route) => void;
@@ -78,7 +80,7 @@ interface HubContextValue {
   setModuleLyrics: (view: UiTimedLyrics | null) => void;
   setVolume: (value: number) => void;
   updateUi: (patch: Partial<UiSettings>) => void;
-  notify: (message: string | null, action?: ToastAction) => void;
+  notify: (message: string | null, action?: ToastAction, tone?: ToastTone) => void;
   setOverlay: (overlay: "palette" | null) => void;
   setDockOpen: (open: boolean) => void;
   setDockTab: (tab: "text" | "queue") => void;
@@ -112,6 +114,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [route, setRoute] = useState<Route>({ name: "home" });
   const [error, setError] = useState<string | null>(null);
   const [toastAction, setToastAction] = useState<ToastAction | null>(null);
+  const [toastTone, setToastTone] = useState<ToastTone>("error");
   const [overlay, setOverlay] = useState<"palette" | null>(null);
   const [transportPlaying, setTransportPlaying] = useState(false);
   const playbackToggle = useRef<(() => void) | null>(null);
@@ -145,10 +148,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const notify = useCallback((message: string | null, action?: ToastAction) => {
-    setError(message);
-    setToastAction(action ?? null);
-  }, []);
+  const notify = useCallback(
+    (message: string | null, action?: ToastAction, tone: ToastTone = "error") => {
+      setError(message);
+      setToastAction(action ?? null);
+      setToastTone(tone);
+    },
+    [],
+  );
 
   const scheduleFlush = useCallback(() => {
     if (settingsTimer.current !== null) window.clearTimeout(settingsTimer.current);
@@ -410,6 +417,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       route,
       error,
       toastAction,
+      toastTone,
       overlay,
       ui,
       navigate,
@@ -453,6 +461,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       route,
       error,
       toastAction,
+      toastTone,
       overlay,
       ui,
       navigate,

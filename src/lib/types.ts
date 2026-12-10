@@ -36,6 +36,8 @@ export interface Settings {
   customAccent: string;
   /** Base tone of the theme; `undefined` means the theme default. */
   baseColor?: string;
+  /** Main text colour; `undefined` follows the active theme and base tone. */
+  textColor?: string;
   startupPage: string;
   reducedMotion: boolean;
   fontScale: number;
@@ -334,6 +336,74 @@ export interface LocalPlaylist {
   playable: number;
 }
 
+/* ---------------------------------------------------------------- *
+ * Unified music collection.
+ * ---------------------------------------------------------------- */
+
+/** One row of the collection. The source is part of the identity. */
+export interface CollectionTrack {
+  source: string;
+  id: string;
+  title: string;
+  artists: string[];
+  /** Identifiers of the artists in the same order as their names. */
+  artistIds?: string[];
+  genres?: string[];
+  album?: string | null;
+  /** Identifier of the album, used by the player to open the album page. */
+  albumId?: string | null;
+  durationMs?: number | null;
+  coverUrl?: string | null;
+  available: boolean;
+  liked: boolean;
+  /** Yandex version marker; never used to merge recordings. */
+  version?: string | null;
+}
+
+export interface CollectionKey {
+  source: string;
+  trackId: string;
+}
+
+export interface CollectionYandex {
+  connected: boolean;
+  login?: string | null;
+  warning?: string | null;
+  likedTotal: number;
+  likedLoaded: number;
+  nextCursor?: string | null;
+}
+
+export interface CollectionLikesPage {
+  items: CollectionTrack[];
+  nextCursor: string | null;
+  total: number;
+}
+
+export interface CollectionPlaylistItem extends CollectionTrack {
+  index: number;
+}
+
+export interface CollectionPlaylist {
+  id: string;
+  name: string;
+  createdAt: number;
+  updatedAt: number;
+  total: number;
+  playable: number;
+  items: CollectionPlaylistItem[];
+}
+
+export interface CollectionSnapshot {
+  tracks: CollectionTrack[];
+  liked: CollectionTrack[];
+  local: CollectionTrack[];
+  playlists: CollectionPlaylist[];
+  likedKeys: CollectionKey[];
+  localTotal: number;
+  yandex: CollectionYandex;
+}
+
 export interface LocalRelinkDifference {
   field: string;
   before: string;
@@ -534,6 +604,8 @@ export interface UiInput extends UiBase {
   label?: string;
   placeholder?: string;
   value?: string;
+  /** Action sent after the latest input value when the user presses Enter. */
+  enterAction?: string;
 }
 
 export interface UiLog extends UiBase {
@@ -616,6 +688,16 @@ export interface UiCard extends UiBase {
   action?: string;
 }
 
+/**
+ * Host-rendered music collection. A module requests the block without
+ * receiving file paths, credentials or the collection data itself.
+ */
+export interface UiCollection extends UiBase {
+  type: "collection";
+  /** Section the collection opens on. */
+  section?: "all" | "liked" | "playlists" | "local";
+}
+
 /** One row of a track list. */
 export interface UiTrack extends UiBase {
   type: "track";
@@ -662,5 +744,6 @@ export type UiNode =
   | UiHero
   | UiShelf
   | UiCard
+  | UiCollection
   | UiTrack
   | UiTimedLyrics;

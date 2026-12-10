@@ -455,13 +455,22 @@
 .ui-shelf {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-panel);
+  overflow: hidden;
+  backdrop-filter: var(--panel-blur);
+  -webkit-backdrop-filter: var(--panel-blur);
 }
 
 .ui-shelf-head {
   display: flex;
   align-items: baseline;
   gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-raised);
 }
 
 .ui-shelf-titles {
@@ -594,9 +603,14 @@
 .ui-track {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 10px;
+  padding: 0 8px 0 0;
   border: 1px solid transparent;
   border-radius: var(--radius);
+  background: transparent;
+  transition:
+    background var(--dur) var(--ease),
+    border-color var(--dur) var(--ease);
 }
 
 .ui-track:hover {
@@ -605,9 +619,9 @@
 }
 
 .ui-track.active {
-  /* The accent border and text mark the row; the fill stays translucent. */
   background: var(--bg-active);
   border-color: var(--accent-line);
+  box-shadow: inset 2px 0 var(--accent);
 }
 
 .ui-track-main {
@@ -616,7 +630,7 @@
   gap: 10px;
   flex: 1;
   min-width: 0;
-  padding: 5px 8px;
+  padding: 5px 0 5px 8px;
   border: none;
   background: transparent;
   color: inherit;
@@ -644,10 +658,10 @@
 
 .ui-track-cover {
   flex: none;
-  width: 36px;
-  height: 36px;
+  width: 34px;
+  height: 34px;
   border: 1px solid var(--border);
-  border-radius: 2px;
+  border-radius: var(--radius-xs);
   background: var(--bg-raised);
   object-fit: cover;
 }
@@ -700,14 +714,6 @@
   text-transform: uppercase;
 }
 
-.ui-track-duration {
-  flex: none;
-  width: 44px;
-  color: var(--text-faint);
-  font-size: 10px;
-  text-align: right;
-}
-
 .ui-track-note {
   flex: none;
   color: var(--text-faint);
@@ -716,73 +722,32 @@
   white-space: nowrap;
 }
 
-.ui-track-wave {
-  flex: none;
-  width: 26px;
-  height: 26px;
-  border: 1px solid transparent;
-  border-radius: 2px;
-  background: transparent;
-  color: var(--text-faint);
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.ui-track-wave:hover {
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-
-.ui-track-like {
-  flex: none;
-  width: 30px;
-  height: 30px;
-  margin-right: 4px;
-  border: 1px solid transparent;
-  border-radius: 2px;
-  background: transparent;
-  color: var(--text-faint);
-  font: inherit;
-  font-size: 13px;
-  cursor: pointer;
-}
-
-.ui-track-like:hover {
-  border-color: var(--border-strong);
-  color: var(--text);
-}
-
-.ui-track-like.active {
-  color: var(--accent);
-}
-
 .ui-shelf-wrap {
   position: relative;
   display: flex;
   align-items: center;
   min-width: 0;
+  padding: 8px 8px 4px;
 }
 
 .ui-shelf-wrap::before,
 .ui-shelf-wrap::after {
   content: "";
   position: absolute;
-  top: 0;
-  bottom: 0;
+  top: 8px;
+  bottom: 4px;
   width: 24px;
   pointer-events: none;
   z-index: 1;
 }
 
 .ui-shelf-wrap::before {
-  left: 0;
+  left: 8px;
   background: linear-gradient(90deg, var(--bg-panel), transparent);
 }
 
 .ui-shelf-wrap::after {
-  right: 0;
+  right: 8px;
   background: linear-gradient(270deg, var(--bg-panel), transparent);
 }
 
@@ -816,19 +781,6 @@
   -webkit-box-orient: vertical;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.ui-track .ui-track-play,
-.ui-track .ui-track-like {
-  opacity: 0.45;
-  transition: opacity var(--dur) var(--ease);
-}
-
-.ui-track:hover .ui-track-play,
-.ui-track:hover .ui-track-like,
-.ui-track:focus-within .ui-track-play,
-.ui-track:focus-within .ui-track-like {
-  opacity: 1;
 }
 
 .ui-track.active {

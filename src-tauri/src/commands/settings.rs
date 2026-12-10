@@ -1,7 +1,7 @@
 use tauri::State;
 
 use crate::core::app::AppContext;
-use crate::core::config::{is_hex_color, sanitize_base_color, Settings};
+use crate::core::config::{is_hex_color, sanitize_base_color, sanitize_text_color, Settings};
 use crate::core::error::AppResult;
 use crate::core::logging::LogLevel;
 
@@ -35,6 +35,7 @@ pub fn update_settings(context: State<'_, AppContext>, settings: Settings) -> Ap
         settings.base_color = None;
     }
     settings.base_color = sanitize_base_color(settings.base_color);
+    settings.text_color = sanitize_text_color(settings.text_color);
     if settings.accent == "custom" {
         if !is_hex_color(&settings.custom_accent) {
             settings.custom_accent = "#f5b942".to_string();

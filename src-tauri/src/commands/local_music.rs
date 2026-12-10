@@ -166,6 +166,22 @@ pub async fn list_local_tracks(context: State<'_, AppContext>) -> AppResult<Vec<
     blocking(move || Ok(service.list())).await
 }
 
+/// Reads one local row on demand, so opening a menu or editor never copies the
+/// whole library into the interface.
+#[tauri::command]
+pub async fn get_local_track(
+    context: State<'_, AppContext>,
+    id: String,
+) -> AppResult<LocalTrackView> {
+    let service = context.inner().local_music.clone();
+    blocking(move || {
+        service
+            .track_view(&id)
+            .ok_or_else(|| AppError::not_found("local track not found"))
+    })
+    .await
+}
+
 /// Applies a local-only query. This never calls a network provider.
 #[tauri::command]
 pub async fn query_local_tracks(
@@ -307,12 +323,20 @@ pub async fn update_local_metadata(
     metadata: TrackMetadata,
 ) -> AppResult<LocalTrackView> {
     let service = context.inner().local_music.clone();
-    blocking(move || {
+    let media = context.inner().media.clone();
+    let sync = service.clone();
+    let view = blocking(move || {
         service
             .update_metadata(&id, metadata)
             .map_err(command_error)
     })
-    .await
+    .await?;
+    // The bar shows the effective metadata of the same recording; the stream
+    // URL and the queue position are not touched.
+    if let Some(track) = sync.media_track_by_id(&view.id) {
+        media.update_track_metadata(&track);
+    }
+    Ok(view)
 }
 
 #[tauri::command]
@@ -321,7 +345,13 @@ pub async fn reset_local_metadata(
     id: String,
 ) -> AppResult<LocalTrackView> {
     let service = context.inner().local_music.clone();
-    blocking(move || service.reset_metadata(&id).map_err(command_error)).await
+    let media = context.inner().media.clone();
+    let sync = service.clone();
+    let view = blocking(move || service.reset_metadata(&id).map_err(command_error)).await?;
+    if let Some(track) = sync.media_track_by_id(&view.id) {
+        media.update_track_metadata(&track);
+    }
+    Ok(view)
 }
 
 #[tauri::command]
@@ -466,7 +496,14 @@ pub async fn confirm_local_relink(
     accepted: bool,
 ) -> AppResult<RelinkResult> {
     let service = context.inner().local_music.clone();
-    blocking(move || service.confirm_relink(&id, accepted).map_err(command_error)).await
+    let media = context.inner().media.clone();
+    let sync = service.clone();
+    let result =
+        blocking(move || service.confirm_relink(&id, accepted).map_err(command_error)).await?;
+    if let Some(track) = sync.media_track_by_id(&result.track.id) {
+        media.update_track_metadata(&track);
+    }
+    Ok(result)
 }
 
 #[tauri::command]

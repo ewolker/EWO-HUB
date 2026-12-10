@@ -41,6 +41,23 @@ pub struct PlaylistSnapshot {
     pub album: Option<String>,
     #[serde(default)]
     pub duration_ms: Option<i64>,
+    /// Cover of the source at the time the entry was added.
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    /// Identifier of the album, used by the player to open the album page.
+    #[serde(default)]
+    pub album_id: Option<String>,
+    /// Identifiers of the artists in the same order as their names.
+    #[serde(default)]
+    pub artist_ids: Vec<String>,
+    /// Last known availability. A local entry is re-checked against the
+    /// library on read; for a remote entry this keeps the snapshot honest.
+    #[serde(default = "default_available")]
+    pub available: bool,
+}
+
+fn default_available() -> bool {
+    true
 }
 
 /// One ordered entry of a playlist.
@@ -322,6 +339,21 @@ fn clean_snapshot(mut snapshot: PlaylistSnapshot) -> PlaylistSnapshot {
         .album
         .map(|value| clamp_text(&value, MAX_TEXT))
         .filter(|value| !value.is_empty());
+    snapshot.cover_url = snapshot
+        .cover_url
+        .map(|value| clamp_text(&value, 2048))
+        .filter(|value| !value.is_empty());
+    snapshot.album_id = snapshot
+        .album_id
+        .map(|value| clamp_text(&value, 128))
+        .filter(|value| !value.is_empty());
+    snapshot.artist_ids = snapshot
+        .artist_ids
+        .iter()
+        .map(|value| clamp_text(value, 128))
+        .filter(|value| !value.is_empty())
+        .take(8)
+        .collect();
     if snapshot.duration_ms.is_some_and(|value| value <= 0) {
         snapshot.duration_ms = None;
     }
@@ -420,6 +452,10 @@ mod tests {
             artist: "Artist".to_string(),
             album: None,
             duration_ms: Some(1000),
+            cover_url: None,
+            album_id: None,
+            artist_ids: Vec::new(),
+            available: true,
         }
     }
 

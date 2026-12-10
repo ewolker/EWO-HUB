@@ -345,7 +345,11 @@ fn refresh_status(request: &Request, state: &mut Map<String, Value>, force: bool
                 }
                 state.insert("auth".to_string(), Value::Null);
             } else {
-                set_view(state, "auth");
+                // Downloads and EWO HUB playlists stay available without an
+                // account; only Yandex pages fall back to the auth panel.
+                if !is_collection_view(&text_of(state, "view")) {
+                    set_view(state, "auth");
+                }
                 state.insert("auth".to_string(), Value::Null);
             }
         }
@@ -1015,11 +1019,7 @@ fn wave_feedback(request: &Request, state: &mut Map<String, Value>, kind: &str) 
         .as_ref()
         .and_then(|value| value.get("track").cloned())
         .unwrap_or(Value::Null);
-    let Some(track_id) = track
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-    else {
+    let Some(track_id) = track.get("id").and_then(Value::as_str).map(str::to_string) else {
         set_error(state, "start the wave first");
         return;
     };
@@ -1349,7 +1349,9 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
 
     if !bool_of(state, "connected") {
         refresh_status(request, state, true);
-        if !bool_of(state, "connected") {
+        // Top-level tabs keep working without an account: the collection is
+        // rendered by the shell and its downloads do not need Yandex.
+        if !bool_of(state, "connected") && !action.starts_with("tab:") {
             return;
         }
     }
@@ -1385,7 +1387,9 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
     if action == "tab:home" {
         state.insert("back_stack".to_string(), json!([]));
         set_view(state, "home");
-        ensure_library(state);
+        if bool_of(state, "connected") {
+            ensure_library(state);
+        }
         return;
     }
     if action == "tab:search" {
@@ -1396,19 +1400,25 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
     if action == "tab:wave" {
         state.insert("back_stack".to_string(), json!([]));
         set_view(state, "wave");
-        sync_wave_cache(request, state);
+        if bool_of(state, "connected") {
+            sync_wave_cache(request, state);
+        }
         return;
     }
     if action == "tab:library" {
         state.insert("back_stack".to_string(), json!([]));
         set_view(state, "library");
-        ensure_library(state);
+        if bool_of(state, "connected") {
+            ensure_library(state);
+        }
         return;
     }
     if action == "tab:liked" {
         state.insert("back_stack".to_string(), json!([]));
         set_view(state, "liked");
-        if cache(state).get("likedTracks").is_none() || !state.contains_key("liked_cursor") {
+        if bool_of(state, "connected")
+            && (cache(state).get("likedTracks").is_none() || !state.contains_key("liked_cursor"))
+        {
             load_liked(state);
         }
         return;
@@ -1420,7 +1430,7 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
     if action == "tab:playlists" {
         state.insert("back_stack".to_string(), json!([]));
         set_view(state, "playlists");
-        if cache(state).get("playlists").is_none() {
+        if bool_of(state, "connected") && cache(state).get("playlists").is_none() {
             load_playlists(state);
         }
         return;
@@ -1428,7 +1438,9 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
     if action == "tab:history" {
         state.insert("back_stack".to_string(), json!([]));
         set_view(state, "history");
-        sync_history(request, state);
+        if bool_of(state, "connected") {
+            sync_history(request, state);
+        }
         return;
     }
     if action == "wave:play" {
@@ -1546,6 +1558,13 @@ fn tr<'a>(lang: &str, en: &'a str, ru: &'a str) -> &'a str {
     }
 }
 
+/// The collection is rendered by the shell from the host library, so its
+/// sections stay reachable without a Yandex account: local downloads and EWO
+/// HUB playlists do not depend on the service.
+fn is_collection_view(view: &str) -> bool {
+    matches!(view, "library" | "liked" | "playlists")
+}
+
 fn build_ui(request: &Request, state: &Map<String, Value>) -> Value {
     let lang = request.locale();
     let mut children: Vec<Value> = Vec::new();
@@ -1591,7 +1610,8 @@ fn build_ui(request: &Request, state: &Map<String, Value>) -> Value {
         children.push(json!({ "type": "text", "tone": "warn", "size": "sm", "value": warning }));
     }
 
-    if !bool_of(state, "connected") || text_of(state, "view") == "auth" {
+    let view = text_of(state, "view");
+    if (!bool_of(state, "connected") || view == "auth") && !is_collection_view(view) {
         children.push(auth_panel(request, state));
         return vertical(children);
     }
@@ -1600,9 +1620,12 @@ fn build_ui(request: &Request, state: &Map<String, Value>) -> Value {
         "home" => children.push(home_panel(request, state)),
         "wave" => children.push(wave_panel(request, state)),
         "wave-settings" => children.push(wave_settings_panel(request, state)),
-        "library" => children.push(library_panel(request, state)),
-        "liked" => children.push(liked_panel(request, state)),
-        "playlists" => children.push(playlists_panel(request, state)),
+        // The collection lives in the shell: it merges the local library,
+        // the account likes and EWO HUB playlists. The module only asks for
+        // the host-rendered block and chooses its opening section.
+        "library" => children.push(json!({ "type": "collection", "section": "all" })),
+        "liked" => children.push(json!({ "type": "collection", "section": "liked" })),
+        "playlists" => children.push(json!({ "type": "collection", "section": "playlists" })),
         "history" => children.push(history_panel(request, state)),
         "album" => children.push(detail_panel(request, state, "album")),
         "artist" => children.push(detail_panel(request, state, "artist")),
@@ -1671,6 +1694,23 @@ fn header(request: &Request, state: &Map<String, Value>) -> Value {
                     "auth:logout",
                     "disconnect",
                     tr(lang, "disconnect", "отключить"),
+                    "default",
+                ),
+            ],
+        }));
+    } else if is_collection_view(&view) {
+        // The shell owns the local collection, so a disconnected account can
+        // still open downloads and playlists; one button leads to the login.
+        children.push(json!({
+            "type": "stack",
+            "dir": "horizontal",
+            "gap": 8,
+            "children": [
+                json!({ "type": "badge", "value": tr(lang, "local library", "локальная библиотека"), "tone": "muted" }),
+                button(
+                    "auth:start",
+                    "auth:start",
+                    tr(lang, "connect account", "подключить аккаунт"),
                     "default",
                 ),
             ],
@@ -1889,7 +1929,10 @@ fn wave_panel(request: &Request, state: &Map<String, Value>) -> Value {
             "danger",
         ));
         if let Some(item) = cache(state).get("waveLastDislike") {
-            let title = item.get("title").and_then(Value::as_str).unwrap_or_default();
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             actions.push(icon_button(
                 "wave:dislikeUndo",
                 "wave:dislikeUndo",
@@ -1971,17 +2014,20 @@ fn wave_panel(request: &Request, state: &Map<String, Value>) -> Value {
         vec![wave_hero(lang, actions)]
     };
 
-    children.push(section_title(if wave_active {
-        tr(lang, "current batch", "текущая партия")
-    } else {
-        tr(lang, "last batch", "прошлая партия")
-    }));
-    children.push(track_block(
-        &wave,
-        &|track_id| is_liked(state, track_id),
-        active_id,
-        "wave",
-        "wave",
+    children.push(panel(
+        if wave_active {
+            tr(lang, "current batch", "текущая партия")
+        } else {
+            tr(lang, "last batch", "прошлая партия")
+        },
+        None,
+        vec![track_block(
+            &wave,
+            &|track_id| is_liked(state, track_id),
+            active_id,
+            "wave",
+            "wave",
+        )],
     ));
 
     vertical(children)
@@ -2200,67 +2246,11 @@ fn history_panel(request: &Request, state: &Map<String, Value>) -> Value {
             Some(row)
         })
         .collect();
-    children.push(track_block_rows(rows));
-    vertical(children)
-}
-
-fn library_panel(request: &Request, state: &Map<String, Value>) -> Value {
-    let lang = request.locale();
-    let liked = cache(state)
-        .get("likedTracks")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let playlists = cache(state)
-        .get("playlists")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    if liked.is_empty() && playlists.is_empty() {
-        return vertical(vec![
-            json!({
-                "type": "text",
-                "size": "sm",
-                "tone": "muted",
-                "value": tr(lang, "nothing in the library yet", "в коллекции пока ничего нет"),
-            }),
-            button(
-                "tab:search",
-                "tab:search",
-                tr(lang, "find music", "найти музыку"),
-                "accent",
-            ),
-        ]);
-    }
-
-    let mut children: Vec<Value> = Vec::new();
-    if !liked.is_empty() {
-        children.push(shelf(
-            tr(lang, "liked tracks", "мне нравится"),
-            Some(&format!("{} {}", liked.len(), tr(lang, "tracks", "треков"))),
-            Some("tab:liked"),
-            tr(lang, "show all", "показать все"),
-            liked
-                .iter()
-                .take(HOME_CARDS)
-                .map(|track| track_card("liked", track))
-                .collect(),
-        ));
-    }
-    if !playlists.is_empty() {
-        children.push(shelf(
-            tr(lang, "playlists", "плейлисты"),
-            None,
-            Some("tab:playlists"),
-            tr(lang, "show all", "показать все"),
-            playlists
-                .iter()
-                .take(HOME_CARDS)
-                .map(|playlist| playlist_card(lang, playlist))
-                .collect(),
-        ));
-    }
+    children.push(panel(
+        tr(lang, "tracks", "треки"),
+        None,
+        vec![track_block_rows(rows)],
+    ));
     vertical(children)
 }
 
@@ -2403,6 +2393,7 @@ fn search_panel(request: &Request, state: &Map<String, Value>) -> Value {
         "label": tr(lang, "search", "поиск"),
         "placeholder": tr(lang, "track, artist, album or playlist", "трек, исполнитель, альбом или плейлист"),
         "value": query,
+        "enterAction": "search",
     }));
 
     let types = [
@@ -2553,124 +2544,6 @@ fn results_panel(request: &Request, state: &Map<String, Value>) -> Value {
     }
 
     panel(tr(lang, "results", "результаты"), None, children)
-}
-
-fn liked_panel(request: &Request, state: &Map<String, Value>) -> Value {
-    let lang = request.locale();
-    let tracks = cache(state)
-        .get("likedTracks")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let total = number_of(state, "liked_total");
-
-    if tracks.is_empty() {
-        return vertical(vec![
-            json!({
-                "type": "text",
-                "size": "sm",
-                "tone": "muted",
-                "value": tr(lang, "no liked tracks in the account", "в аккаунте нет отмеченных треков"),
-            }),
-            button(
-                "tab:search",
-                "tab:search",
-                tr(lang, "find music", "найти музыку"),
-                "accent",
-            ),
-        ]);
-    }
-
-    let first = tracks
-        .first()
-        .and_then(|track| track.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let loaded = tracks.len();
-    let total = total.max(loaded as u64);
-    let mut children = vec![hero(
-        tr(lang, "library", "коллекция"),
-        tr(lang, "liked tracks", "мне нравится"),
-        &format!("{} {} / {}", tr(lang, "showing", "показано"), loaded, total),
-        "",
-        None,
-        None,
-        vec![
-            button(
-                "liked:play",
-                &format!("play:liked:{first}"),
-                tr(lang, "play all", "играть всё"),
-                "accent",
-            ),
-            button("back", "back", tr(lang, "back", "назад"), "default"),
-        ],
-    )];
-    children.push(track_block(
-        &tracks,
-        &|id| is_liked(state, id),
-        now_playing(request).as_deref(),
-        "liked",
-        "liked",
-    ));
-    if total as usize > loaded && state.get("liked_cursor").and_then(Value::as_str).is_some() {
-        children.push(json!({
-            "type": "text",
-            "size": "sm",
-            "tone": "muted",
-            "value": format!(
-                "{} {} / {}",
-                tr(lang, "showing", "показано"),
-                loaded,
-                total
-            ),
-        }));
-        children.push(horizontal(vec![button(
-            "liked:more",
-            "liked:more",
-            tr(lang, "show more", "показать ещё"),
-            "default",
-        )]));
-    }
-    vertical(children)
-}
-
-fn playlists_panel(request: &Request, state: &Map<String, Value>) -> Value {
-    let lang = request.locale();
-    let playlists = cache(state)
-        .get("playlists")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    if playlists.is_empty() {
-        return vertical(vec![json!({
-            "type": "text",
-            "size": "sm",
-            "tone": "muted",
-            "value": tr(lang, "the account has no playlists", "в аккаунте нет плейлистов"),
-        })]);
-    }
-
-    let cards: Vec<Value> = playlists
-        .iter()
-        .map(|playlist| playlist_card(lang, playlist))
-        .collect();
-    vertical(vec![
-        hero(
-            tr(lang, "library", "коллекция"),
-            tr(lang, "playlists", "плейлисты"),
-            &format!(
-                "{} {}",
-                playlists.len(),
-                tr(lang, "playlists", "плейлистов")
-            ),
-            "",
-            None,
-            None,
-            vec![button("back", "back", tr(lang, "back", "назад"), "default")],
-        ),
-        json!({ "type": "grid", "columns": 4, "children": cards }),
-    ])
 }
 
 fn detail_panel(request: &Request, state: &Map<String, Value>, kind: &str) -> Value {

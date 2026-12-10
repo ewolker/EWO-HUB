@@ -5,6 +5,10 @@ import { streamRefreshRequest } from "./track-key";
 import type {
   AppInfo,
   CatalogItem,
+  CollectionPlaylist,
+  CollectionLikesPage,
+  CollectionSnapshot,
+  CollectionTrack,
   CoreEvent,
   Diagnostics,
   LocalImportResult,
@@ -65,6 +69,7 @@ export const hub = {
     invoke<LocalQueryResult>("query_local_tracks", { query }),
   /** Opens the native picker and imports the selection. */
   importLocalTracks: () => invoke<LocalImportResult>("import_local_tracks"),
+  localTrack: (id: string) => invoke<LocalTrack>("get_local_track", { id }),
   localRoots: () => invoke<LocalRoot[]>("list_local_roots"),
   addLocalRoot: () => invoke<LocalRootsResult>("add_local_root"),
   removeLocalRoot: (id: string) => invoke<LocalRoot[]>("remove_local_root", { id }),
@@ -73,6 +78,31 @@ export const hub = {
   updateLocalMetadata: (id: string, metadata: LocalTrackMetadata) =>
     invoke<LocalTrack>("update_local_metadata", { id, metadata }),
   resetLocalMetadata: (id: string) => invoke<LocalTrack>("reset_local_metadata", { id }),
+  musicCollection: () => invoke<CollectionSnapshot>("get_music_collection"),
+  musicCollectionLikedPage: (cursor: string, limit = 100) =>
+    invoke<CollectionLikesPage>("get_music_collection_liked_page", { cursor, limit }),
+  setCollectionLike: (track: CollectionTrack, liked: boolean) =>
+    invoke<CollectionTrack>("set_collection_like", { track, liked }),
+  playCollectionTracks: (tracks: CollectionTrack[], index: number) =>
+    invoke<MediaState>("play_collection_tracks", { tracks, index }),
+  enqueueCollectionTracks: (tracks: CollectionTrack[]) =>
+    invoke<MediaState>("enqueue_collection_tracks", { tracks }),
+  createCollectionPlaylist: (name: string) =>
+    invoke<CollectionPlaylist[]>("create_collection_playlist", { name }),
+  renameCollectionPlaylist: (id: string, name: string) =>
+    invoke<CollectionPlaylist[]>("rename_collection_playlist", { id, name }),
+  deleteCollectionPlaylist: (id: string) =>
+    invoke<CollectionPlaylist[]>("delete_collection_playlist", { id }),
+  addCollectionPlaylistTrack: (playlistId: string, track: CollectionTrack) =>
+    invoke<CollectionPlaylist[]>("add_collection_playlist_track", { playlistId, track }),
+  removeCollectionPlaylistTrack: (playlistId: string, index: number) =>
+    invoke<CollectionPlaylist[]>("remove_collection_playlist_track", { playlistId, index }),
+  moveCollectionPlaylistTrack: (playlistId: string, from: number, to: number) =>
+    invoke<CollectionPlaylist[]>("move_collection_playlist_track", { playlistId, from, to }),
+  playCollectionPlaylist: (id: string) =>
+    invoke<MediaState>("play_collection_playlist", { id }),
+  enqueueCollectionPlaylist: (id: string) =>
+    invoke<MediaState>("enqueue_collection_playlist", { id }),
   localPlaylists: () => invoke<LocalPlaylist[]>("list_local_playlists"),
   createLocalPlaylist: (name: string) =>
     invoke<LocalPlaylist[]>("create_local_playlist", { name }),

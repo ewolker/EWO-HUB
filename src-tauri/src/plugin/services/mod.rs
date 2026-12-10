@@ -1,7 +1,9 @@
 //! Privileged services exposed to sandboxed modules through host calls.
 
+pub mod collection;
 pub(crate) mod cursor;
 mod genius;
+pub mod likes;
 pub mod local;
 pub mod local_music;
 pub mod local_playlists;

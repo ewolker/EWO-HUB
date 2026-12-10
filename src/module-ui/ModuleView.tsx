@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type ReactElement } from "react";
 
 import { Icon } from "../components/Icon";
+import { MusicCollection } from "../components/MusicCollection";
+import { TrackActions } from "../components/TrackRow";
 import { useI18n } from "../i18n";
 import type { StringKey } from "../i18n/strings";
 import type { Tone, UiNode, UiTimedLyrics } from "../lib/types";
@@ -260,7 +262,13 @@ function renderNode(node: UiNode, handlers: Handlers): ReactElement {
     }
 
     case "input":
-      return <InputField node={node} onInput={handlers.onInput} />;
+      return (
+        <InputField
+          node={node}
+          onInput={handlers.onInput}
+          onAction={handlers.onAction}
+        />
+      );
 
     case "log":
       return (
@@ -440,6 +448,14 @@ function renderNode(node: UiNode, handlers: Handlers): ReactElement {
         </button>
       );
 
+    case "collection":
+      return (
+        <MusicCollection
+          initialSection={node.section}
+          onModuleAction={(action) => handlers.onAction(action)}
+        />
+      );
+
     case "track":
       return (
         <div className={`ui-track ${node.active ? "active" : ""}`}>
@@ -475,28 +491,44 @@ function renderNode(node: UiNode, handlers: Handlers): ReactElement {
                 {formatPlayedAt(node.playedAt)}
               </span>
             ) : null}
-            <span className="ui-track-duration">{node.duration}</span>
           </button>
-          {(node.waveAction ?? "") !== "" ? (
-            <button
-              type="button"
-              className="ui-track-wave"
-              onClick={() => handlers.onAction(node.waveAction ?? "")}
-              title={handlers.t("module.waveFromTrack")}
-            >
-              ~
-            </button>
-          ) : null}
-          {(node.likeAction ?? "") !== "" ? (
-            <button
-              type="button"
-              className={`ui-track-like ${node.liked ? "active" : ""}`}
-              onClick={() => handlers.onAction(node.likeAction ?? "")}
-              title={node.liked ? handlers.t("module.unlike") : handlers.t("module.like")}
-            >
-              {node.liked ? "*" : "+"}
-            </button>
-          ) : null}
+          <TrackActions
+            duration={node.duration ?? "--:--"}
+            onPlay={() => handlers.onAction(node.playAction ?? "")}
+            playDisabled={node.unavailable}
+            liked={node.liked}
+            onLike={
+              (node.likeAction ?? "") === ""
+                ? undefined
+                : () => handlers.onAction(node.likeAction ?? "")
+            }
+            menuTitle={handlers.t("collection.actions")}
+            menu={
+              (node.playAction ?? "") !== "" || (node.waveAction ?? "") !== "" ? (
+                <>
+                  {(node.playAction ?? "") !== "" ? (
+                    <button
+                      type="button"
+                      className="track-menu-item"
+                      onClick={() => handlers.onAction(node.playAction ?? "")}
+                      disabled={node.unavailable}
+                    >
+                      {handlers.t("collection.play")}
+                    </button>
+                  ) : null}
+                  {(node.waveAction ?? "") !== "" ? (
+                    <button
+                      type="button"
+                      className="track-menu-item"
+                      onClick={() => handlers.onAction(node.waveAction ?? "")}
+                    >
+                      {handlers.t("collection.waveTrack")}
+                    </button>
+                  ) : null}
+                </>
+              ) : undefined
+            }
+          />
         </div>
       );
 
@@ -511,9 +543,11 @@ function renderNode(node: UiNode, handlers: Handlers): ReactElement {
 function InputField({
   node,
   onInput,
+  onAction,
 }: {
   node: Extract<UiNode, { type: "input" }>;
   onInput: (nodeId: string, value: string) => void;
+  onAction: (action: string, nodeId?: string) => void;
 }) {
   const [value, setValue] = useState(node.value ?? "");
   const latest = useRef(value);
@@ -554,7 +588,10 @@ function InputField({
         }}
         onBlur={flush}
         onKeyDown={(event) => {
-          if (event.key === "Enter") flush();
+          if (event.key !== "Enter" || !node.enterAction) return;
+          event.preventDefault();
+          flush();
+          onAction(node.enterAction, node.id);
         }}
       />
     </label>

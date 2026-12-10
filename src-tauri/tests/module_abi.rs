@@ -107,6 +107,19 @@ fn has_action(node: &Value, action: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Finds a host-rendered collection block with the requested section.
+fn has_collection(node: &Value, section: &str) -> bool {
+    if node.get("type").and_then(Value::as_str) == Some("collection")
+        && node.get("section").and_then(Value::as_str) == Some(section)
+    {
+        return true;
+    }
+    node.get("children")
+        .and_then(Value::as_array)
+        .map(|children| children.iter().any(|child| has_collection(child, section)))
+        .unwrap_or(false)
+}
+
 /// Finds a tab by the action it dispatches.
 fn has_tab(node: &Value, action: &str) -> bool {
     if node.get("type").and_then(|t| t.as_str()) == Some("tabs") {
@@ -301,7 +314,7 @@ fn music_module_offers_the_account_flow() {
 }
 
 #[test]
-fn music_liked_view_pages_and_keeps_the_history_tab() {
+fn music_liked_view_opens_the_host_collection() {
     let Some(binary) = music_binary() else {
         eprintln!("music module is not built, skipping the test");
         return;
@@ -369,7 +382,61 @@ fn music_liked_view_pages_and_keeps_the_history_tab() {
         "the history tab is part of the header"
     );
     assert!(
-        has_action(ui, "liked:more"),
-        "a collection larger than the first page offers a next page"
+        has_collection(ui, "liked"),
+        "the liked tab asks the host collection for its liked section"
+    );
+    assert!(
+        !has_action(ui, "liked:more"),
+        "paging belongs to the host collection, not to the module"
+    );
+}
+
+#[test]
+fn music_collection_opens_without_an_account() {
+    let Some(binary) = music_binary() else {
+        eprintln!("music module is not built, skipping the test");
+        return;
+    };
+
+    let dir = scratch_dir("music-offline-collection-test");
+    std::fs::create_dir_all(dir.join("state")).expect("state dir");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or_default();
+    let state = serde_json::json!({
+        "connected": false,
+        "status_checked_at": now,
+        "view": "library",
+    });
+    std::fs::write(
+        dir.join("state").join("yandex.music.json"),
+        state.to_string(),
+    )
+    .expect("seed state");
+
+    let host = host(dir);
+    let mut grants = PermissionSet::new();
+    grants.insert(permissions::STATE_READ);
+    grants.insert(permissions::STATE_WRITE);
+    grants.insert(permissions::MUSIC_YANDEX);
+    grants.insert(permissions::AUDIO_PLAY);
+
+    let response = host
+        .call(
+            "yandex.music",
+            &binary,
+            &grants,
+            &CallRequest::new("describe"),
+        )
+        .expect("the module answers");
+    let ui = response.get("ui").expect("the response carries a view");
+    assert!(
+        has_collection(ui, "all"),
+        "downloads stay reachable without a Yandex account"
+    );
+    assert!(
+        has_action(ui, "auth:start"),
+        "the offline collection header still offers to connect an account"
     );
 }

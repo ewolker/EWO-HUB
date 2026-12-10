@@ -2,7 +2,7 @@ import { Fragment, useCallback, useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 
 import { NumberField, Select, Slider, Toggle } from "../components/controls";
-import { ColorPicker, PRESET_HEX } from "../components/ColorPicker";
+import { ColorPicker, PRESET_HEX, type ColorPreset } from "../components/ColorPicker";
 import { LocaleSwitch } from "../components/LocaleSwitch";
 import { Panel } from "../components/Panel";
 import { useI18n } from "../i18n";
@@ -24,6 +24,13 @@ const BUILTIN_THEMES: Array<{ id: string; label: StringKey; note: StringKey }> =
   { id: "terminal", label: "settings.themeTerminal", note: "settings.themeTerminalNote" },
   { id: "win11", label: "settings.themeWin11", note: "settings.themeWin11Note" },
   { id: "glass", label: "settings.themeGlass", note: "settings.themeGlassNote" },
+];
+const TEXT_PRESETS: ColorPreset[] = [
+  { name: "white", hex: "#f1f5f9", label: "settings.textColorWhite" },
+  { name: "warm", hex: "#ffe8c7", label: "settings.textColorWarm" },
+  { name: "blue", hex: "#d9eaff", label: "settings.textColorBlue" },
+  { name: "mint", hex: "#d8ffe9", label: "settings.textColorMint" },
+  { name: "rose", hex: "#f6d8ff", label: "settings.textColorRose" },
 ];
 
 export function SettingsPage() {
@@ -140,6 +147,10 @@ export function SettingsPage() {
   const basePreset =
     basePresets.find((preset) => preset.hex.toLowerCase() === baseHex.toLowerCase())?.name ??
     "custom";
+  const textPreset = TEXT_PRESETS.find(
+    (preset) => preset.hex.toLowerCase() === draft.textColor?.toLowerCase(),
+  )?.name ?? (draft.textColor ? "custom" : "");
+  const textHex = draft.textColor ?? TEXT_PRESETS[0].hex;
 
   const baseLabel = (base: string) =>
     t(BUILTIN_THEMES.find((item) => item.id === base)?.label ?? "settings.themeTerminal");
@@ -221,6 +232,32 @@ export function SettingsPage() {
               >
                 {t("settings.resetBaseColor")}
               </button>
+            </div>
+          </div>
+
+          <div className="srow srow-top">
+            <span className="srow-label faint mono-sm">{t("settings.textColor")}</span>
+            <div className="srow-ctl">
+              <button
+                type="button"
+                className={"btn btn-sm" + (draft.textColor ? "" : " btn-accent")}
+                aria-pressed={!draft.textColor}
+                onClick={() => update({ textColor: undefined })}
+              >
+                {t("settings.textColorAuto")}
+              </button>
+              <ColorPicker
+                accent={textPreset}
+                hex={textHex}
+                presets={TEXT_PRESETS}
+                label="settings.textColor"
+                customLabel="settings.customTextColor"
+                onAccent={(name) => {
+                  const preset = TEXT_PRESETS.find((item) => item.name === name);
+                  if (preset) update({ textColor: preset.hex });
+                }}
+                onHex={(hex) => update({ textColor: hex })}
+              />
             </div>
           </div>
 
@@ -331,7 +368,12 @@ export function SettingsPage() {
               className={"wallpaper-shot" + (wallpaperPreview ? "" : " empty")}
               style={wallpaperPreview ? { backgroundImage: `url(${wallpaperPreview})` } : undefined}
             >
-              {wallpaperPreview ? null : (
+              {wallpaperPreview ? (
+                <div className="wallpaper-text-sample">
+                  <span>{t("settings.textColorSample")}</span>
+                  <span className="wallpaper-text-sample-dim">{t("settings.textColorSampleDim")}</span>
+                </div>
+              ) : (
                 <span className="wallpaper-shot-empty">{t("settings.wallpaperEmpty")}</span>
               )}
             </div>

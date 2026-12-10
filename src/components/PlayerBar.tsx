@@ -9,6 +9,7 @@ import {
 } from "react";
 
 import { Icon } from "./Icon";
+import { SourceMark } from "./TrackRow";
 import { useI18n } from "../i18n";
 import {
   beginStreamLoad,
@@ -66,6 +67,7 @@ export function PlayerBar() {
   const { t } = useI18n();
   const {
     media,
+    modules,
     playbackPosition,
     playbackDuration,
     lyricLine,
@@ -88,7 +90,9 @@ export function PlayerBar() {
   const volumeValue = useRef(volume);
 
   const track = media?.track ?? null;
-  const canLike = (track?.source ?? "yandex") === "yandex";
+  // Yandex likes are account state, local likes are stored by the shell; the
+  // player can toggle either through the same control.
+  const canLike = track !== null;
   const trackIdentity = track ? encodeTrackKey(trackKeyOf(track)) : null;
   const playing = media?.playing ?? false;
   const url = media?.url ?? null;
@@ -401,9 +405,17 @@ export function PlayerBar() {
 
   const toggleMute = () => changeVolume(volume > 0 ? 0 : previousVolume || 0.8);
 
+  /**
+   * Album and artist pages belong to the music module, not to the service
+   * that happened to start playback (`ewo.collection` owns its own queue).
+   */
+  const musicModule = modules.find(
+    (module) => module.id === "yandex.music" && module.enabled,
+  )?.id;
+
   const openInModule = (action: string) => {
-    if (!media?.owner) return;
-    navigate({ name: "module", id: media.owner, action, token: Date.now() });
+    if (!musicModule) return;
+    navigate({ name: "module", id: musicModule, action, token: Date.now() });
   };
 
   const describeRecovery = (status: RecoveryStatus): string => {
@@ -577,32 +589,46 @@ export function PlayerBar() {
         {track ? (
           <>
             {track.coverUrl ? (
-              <img
-                className="player-cover player-link"
-                src={track.coverUrl}
-                alt=""
-                draggable={false}
-                onClick={() => track.albumId && openInModule(`open:album:${track.albumId}`)}
-              />
+              track.albumId ? (
+                <button
+                  type="button"
+                  className="player-cover player-link player-cover-button"
+                  onClick={() => openInModule(`open:album:${track.albumId}`)}
+                  title={t("player.openAlbum")}
+                  aria-label={t("player.openAlbum")}
+                >
+                  <img src={track.coverUrl} alt="" draggable={false} />
+                </button>
+              ) : (
+                <img
+                  className="player-cover"
+                  src={track.coverUrl}
+                  alt=""
+                  draggable={false}
+                />
+              )
             ) : (
               <div className="player-cover player-cover-empty">[~]</div>
             )}
 
             <div className="player-meta">
-              {track.albumId ? (
-                <button
-                  type="button"
-                  className="player-title player-link"
-                  onClick={() => openInModule(`open:album:${track.albumId}`)}
-                  title={t("player.openAlbum")}
-                >
-                  {track.title}
-                </button>
-              ) : (
-                <div className="player-title" title={track.title}>
-                  {track.title}
-                </div>
-              )}
+              <div className="player-title-line">
+                {track.albumId ? (
+                  <button
+                    type="button"
+                    className="player-title player-link"
+                    onClick={() => openInModule(`open:album:${track.albumId}`)}
+                    title={t("player.openAlbum")}
+                  >
+                    {track.title}
+                  </button>
+                ) : (
+                  <div className="player-title" title={track.title}>
+                    {track.title}
+                  </div>
+                )}
+                <SourceMark source={track.source ?? "yandex"} />
+              </div>
               {media?.error ? (
                 <div className="player-sub player-error" title={media.error}>
                   {track.source === "local" ? t("local.playbackError") : media.error}

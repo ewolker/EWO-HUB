@@ -14,6 +14,8 @@ use crate::core::state::AppPhase;
 use crate::plugin::api::CORE_API_VERSION;
 use crate::plugin::host::MetricsSnapshot;
 use crate::plugin::manager::PluginManager;
+use crate::plugin::services::collection::CollectionService;
+use crate::plugin::services::likes::LikeStore;
 use crate::plugin::services::local::LocalLibrary;
 use crate::plugin::services::local_music::{LocalMusicService, LocalStreams};
 use crate::plugin::services::local_playlists::LocalPlaylists;
@@ -32,6 +34,8 @@ pub struct AppContext {
     pub media: Arc<MediaService>,
     /// Local file source of the shell. Modules never receive this service.
     pub local_music: Arc<LocalMusicService>,
+    /// Unified collection of local and Yandex tracks.
+    pub collection: Arc<CollectionService>,
     pub phase: RwLock<AppPhase>,
     pub startup_ms: AtomicU64,
     pub started: Instant,
@@ -89,9 +93,13 @@ impl AppContext {
             data_dir.join("secrets").join("yandex-music.bin"),
             config.clone(),
         )?);
-        let media = Arc::new(MediaService::new(
+        // Likes of the local library and future providers live in the shell,
+        // never in the Yandex account and never inside a module sandbox.
+        let likes = Arc::new(LikeStore::open(music_dir.clone())?);
+        let media = Arc::new(MediaService::with_likes(
             events.clone(),
             music.clone(),
+            likes.clone(),
             data_dir.join("media-history.json"),
         ));
 
@@ -107,8 +115,15 @@ impl AppContext {
             local_streams,
             media.clone(),
             local_roots,
-            local_playlists,
+            local_playlists.clone(),
             app.clone(),
+        ));
+        let collection = Arc::new(CollectionService::new(
+            local_music.clone(),
+            local_playlists,
+            likes,
+            music.clone(),
+            media.clone(),
         ));
 
         let plugins = Arc::new(PluginManager::new(
@@ -160,6 +175,7 @@ impl AppContext {
             music,
             media,
             local_music,
+            collection,
             phase: RwLock::new(AppPhase::Ready),
             startup_ms: AtomicU64::new(startup_ms as u64),
             started,

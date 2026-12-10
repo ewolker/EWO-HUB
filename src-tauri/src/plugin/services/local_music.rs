@@ -202,6 +202,19 @@ impl LocalMusicService {
         self.list_without_refresh()
     }
 
+    /// One live row of the local library, without refreshing every file.
+    pub fn track_view(&self, id: &str) -> Option<LocalTrackView> {
+        self.streams.library.get(id).map(|track| self.view(&track))
+    }
+
+    /// Converts a live local record into the shared player contract.
+    pub fn media_track_by_id(&self, id: &str) -> Option<MediaTrack> {
+        self.streams
+            .library
+            .get(id)
+            .map(|track| self.media_track(&track))
+    }
+
     fn list_without_refresh(&self) -> Vec<LocalTrackView> {
         self.streams
             .library
@@ -695,6 +708,10 @@ fn snapshot(track: &LocalTrack) -> PlaylistSnapshot {
         artist: metadata.artist,
         album: metadata.album,
         duration_ms: track.duration_ms,
+        cover_url: None,
+        album_id: None,
+        artist_ids: Vec::new(),
+        available: track.available,
     }
 }
 

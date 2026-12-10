@@ -201,6 +201,8 @@ pub struct MusicTrack {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     pub artists: Vec<String>,
+    /// Genre labels when the provider includes them in track or album data.
+    pub genres: Vec<String>,
     /// Identifiers of the artists, used to open an artist page from the player.
     pub artist_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3510,12 +3512,19 @@ fn track_from_value(value: &Value) -> Option<MusicTrack> {
         .and_then(|albums| albums.first())
         .or_else(|| value.get("album"));
     let cover = cover_url(value).or_else(|| album.and_then(cover_url));
+    let mut genres = genre_names(value);
+    if let Some(album) = album {
+        genres.extend(genre_names(album));
+    }
+    let mut seen_genres = HashSet::new();
+    genres.retain(|genre| seen_genres.insert(genre.to_lowercase()));
     Some(MusicTrack {
         id,
         source: crate::plugin::services::media::default_source(),
         title: string_value(value, "title").unwrap_or_else(|| "Untitled".to_string()),
         version: string_value(value, "version"),
         artists: artist_names(value),
+        genres,
         artist_ids: artist_ids(value),
         album_id: album.and_then(|album| id_value(album, "id")),
         album_title: album.and_then(|album| string_value(album, "title")),
@@ -3530,6 +3539,31 @@ fn track_from_value(value: &Value) -> Option<MusicTrack> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
     })
+}
+
+fn genre_names(value: &Value) -> Vec<String> {
+    ["genre", "genres"]
+        .into_iter()
+        .filter_map(|key| value.get(key))
+        .flat_map(|value| {
+            if let Some(genre) = value.as_str() {
+                return vec![genre.to_string()];
+            }
+            value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| {
+                    item.as_str()
+                        .or_else(|| item.get("name").and_then(Value::as_str))
+                        .or_else(|| item.get("id").and_then(Value::as_str))
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .map(|genre| genre.trim().to_string())
+        .filter(|genre| !genre.is_empty())
+        .collect()
 }
 
 fn tracks_from_array(values: &[Value]) -> Vec<MusicTrack> {

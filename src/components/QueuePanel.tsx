@@ -3,6 +3,7 @@ import { useRef, useState, type DragEvent } from "react";
 import { useI18n } from "../i18n";
 import type { MediaTrack } from "../lib/types";
 import { useHub } from "../state/app-state";
+import { SourceMark } from "./TrackRow";
 
 export function QueuePanel() {
   const { t } = useI18n();
@@ -69,6 +70,7 @@ export function QueuePanel() {
         <span className="dock-track-title">{track.title}</span>
         <span className="dock-track-sub">{track.artists.join(", ")}</span>
       </button>
+      <SourceMark source={track.source ?? "yandex"} />
       {media?.preview && index === currentIndex ? (
         <span className="dock-track-flag" title={t("dock.previewLimit")}>
           30s

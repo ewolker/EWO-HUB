@@ -122,13 +122,20 @@ function Shell() {
   }, [settings?.theme]);
 
   // The base colour is a separate layer on top of the theme: it recolours the
-  // surfaces and the text but never the accent. A theme switch clears it in the
-  // core, so the next theme starts from its own standard tone.
+  // surfaces and the text but never the accent. A theme switch clears the base
+  // tone; the independent text override remains active until the user resets it.
   useEffect(() => {
     const theme = settings?.theme ?? "terminal";
     const profileTheme = theme.startsWith("custom:") ? customBase : theme;
-    applyBaseColor(document.documentElement, settings?.baseColor, profileTheme);
-  }, [settings?.baseColor, settings?.theme, customBase]);
+    const root = document.documentElement;
+    applyBaseColor(root, settings?.baseColor, profileTheme);
+    const textColor = settings?.textColor;
+    if (textColor && /^#[0-9a-f]{6}$/i.test(textColor)) {
+      root.style.setProperty("--text", textColor);
+      root.style.setProperty("--text-dim", `color-mix(in srgb, ${textColor} 78%, var(--bg-root))`);
+      root.style.setProperty("--text-faint", `color-mix(in srgb, ${textColor} 58%, var(--bg-root))`);
+    }
+  }, [settings?.baseColor, settings?.textColor, settings?.theme, customBase]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -156,6 +163,9 @@ function Shell() {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      // A modal dialog owns the keyboard: Escape closes it and its own field
+      // navigation must not trigger playback or leave the current page.
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       if (event.key === "Escape") {
         if (overlay === "palette") {
           event.preventDefault();
