@@ -15,6 +15,7 @@ use crate::plugin::api::CORE_API_VERSION;
 use crate::plugin::host::MetricsSnapshot;
 use crate::plugin::manager::PluginManager;
 use crate::plugin::services::collection::CollectionService;
+use crate::plugin::services::liked_order::LikedOrder;
 use crate::plugin::services::likes::LikeStore;
 use crate::plugin::services::local::LocalLibrary;
 use crate::plugin::services::local_music::{LocalMusicService, LocalStreams};
@@ -96,6 +97,9 @@ impl AppContext {
         // Likes of the local library and future providers live in the shell,
         // never in the Yandex account and never inside a module sandbox.
         let likes = Arc::new(LikeStore::open(music_dir.clone())?);
+        // The account does not tell when a track was liked. The shell keeps
+        // that moment to show the likes of every source in one order.
+        let like_order = Arc::new(LikedOrder::open(music_dir.clone())?);
         let media = Arc::new(MediaService::with_likes(
             events.clone(),
             music.clone(),
@@ -122,6 +126,7 @@ impl AppContext {
             local_music.clone(),
             local_playlists,
             likes,
+            like_order,
             music.clone(),
             media.clone(),
         ));

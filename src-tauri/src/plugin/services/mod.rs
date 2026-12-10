@@ -3,6 +3,7 @@
 pub mod collection;
 pub(crate) mod cursor;
 mod genius;
+pub mod liked_order;
 pub mod likes;
 pub mod local;
 pub mod local_music;

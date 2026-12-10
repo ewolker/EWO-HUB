@@ -365,7 +365,7 @@ Better Lyrics (TTML с пословными метками, QQ QRC, Kugou LRC), 
 | `shelf` | `title`, `subtitle`, `action`, `actionLabel`, `children` | Горизонтальная полка карточек. |
 | `card` | `cover`, `title`, `subtitle`, `badge`, `action` | Карточка обложки; нажатие приходит событием `action`. |
 | `track` | `index`, `cover`, `title`, `subtitle`, `duration`, `active`, `liked`, `preview`, `unavailable`, `playAction`, `likeAction` | Строка трека с воспроизведением и лайком. |
-| `collection` | `section` (`all`/`liked`/`playlists`/`local`) | Коллекция оболочки: локальная библиотека, лайки аккаунта, плейлисты EWO HUB и локальное управление в одном блоке. Модуль не получает пути, токены и содержимое коллекции. |
+| `collection` | `section` (`all`/`liked`/`playlists`/`local`) | Коллекция оболочки: локальная библиотека, лайки аккаунта, плейлисты EWO HUB и локальное управление в одном блоке. Раздел `liked` собирает все источники в один список и отсортирован по времени отметки, сверху новые. Модуль не получает пути, токены и содержимое коллекции. |
 | `timedLyrics` | `lines: [{text, startMs, endMs?, words?}]`, `source?`, `sync`, `trackId?` | Необязательный узел: синхронизированный текст для дока оболочки. Старые оболочки игнорируют неизвестный тип. |
 | `divider`, `spacer` | — | Разделители. |
 

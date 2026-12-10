@@ -36,7 +36,7 @@ where
 #[tauri::command]
 pub async fn get_music_collection(context: State<'_, AppContext>) -> AppResult<CollectionSnapshot> {
     let service = context.inner().collection.clone();
-    blocking(move || Ok(service.snapshot())).await
+    blocking(move || service.snapshot().map_err(command_error)).await
 }
 
 /// Loads a cursor page of Yandex likes for the unified collection.

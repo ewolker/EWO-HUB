@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::likes::{LikeRecord, LikeSnapshot, LikeStore};
+use super::liked_order::{now_ms, LikedOrder};
 use super::local_music::{LocalMusicService, LocalTrackView};
 use super::local_playlists::{LocalPlaylist, LocalPlaylists, PlaylistItem, PlaylistSnapshot};
 use super::media::{MediaService, MediaState, MediaTrack};
@@ -209,6 +210,8 @@ pub struct CollectionService {
     local: Arc<LocalMusicService>,
     playlists: Arc<LocalPlaylists>,
     likes: Arc<LikeStore>,
+    /// The moment of every like of an account, so all sources share one order.
+    order: Arc<LikedOrder>,
     music: Arc<MusicService>,
     media: Arc<MediaService>,
 }
@@ -218,6 +221,7 @@ impl CollectionService {
         local: Arc<LocalMusicService>,
         playlists: Arc<LocalPlaylists>,
         likes: Arc<LikeStore>,
+        order: Arc<LikedOrder>,
         music: Arc<MusicService>,
         media: Arc<MediaService>,
     ) -> Self {
@@ -225,13 +229,14 @@ impl CollectionService {
             local,
             playlists,
             likes,
+            order,
             music,
             media,
         }
     }
 
     /// Reads the whole collection once, on an explicit request.
-    pub fn snapshot(&self) -> CollectionSnapshot {
+    pub fn snapshot(&self) -> Result<CollectionSnapshot, ServiceError> {
         let local_views = self.local.list();
         let local_tracks: Vec<CollectionTrack> = local_views
             .iter()
@@ -244,16 +249,15 @@ impl CollectionService {
             // clearing every like flag in the player.
             if let Some(ids) = &yandex_ids {
                 self.media.remember_account_likes(ids.clone());
+                // The account knows which tracks it likes. The order of a
+                // like it does not have anymore is worthless.
+                if ids.len() as u64 == yandex.liked_total {
+                    self.forget_absent_likes(ids)?;
+                }
             }
         }
 
-        // EWO HUB likes are ordered by liked_at, newest first. Show them
-        // ahead of the provider list so a recent local like is immediately visible.
         let records = self.likes.list();
-        let mut liked: Vec<CollectionTrack> = records
-            .iter()
-            .map(|record| self.liked_record_track(record, &local_views))
-            .collect();
         let mut liked_keys: Vec<CollectionKey> = records
             .iter()
             .map(|record| CollectionKey {
@@ -267,7 +271,15 @@ impl CollectionService {
                 track_id: id.clone(),
             }
         }));
-        liked.extend(yandex_tracks.iter().cloned());
+        // One list for every source: the newest like comes first.
+        let liked = merge_likes(
+            &self.order,
+            records
+                .iter()
+                .map(|record| (self.liked_record_track(record, &local_views), record.liked_at))
+                .collect(),
+            &yandex_tracks,
+        )?;
 
         let mut tracks: Vec<CollectionTrack> = local_tracks.clone();
         for track in &yandex_tracks {
@@ -306,7 +318,7 @@ impl CollectionService {
             .collect();
         let playlists = self.playlist_views_from(&local_map, &key_set);
 
-        CollectionSnapshot {
+        Ok(CollectionSnapshot {
             tracks,
             liked,
             local: local_tracks,
@@ -314,7 +326,7 @@ impl CollectionService {
             liked_keys,
             local_total,
             yandex,
-        }
+        })
     }
 
     /// Loads the next page of Yandex likes using the snapshot cursor.
@@ -341,13 +353,47 @@ impl CollectionService {
             })
             .unwrap_or_default();
         Ok(CollectionLikesPage {
-            items,
+            items: self.order_page(items)?,
             next_cursor: page
                 .get("nextCursor")
                 .and_then(Value::as_str)
                 .map(str::to_string),
             total: page.get("total").and_then(Value::as_u64).unwrap_or(0),
         })
+    }
+
+    /// Remembers the moment of the rows of a page.
+    ///
+    /// A page continues the list of the account, so its rows are older than
+    /// the rows the shell already knows. Unknown rows get a moment below the
+    /// oldest known like and keep the order of the page.
+    fn order_page(&self, items: Vec<CollectionTrack>) -> Result<Vec<CollectionTrack>, ServiceError> {
+        let mut base = self.order.oldest().unwrap_or_else(now_ms) - 1;
+        let mut ordered = Vec::with_capacity(items.len());
+        for track in items {
+            let key = track.key();
+            if self.order.get(&key).is_none() {
+                self.order.stamp(&key, base)?;
+                base -= 1;
+            }
+            ordered.push(track);
+        }
+        Ok(ordered)
+    }
+
+    /// Forgets the order of the likes the account does not have anymore.
+    fn forget_absent_likes(&self, liked_ids: &[String]) -> Result<(), ServiceError> {
+        let known: HashSet<&str> = liked_ids.iter().map(String::as_str).collect();
+        let absent: Vec<TrackKey> = self
+            .order
+            .keys()
+            .into_iter()
+            .filter(|key| key.source() == YANDEX_SOURCE && !known.contains(key.track_id()))
+            .collect();
+        for key in absent {
+            self.order.remove(&key)?;
+        }
+        Ok(())
     }
 
     /// Toggles one like. Yandex stays account state; every other source is
@@ -369,6 +415,13 @@ impl CollectionService {
                     "liked": liked,
                 }),
             )?;
+            // The account does not tell when the like happened. The shell
+            // remembers the moment to keep one order for every source.
+            if liked {
+                self.order.touch(&key)?;
+            } else {
+                self.order.remove(&key)?;
+            }
         } else {
             self.likes.set(
                 key.clone(),
@@ -889,6 +942,75 @@ impl CollectionService {
     }
 }
 
+/// Merges the likes of every source into one order: the newest like first.
+///
+/// The shell owns the moment of its own likes. An account does not tell when
+/// a track was liked, so the shell remembers the moment it learned about the
+/// like and keeps the order of the account for the rows it has never seen: a
+/// row above a known like is newer, a row below it is older.
+fn merge_likes(
+    order: &LikedOrder,
+    mut rows: Vec<(CollectionTrack, i64)>,
+    provider: &[CollectionTrack],
+) -> Result<Vec<CollectionTrack>, ServiceError> {
+    if provider.is_empty() {
+        return Ok(sorted_likes(rows));
+    }
+    if order.is_empty() {
+        // The first import of an account has no history. Its likes are older
+        // than everything the shell knows, so they go to the end of the list
+        // and keep the order of the account.
+        let base = rows
+            .iter()
+            .map(|(_, liked_at)| *liked_at)
+            .min()
+            .map(|liked_at| liked_at - 1)
+            .unwrap_or_else(now_ms);
+        for (index, track) in provider.iter().enumerate() {
+            let liked_at = base - index as i64;
+            order.stamp(&track.key(), liked_at)?;
+            rows.push((track.clone(), liked_at));
+        }
+        return Ok(sorted_likes(rows));
+    }
+    let now = now_ms();
+    let mut previous: Option<i64> = None;
+    let mut offset: i64 = 0;
+    for track in provider {
+        match order.get(&track.key()) {
+            Some(liked_at) => {
+                rows.push((track.clone(), liked_at));
+                previous = Some(liked_at);
+                offset = 0;
+            }
+            None => {
+                // A row above the newest known like is the newest like, a row
+                // below a known one is older than it.
+                let liked_at = match previous {
+                    None => now - offset,
+                    Some(above) => above - 1 - offset,
+                };
+                order.stamp(&track.key(), liked_at)?;
+                rows.push((track.clone(), liked_at));
+                offset += 1;
+            }
+        }
+    }
+    Ok(sorted_likes(rows))
+}
+
+/// Sorts the likes by the moment of the like, the newest one first.
+fn sorted_likes(rows: Vec<(CollectionTrack, i64)>) -> Vec<CollectionTrack> {
+    let mut rows = rows;
+    rows.sort_by(|left, right| {
+        right
+            .1
+            .cmp(&left.1)
+            .then_with(|| left.0.title.cmp(&right.0.title))
+    });
+    rows.into_iter().map(|(track, _)| track).collect()
+}
+
 fn yandex_track(value: &Value, liked: bool) -> Option<CollectionTrack> {
     let id = value
         .get("id")
@@ -1073,5 +1195,62 @@ mod tests {
             split_artists("One, Two ,  "),
             vec!["One".to_string(), "Two".to_string()]
         );
+    }
+
+    fn track_row(source: &str, id: &str, title: &str) -> CollectionTrack {
+        CollectionTrack {
+            source: source.to_string(),
+            id: id.to_string(),
+            title: title.to_string(),
+            artists: Vec::new(),
+            artist_ids: Vec::new(),
+            genres: Vec::new(),
+            album: None,
+            album_id: None,
+            duration_ms: None,
+            cover_url: None,
+            available: true,
+            liked: true,
+            version: None,
+        }
+    }
+
+    #[test]
+    fn the_likes_of_every_source_share_one_order() {
+        let order = LikedOrder::memory();
+        let local = track_row(LOCAL_SOURCE, "1", "Local");
+        let provider = track_row(YANDEX_SOURCE, "2", "Provider");
+        // The first import of an account has no history: its like is older
+        // than the like the shell knows.
+        let merged = merge_likes(&order, vec![(local, 1_000)], &[provider]).expect("merge");
+        assert_eq!(merged[0].id, "1");
+        assert_eq!(merged[1].id, "2");
+    }
+
+    #[test]
+    fn a_new_like_of_the_account_comes_above_the_older_likes() {
+        let order = LikedOrder::memory();
+        // The shell already knows one like of the account.
+        order
+            .stamp(&TrackKey::new(YANDEX_SOURCE, "old"), 500)
+            .expect("stamp");
+        let local = track_row(LOCAL_SOURCE, "1", "Local");
+        let provider = track_row(YANDEX_SOURCE, "2", "Provider");
+        let merged = merge_likes(&order, vec![(local, 1_000)], &[provider]).expect("merge");
+        assert_eq!(merged[0].id, "2");
+        assert_eq!(merged[1].id, "1");
+    }
+
+    #[test]
+    fn a_row_of_the_account_keeps_the_place_below_a_known_like() {
+        let order = LikedOrder::memory();
+        order
+            .stamp(&TrackKey::new(YANDEX_SOURCE, "known"), 2_000)
+            .expect("stamp");
+        let known = track_row(YANDEX_SOURCE, "known", "Known");
+        let older = track_row(YANDEX_SOURCE, "older", "Older");
+        let merged = merge_likes(&order, vec![], &[known, older]).expect("merge");
+        assert_eq!(merged[0].id, "known");
+        assert_eq!(merged[1].id, "older");
     }
 }
