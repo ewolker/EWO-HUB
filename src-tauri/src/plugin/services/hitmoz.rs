@@ -158,6 +158,11 @@ impl HitMozService {
             // origin. The request comes from the page of the catalogue, so
             // the request says so.
             .default_headers(referer_headers())
+            // The catalogue is a public site without an account. A local
+            // proxy that cannot reach it would only disable the source, and
+            // the browser plays the file directly anyway, so the request of
+            // the core goes straight to the site.
+            .no_proxy()
             .build()
             .map_err(|err| AppError::Config(format!("http client: {err}")))?;
         Ok(Self {
