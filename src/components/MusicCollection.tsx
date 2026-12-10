@@ -25,7 +25,7 @@ import {
   TrackRow,
 } from "./TrackRow";
 
-type Section = "all" | "liked" | "playlists" | "local" | "external";
+type Section = "all" | "liked" | "playlists" | "local";
 type Availability = "all" | "available" | "unavailable";
 
 /**
@@ -34,6 +34,10 @@ type Availability = "all" | "available" | "unavailable";
  */
 const PAGE = 300;
 const LIKED_PAGE = 100;
+/** Rows of the catalogue for one query. */
+const CATALOG_LIMIT = 30;
+/** Rows of one artist: the site answers with a mixed ranking of fifty rows. */
+const CATALOG_ARTIST_LIMIT = 50;
 
 interface EditorState {
   track: LocalTrack;
@@ -86,8 +90,6 @@ function normalizeSection(value?: string): Section {
     case "playlists":
     case "local":
       return value;
-    case "external":
-      return "external";
     case "downloads":
       return "local";
     default:
@@ -214,7 +216,7 @@ export function MusicCollection({
   onModuleAction?: (action: string) => void;
 }) {
   const { t, locale } = useI18n();
-  const { media, notify } = useHub();
+  const { media, notify, collectionSearch, clearCollectionSearch } = useHub();
   const [snapshot, setSnapshot] = useState<CollectionSnapshot | null>(null);
   const [section, setSection] = useState<Section>(normalizeSection(initialSection));
   const [search, setSearch] = useState("");
@@ -245,10 +247,10 @@ export function MusicCollection({
   const [detailsTrack, setDetailsTrack] = useState<CollectionTrack | null>(null);
   const [detailsLocal, setDetailsLocal] = useState<LocalTrack | null>(null);
 
-  const [externalQuery, setExternalQuery] = useState("");
-  const [externalMode, setExternalMode] = useState<"title" | "artist">("title");
-  const [externalTracks, setExternalTracks] = useState<CollectionTrack[]>([]);
-  const [externalSearched, setExternalSearched] = useState(false);
+  const [catalogMode, setCatalogMode] = useState<"title" | "artist">("title");
+  const [catalogQuery, setCatalogQuery] = useState("");
+  const [catalogTracks, setCatalogTracks] = useState<CollectionTrack[]>([]);
+  const [catalogSearched, setCatalogSearched] = useState(false);
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
   const [newPlaylistName, setNewPlaylistName] = useState("");
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -468,10 +470,6 @@ export function MusicCollection({
             (localAvailability === "all" ||
               (localAvailability === "available" ? track.available : !track.available)),
         );
-      case "external":
-        // The rows of the external catalogue are not part of the collection:
-        // they are the answer of one search and live in their own list.
-        return [];
       default:
         return snapshot.tracks.filter(
           (track) => matches(track, search) && matchesGenre(track, genreFilter),
@@ -517,21 +515,28 @@ export function MusicCollection({
     void loadLikedPage();
   };
 
+  // The catalogue rows join the rows of the collection in one list. The
+  // star next to the title names the source, so a recording of the external
+  // catalogue is never mistaken for a record of the account.
+  const mergedTracks = useMemo(() => {
+    if (section !== "all") return sectionTracks;
+    const known = new Set(sectionTracks.map(collectionKey));
+    return [
+      ...sectionTracks,
+      ...catalogTracks.filter((track) => !known.has(collectionKey(track))),
+    ];
+  }, [section, sectionTracks, catalogTracks]);
+
   const startPlay = useCallback(
     (track: CollectionTrack) => {
-      const list =
-        section === "playlists"
-          ? selectedItems
-          : section === "external"
-            ? externalTracks
-            : sectionTracks;
+      const list = section === "playlists" ? selectedItems : mergedTracks;
       const index = list.findIndex((item) => sameTrack(item, track));
       if (index < 0) return;
       void run(`play:${collectionKey(track)}`, async () => {
         await hub.playCollectionTracks(list, index);
       });
     },
-    [externalTracks, run, section, sectionTracks, selectedItems],
+    [mergedTracks, run, section, selectedItems],
   );
 
   const queueTrack = useCallback(
@@ -561,16 +566,41 @@ export function MusicCollection({
    * never sees its markup. The rows are candidates, the file behind a row is
    * confirmed as a whole recording when the track is played.
    */
-  const searchExternal = useCallback(() => {
-    const query = externalQuery.trim();
-    if (!query) return;
-    void run("hitmoz-search", async () => {
-      const tracks = await hub.searchHitmoz(query, externalMode);
-      if (!mounted.current) return;
-      setExternalTracks(tracks);
-      setExternalSearched(true);
-    });
-  }, [externalMode, externalQuery, run]);
+  const searchCatalog = useCallback(
+    (query: string, mode: "title" | "artist") => {
+      const trimmed = query.trim();
+      if (!trimmed) return;
+      void run("hitmoz-search", async () => {
+        const tracks = await hub.searchHitmoz(
+          trimmed,
+          mode,
+          mode === "artist" ? CATALOG_ARTIST_LIMIT : CATALOG_LIMIT,
+        );
+        if (!mounted.current) return;
+        setCatalogTracks(tracks);
+        setCatalogQuery(trimmed);
+        setCatalogMode(mode);
+        setCatalogSearched(true);
+      });
+    },
+    [run],
+  );
+
+  /**
+   * The player can ask for the recordings of an artist.
+   *
+   * The request belongs to the shell, so the collection takes it, opens the
+   * list of all tracks and answers with the catalogue of the core.
+   */
+  useEffect(() => {
+    if (!collectionSearch) return;
+    const request = collectionSearch;
+    clearCollectionSearch();
+    setSection("all");
+    setSearch(request.query);
+    setGenreFilter("");
+    searchCatalog(request.query, request.mode);
+  }, [collectionSearch, clearCollectionSearch, searchCatalog]);
 
   /** Opens the file of a row of the external catalogue. */
   const openExternalFile = useCallback(
@@ -976,7 +1006,7 @@ export function MusicCollection({
               onClick={() => openExternalFile(track)}
               disabled={busy !== null}
             >
-              {t("collection.external.download")}
+              {t("collection.catalog.download")}
             </button>
             <button
               type="button"
@@ -984,7 +1014,7 @@ export function MusicCollection({
               onClick={() => openExternalPage(track)}
               disabled={busy !== null}
             >
-              {t("collection.external.openPage")}
+              {t("collection.catalog.openPage")}
             </button>
           </>
         ) : undefined
@@ -1061,7 +1091,7 @@ export function MusicCollection({
             </div>
 
             <div className="ui-tabs collection-tabs" role="tablist">
-              {(["liked", "local", "external", "playlists", "all"] as const).map((item) => (
+              {(["liked", "local", "playlists", "all"] as const).map((item) => (
                 <button
                   type="button"
                   role="tab"
@@ -1098,7 +1128,7 @@ export function MusicCollection({
               </div>
             ) : null}
 
-            {section !== "external" && (section !== "local" || snapshot.local.length > 0) ? (
+            {section !== "local" || snapshot.local.length > 0 ? (
               <div className="collection-tools">
                 <input
                   className="input"
@@ -1106,6 +1136,11 @@ export function MusicCollection({
                   placeholder={t("collection.search")}
                   aria-label={t("collection.search")}
                   onChange={(event) => setSearch(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && section === "all") {
+                      searchCatalog(search, catalogMode);
+                    }
+                  }}
                 />
                 {section !== "playlists" || selectedPlaylist ? (
                   <select
@@ -1137,75 +1172,70 @@ export function MusicCollection({
                     <option value="unavailable">{t("local.filterUnavailable")}</option>
                   </select>
                 ) : null}
+                {section === "all" ? (
+                  <>
+                    <select
+                      className="select"
+                      value={catalogMode}
+                      aria-label={t("collection.catalog.mode")}
+                      onChange={(event) =>
+                        setCatalogMode(event.target.value as "title" | "artist")
+                      }
+                    >
+                      <option value="title">{t("collection.catalog.byTitle")}</option>
+                      <option value="artist">{t("collection.catalog.byArtist")}</option>
+                    </select>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-accent"
+                      onClick={() => searchCatalog(search, catalogMode)}
+                      disabled={busy !== null || !search.trim()}
+                      title={t("collection.catalog.note")}
+                    >
+                      {t("collection.catalog.find")}
+                    </button>
+                  </>
+                ) : null}
               </div>
             ) : null}
 
-            {section === "external" ? (
+            {section === "all" ? (
               <>
-                <p className="collection-note mono-sm faint">{t("collection.external.note")}</p>
-                <div className="collection-tools">
-                  <input
-                    className="input"
-                    value={externalQuery}
-                    placeholder={t("collection.external.search")}
-                    aria-label={t("collection.external.search")}
-                    onChange={(event) => setExternalQuery(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") searchExternal();
-                    }}
-                  />
-                  <select
-                    className="select"
-                    value={externalMode}
-                    aria-label={t("collection.external.mode")}
-                    onChange={(event) =>
-                      setExternalMode(event.target.value as "title" | "artist")
-                    }
-                  >
-                    <option value="title">{t("collection.external.byTitle")}</option>
-                    <option value="artist">{t("collection.external.byArtist")}</option>
-                  </select>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-accent"
-                    onClick={searchExternal}
-                    disabled={busy !== null || !externalQuery.trim()}
-                  >
-                    {t("collection.external.find")}
-                  </button>
-                </div>
                 {busy === "hitmoz-search" ? (
                   <div className="collection-page-status mono-sm faint">
-                    {t("collection.external.searching")}
+                    {t("collection.catalog.searching")}
                   </div>
                 ) : null}
-                {externalSearched && externalTracks.length === 0 && busy !== "hitmoz-search" ? (
-                  <div className="ui-empty">{t("collection.external.empty")}</div>
+                {catalogSearched && catalogTracks.length === 0 && busy !== "hitmoz-search" ? (
+                  <p className="collection-note mono-sm faint">
+                    {t("collection.catalog.empty", { query: catalogQuery })}
+                  </p>
                 ) : null}
-                {externalTracks.length > 0 ? (
-                  <div className="track-list">
-                    {externalTracks.map((track) => {
-                      const override = likeOverrides.current.get(collectionKey(track));
-                      return renderTrack(
-                        override === undefined ? track : { ...track, liked: override },
-                      );
+                {catalogTracks.length > 0 ? (
+                  <p className="collection-note mono-sm faint">
+                    {t("collection.catalog.found", {
+                      count: catalogTracks.length,
+                      query: catalogQuery,
                     })}
-                  </div>
+                  </p>
                 ) : null}
+                {sectionTracks.length === 0 && catalogTracks.length === 0 ? (
+                  <div className="ui-empty">{emptyMessage}</div>
+                ) : (
+                  <>
+                    <div className="track-list">
+                      {sectionTracks.slice(0, visibleCount).map((track) => renderTrack(track))}
+                      {catalogTracks.map((track) => {
+                        const override = likeOverrides.current.get(collectionKey(track));
+                        return renderTrack(
+                          override === undefined ? track : { ...track, liked: override },
+                        );
+                      })}
+                    </div>
+                    {moreRows(sectionTracks.length)}
+                  </>
+                )}
               </>
-            ) : null}
-
-            {section === "all" ? (
-              sectionTracks.length === 0 ? (
-                <div className="ui-empty">{emptyMessage}</div>
-              ) : (
-                <>
-                  <div className="track-list">
-                    {sectionTracks.slice(0, visibleCount).map((track) => renderTrack(track))}
-                  </div>
-                  {moreRows(sectionTracks.length)}
-                </>
-              )
             ) : null}
 
             {section === "liked" ? (

@@ -83,6 +83,7 @@ export function PlayerBar() {
     setPlayback,
     setDockOpen,
     setDockTab,
+    requestCollectionSearch,
   } = useHub();
   const [previousVolume, setPreviousVolume] = useState(volume || 0.8);
   const [hoverSeek, setHoverSeek] = useState<number | null>(null);
@@ -418,6 +419,19 @@ export function PlayerBar() {
     navigate({ name: "module", id: musicModule, action, token: Date.now() });
   };
 
+  /**
+   * Opens every recording of an artist in the collection.
+   *
+   * The Yandex catalogue knows its artists by id, so the module renders the
+   * artist page itself. The external catalogue has no ids: the shell asks the
+   * core for the recordings of that name and opens the collection with them.
+   */
+  const openArtistInCatalog = (artist: string) => {
+    if (!musicModule) return;
+    requestCollectionSearch(artist, "artist");
+    openInModule("tab:library");
+  };
+
   const describeRecovery = (status: RecoveryStatus): string => {
     switch (status.phase) {
       case "resolving":
@@ -659,16 +673,23 @@ export function PlayerBar() {
                   <span className="player-artists">
                     {(track.artists.length > 0 ? track.artists : [t("player.unknownArtist")]).map(
                       (artist, index) => {
-                        const hasId = Boolean(track.artistIds?.[index]);
+                        const artistId = track.artistIds?.[index];
+                        // The external catalogue has no artist ids, but its
+                        // recordings are still searchable by name.
+                        const openable = Boolean(artistId) || track.source === "hitmoz";
                         return (
                           <span key={`${artist}-${index}`}>
                             {index > 0 ? <span className="player-sep">, </span> : null}
-                            {hasId ? (
+                            {openable ? (
                               <button
                                 type="button"
                                 className="player-artist player-link"
-                                onClick={() => openInModule(`open:artist:${track.artistIds?.[index]}`)}
-                                title={t("player.openArtist")}
+                                onClick={() =>
+                                  artistId
+                                    ? openInModule(`open:artist:${artistId}`)
+                                    : openArtistInCatalog(artist)
+                                }
+                                title={artistId ? t("player.openArtist") : t("player.openArtistCatalog")}
                               >
                                 {artist}
                               </button>

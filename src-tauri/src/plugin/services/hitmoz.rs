@@ -396,7 +396,10 @@ fn valid_track_id(track_id: &str) -> Result<String, ServiceError> {
 ///
 /// The site returns a mixed ranking, so a search by an artist can start with
 /// rows of other artists. The order is stable: rows of one group keep the
-/// order of the site.
+/// order of the site. A search by artist keeps only the rows of that artist:
+/// the question is "which tracks does this artist have", and the rows of other
+/// artists are noise for it. Without a single matching row the ranking of the
+/// site is returned unchanged.
 fn rank(mut tracks: Vec<HitMozTrack>, query: &str, mode: SearchMode) -> Vec<HitMozTrack> {
     let needle = query.to_lowercase();
     let mut matched = Vec::with_capacity(tracks.len());
@@ -411,6 +414,9 @@ fn rank(mut tracks: Vec<HitMozTrack>, query: &str, mode: SearchMode) -> Vec<HitM
         } else {
             rest.push(track);
         }
+    }
+    if mode == SearchMode::Artist && !matched.is_empty() {
+        return matched;
     }
     matched.extend(rest);
     matched
@@ -792,6 +798,22 @@ mod tests {
         let tracks = parse_search(&page);
         let ranked = rank(tracks, "полья", SearchMode::Artist);
         assert_eq!(ranked[0].artist, "полья, собакой сдохъ");
+    }
+
+    #[test]
+    fn a_search_by_artist_keeps_only_the_rows_of_that_artist() {
+        let page = format!(
+            "<html>{ROW}<div class=\"track-item\"><a href=\"/song/1\">Другой</a>             <span class=\"track-item__artist\">совсем другой</span></div></html>"
+        );
+        let tracks = parse_search(&page);
+        let ranked = rank(tracks, "полья", SearchMode::Artist);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].artist, "полья, собакой сдохъ");
+
+        // Without a matching row the ranking of the site is kept.
+        let tracks = parse_search(&page);
+        let ranked = rank(tracks, "никого нет", SearchMode::Artist);
+        assert_eq!(ranked.len(), 2);
     }
 
     #[test]
