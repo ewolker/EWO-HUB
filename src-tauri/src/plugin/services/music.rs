@@ -1142,18 +1142,12 @@ impl MusicService {
     pub fn lyrics(&self, args: &Value) -> Result<Value, ServiceError> {
         let track_id = require_id(args, "trackId")?;
         let source = lyrics_source(args);
-        let title = args
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        let artist = args
-            .get("artist")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let query = lyrics_query(
+            args.get("title").and_then(Value::as_str).unwrap_or_default(),
+            args.get("artist").and_then(Value::as_str).unwrap_or_default(),
+        );
+        let title = query.title;
+        let artist = query.artist;
         let album = args
             .get("album")
             .and_then(Value::as_str)
@@ -1218,18 +1212,12 @@ impl MusicService {
     /// A plain text is never turned into fake karaoke.
     pub fn timed_lyrics(&self, args: &Value) -> Result<Value, ServiceError> {
         let track_id = require_id(args, "trackId")?;
-        let title = args
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        let artist = args
-            .get("artist")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let query = lyrics_query(
+            args.get("title").and_then(Value::as_str).unwrap_or_default(),
+            args.get("artist").and_then(Value::as_str).unwrap_or_default(),
+        );
+        let title = query.title;
+        let artist = query.artist;
         let album = args
             .get("album")
             .and_then(Value::as_str)
@@ -2612,6 +2600,91 @@ fn lyrics_source(args: &Value) -> &str {
         .unwrap_or(YANDEX_SOURCE)
 }
 
+/// The metadata a lyrics provider is asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LyricsQuery {
+    /// The name of the track without the markers of the site it came from.
+    title: String,
+    /// The artist to search with: the tag, or the name from the title line.
+    artist: String,
+}
+
+/// Separates the parts of a title line.
+///
+/// A file downloaded from a site often carries the whole line in the title
+/// tag: "Artist - Title (site)". The artist tag is then empty and the title
+/// carries a marker that no index knows, so the text of the track is not
+/// found. The tag is the truth about the artist; the line is only read when
+/// the tag says nothing.
+fn lyrics_query(title: &str, artist: &str) -> LyricsQuery {
+    let tagged = artist.trim();
+    let mut name = title.trim();
+    let mut artist = tagged.to_string();
+    if artist.is_empty() {
+        if let Some((left, right)) = name.split_once(" - ") {
+            let (left, right) = (left.trim(), right.trim());
+            if is_artist_name(left) && !right.is_empty() {
+                artist = left.to_string();
+                name = right;
+            }
+        }
+    } else if let Some(rest) = name
+        .strip_prefix(tagged)
+        .and_then(|rest| rest.strip_prefix(" - "))
+    {
+        // The tag and the line name the same artist: the line repeats it.
+        name = rest.trim();
+    }
+    LyricsQuery {
+        title: strip_site_marker(name),
+        artist,
+    }
+}
+
+/// A name that can be the artist of a title line: a few words, no brackets.
+fn is_artist_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 80
+        && !value.contains(['(', ')', '[', ']'])
+        && value.split_whitespace().count() <= 5
+}
+
+/// Drops the marker of the site a file came from.
+///
+/// "ало я в мясо (hitmos.fm)" is searched as "ало я в мясо". A version
+/// marker stays: the text of another version would be the wrong text.
+fn strip_site_marker(title: &str) -> String {
+    let trimmed = title.trim();
+    let Some(open) = trimmed.rfind(['(', '[']) else {
+        return trimmed.to_string();
+    };
+    let last = trimmed.chars().next_back().unwrap_or_default();
+    if last != ')' && last != ']' {
+        return trimmed.to_string();
+    }
+    let marker = trimmed[open + 1..trimmed.len() - 1].trim();
+    if marker.is_empty() || !lyrics_version_words(marker).is_empty() {
+        return trimmed.to_string();
+    }
+    if is_site_marker(marker) {
+        return trimmed[..open].trim_end().to_string();
+    }
+    trimmed.to_string()
+}
+
+/// True when a bracket group names the source of the file and not the
+/// recording itself.
+fn is_site_marker(marker: &str) -> bool {
+    let lowered = marker.to_lowercase();
+    if SITE_MARKERS.contains(&lowered.as_str()) {
+        return true;
+    }
+    match lowered.rsplit('.').next() {
+        Some(suffix) => SITE_SUFFIXES.contains(&suffix),
+        None => false,
+    }
+}
+
 /// Builds the public Genius search URL.
 fn genius_search_url(query: &str) -> Result<String, ServiceError> {
     let mut url = reqwest::Url::parse("https://genius.com/api/search/multi")
@@ -2754,6 +2827,34 @@ const LYRICS_VERSION_WORDS: &[&str] = &[
     "rework",
     "bootleg",
     "mashup",
+];
+
+/// Markers that name the place a file came from. They say nothing about
+/// the recording, so they are dropped before a text is searched.
+const SITE_MARKERS: &[&str] = &[
+    "youtube",
+    "yt",
+    "official video",
+    "official audio",
+    "audio",
+    "video",
+    "lyrics",
+    "lyric video",
+    "hd",
+    "full hd",
+    "4k",
+    "mp3",
+    "320kbps",
+    "webrip",
+    "visualizer",
+    "hq",
+];
+
+/// Endings of the domains a file can come from. A bracket group that ends
+/// with one of them names the site and not the recording.
+const SITE_SUFFIXES: &[&str] = &[
+    "fm", "com", "net", "org", "ru", "io", "cc", "tv", "me", "info", "site", "club", "pro",
+    "online", "biz", "co",
 ];
 
 fn normalize_lyric_match(text: &str) -> String {
@@ -3904,6 +4005,51 @@ mod tests {
         let text =
             normalize_lyrics("first\r\nsecond\r\n\r\n\r\nthird  \r\n").expect("lyrics are kept");
         assert_eq!(text, "first\nsecond\n\nthird");
+    }
+
+    #[test]
+    fn a_title_line_is_separated_into_artist_and_title() {
+        let query = lyrics_query("полья, собакой сдохъ - ало я в мясо (hitmos.fm)", "");
+        assert_eq!(query.artist, "полья, собакой сдохъ");
+        assert_eq!(query.title, "ало я в мясо");
+    }
+
+    #[test]
+    fn the_artist_tag_wins_over_the_title_line() {
+        let query = lyrics_query("Ты че обиделась", "madk1d, тёмный принц");
+        assert_eq!(query.artist, "madk1d, тёмный принц");
+        assert_eq!(query.title, "Ты че обиделась");
+    }
+
+    #[test]
+    fn a_line_that_repeats_the_tag_keeps_only_the_title() {
+        let query = lyrics_query("Madk1d - Ты че обиделась", "Madk1d");
+        assert_eq!(query.artist, "Madk1d");
+        assert_eq!(query.title, "Ты че обиделась");
+    }
+
+    #[test]
+    fn a_site_marker_is_dropped_and_a_version_stays() {
+        assert_eq!(
+            lyrics_query("Ало я в мясо (hitmos.fm)", "").title,
+            "Ало я в мясо"
+        );
+        assert_eq!(
+            lyrics_query("Ало я в мясо [YouTube]", "").title,
+            "Ало я в мясо"
+        );
+        assert_eq!(
+            lyrics_query("Ало я в мясо (Official Video)", "").title,
+            "Ало я в мясо"
+        );
+        // A version names another recording, so it stays and the text of the
+        // studio version is not taken.
+        assert_eq!(
+            lyrics_query("Ало я в мясо (Acoustic Version)", "").title,
+            "Ало я в мясо (Acoustic Version)"
+        );
+        // A number is not a site.
+        assert_eq!(lyrics_query("Ало я в мясо (2007)", "").title, "Ало я в мясо (2007)");
     }
 
     #[test]
