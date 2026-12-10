@@ -13,7 +13,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use reqwest::blocking::Client;
-use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, RANGE};
+use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, RANGE, REFERER};
 use reqwest::StatusCode;
 use serde::Serialize;
 
@@ -40,6 +40,15 @@ const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 const MIN_BYTES_PER_MS: i64 = 12;
 /// The smallest size accepted when the duration of the track is unknown.
 const MIN_UNKNOWN_BYTES: u64 = 512 * 1024;
+/// The origin every request of the core names.
+///
+/// The site answers only a request that comes from the catalogue itself.
+fn referer_headers() -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(REFERER, reqwest::header::HeaderValue::from_static(SITE));
+    headers
+}
+
 /// The range used to ask a file about itself without downloading it.
 ///
 /// The block holds the head of the file, so the bitrate can be read from the
@@ -145,6 +154,10 @@ impl HitMozService {
         let client = Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .user_agent("EWO-HUB/1.0 (https://github.com/ewolker/EWO-HUB)")
+            // The site refuses a request that names another address as its
+            // origin. The request comes from the page of the catalogue, so
+            // the request says so.
+            .default_headers(referer_headers())
             .build()
             .map_err(|err| AppError::Config(format!("http client: {err}")))?;
         Ok(Self {

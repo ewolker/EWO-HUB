@@ -4,6 +4,14 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="dark" />
+    <!--
+      The catalogue of HitMoz answers a request only when the referrer is
+      absent or belongs to the site itself. A page of the shell would send
+      its own address and the file would be refused, so the media element
+      would never start. The attribute on the element is ignored by the
+      browser for media, the policy of the document is the one that counts.
+    -->
+    <meta name="referrer" content="no-referrer" />
     <title>EWO HUB</title>
   </head>
   <body>
