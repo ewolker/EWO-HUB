@@ -1,22 +1,22 @@
 {
   "version": 1,
-  "generated_at": "2026-12-06T13:06:34Z",
+  "generated_at": "2026-12-13T12:11:40Z",
   "entries": [
     {
       "id": "yandex.music",
       "name": "Yandex Music",
       "repo": "ewolker/EWO-HUB",
-      "version": "0.2.5",
+      "version": "0.2.7",
       "api": "1.0.0",
-      "asset_url": "https://github.com/ewolker/EWO-HUB/releases/download/modules-v0.2.5/yandex.music-0.2.5.ehub",
-      "sha256": "21acf9502ed2198b6de9292be6eb6e0c3749519e98cd5adc65fdeff7098a65f0",
+      "asset_url": "https://github.com/ewolker/EWO-HUB/releases/download/modules-v0.2.7/yandex.music-0.2.7.ehub",
+      "sha256": "f09b7b98165ead60ab750bdb5587192ef9c25fb5dc290a0a1e753ac2b2eb8df5",
       "permissions": [
         "state:read",
         "state:write",
         "music:yandex",
         "audio:play"
       ],
-      "notes": "Пакет опубликован в релизе modules-v0.2.5; sha256 соответствует загруженному ассету. Модуль пока не опубликован по конвенции — нет отдельного репозитория с manifest.json в корне, — поэтому запись не считается проверенной."
+      "notes": "Пакет опубликован в релизе modules-v0.2.7; sha256 соответствует загруженному ассету. Модуль пока не опубликован по конвенции — нет отдельного репозитория с manifest.json в корне, — поэтому запись не считается проверенной."
     }
   ]
 }
