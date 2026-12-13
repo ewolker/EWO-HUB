@@ -1,3 +1,4 @@
+import { Kanji } from "./Kanji";
 import { useI18n } from "../i18n";
 import { formatBytes, formatDuration } from "../lib/format";
 import { useHub } from "../state/app-state";
@@ -12,6 +13,7 @@ export function StatusBar() {
     <footer className="statusbar">
       <span className="statusbar-item">
         <span className="dot" /> <b>{t("status.ready")}</b>
+        <Kanji k="decor.ready" className="status-kanji" />
       </span>
       <span className="statusbar-item">
         {t("status.modules")} <b>{active}/{modules.length}</b>

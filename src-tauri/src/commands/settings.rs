@@ -20,12 +20,14 @@ pub fn update_settings(context: State<'_, AppContext>, settings: Settings) -> Ap
     if settings.theme == "dark" {
         settings.theme = "terminal".into();
     }
-    let ok = matches!(settings.theme.as_str(), "terminal" | "win11" | "glass")
-        || (settings.theme.starts_with("custom:")
-            && settings.theme[7..]
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-            && !settings.theme[7..].is_empty());
+    let ok = matches!(
+        settings.theme.as_str(),
+        "terminal" | "win11" | "glass" | "eva" | "eva-modern"
+    ) || (settings.theme.starts_with("custom:")
+        && settings.theme[7..]
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !settings.theme[7..].is_empty());
     if !ok {
         settings.theme = "terminal".into();
     }

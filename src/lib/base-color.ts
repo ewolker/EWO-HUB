@@ -9,6 +9,8 @@ export const DEFAULT_BASE_COLORS: Record<string, string> = {
   terminal: "#0a0c10",
   win11: "#141a26",
   glass: "#0c1017",
+  eva: "#0b0708",
+  "eva-modern": "#0f0f12",
 };
 
 export interface BasePreset {
@@ -36,6 +38,18 @@ export const BASE_PRESETS: Record<string, BasePreset[]> = {
     { name: "green", hex: "#0c1512", label: "settings.accentGreen" },
     { name: "violet", hex: "#120c17", label: "settings.accentViolet" },
     { name: "blue", hex: "#0a121c", label: "settings.accentBlue" },
+  ],
+  eva: [
+    { name: "default", hex: DEFAULT_BASE_COLORS.eva, label: "settings.baseColorDefault" },
+    { name: "warm", hex: "#120b09", label: "settings.baseColorWarm" },
+    { name: "cool", hex: "#08080e", label: "settings.baseColorCool" },
+    { name: "green", hex: "#08110c", label: "settings.accentGreen" },
+  ],
+  "eva-modern": [
+    { name: "default", hex: DEFAULT_BASE_COLORS["eva-modern"], label: "settings.baseColorDefault" },
+    { name: "warm", hex: "#16120c", label: "settings.baseColorWarm" },
+    { name: "cool", hex: "#0c1016", label: "settings.baseColorCool" },
+    { name: "violet", hex: "#12101a", label: "settings.accentViolet" },
   ],
 };
 
@@ -84,6 +98,26 @@ const PROFILES: Record<string, BaseProfile> = {
     border: 0.4,
     borderStrong: 0.55,
     scrim: 0.62,
+  },
+  eva: {
+    shell: 1,
+    panel: 0.9,
+    raised: 0.94,
+    hover: 0.82,
+    active: 0.9,
+    border: 1,
+    borderStrong: 1,
+    scrim: 0.82,
+  },
+  "eva-modern": {
+    shell: 1,
+    panel: 1,
+    raised: 1,
+    hover: 1,
+    active: 1,
+    border: 1,
+    borderStrong: 1,
+    scrim: 0.82,
   },
 };
 

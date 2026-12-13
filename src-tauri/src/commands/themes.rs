@@ -89,8 +89,8 @@ fn parse_theme(raw: &str) -> Result<CustomTheme, String> {
         .get("base")
         .and_then(Value::as_str)
         .ok_or_else(|| "theme 'base' is required".to_string())?;
-    if !matches!(base, "terminal" | "win11" | "glass") {
-        return Err("theme 'base' must be terminal, win11 or glass".into());
+    if !matches!(base, "terminal" | "win11" | "glass" | "eva" | "eva-modern") {
+        return Err("theme 'base' must be terminal, win11, glass, eva or eva-modern".into());
     }
     let object = value
         .get("tokens")

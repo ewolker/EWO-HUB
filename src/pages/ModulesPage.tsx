@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 
+import { Kanji } from "../components/Kanji";
 import { Panel } from "../components/Panel";
 import { useI18n } from "../i18n";
 import { hub } from "../lib/ipc";
@@ -102,9 +103,12 @@ export function ModulesPage() {
 
   return (
     <div className="page">
-      <div className="page-head">
+      <div className="page-head" data-index="01">
         <div>
-          <h1 className="page-title">{t("nav.modules")}</h1>
+          <h1 className="page-title">
+            {t("nav.modules")}
+            <Kanji k="decor.modulesPage" className="page-kanji" />
+          </h1>
           <p className="page-subtitle">
             {t("modules.subtitle", { count: modules.length })}
           </p>

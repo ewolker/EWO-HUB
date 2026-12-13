@@ -3,6 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 
 import { NumberField, Select, Slider, Toggle } from "../components/controls";
 import { ColorPicker, PRESET_HEX, type ColorPreset } from "../components/ColorPicker";
+import { Kanji } from "../components/Kanji";
 import { LocaleSwitch } from "../components/LocaleSwitch";
 import { Panel } from "../components/Panel";
 import { useI18n } from "../i18n";
@@ -10,6 +11,7 @@ import type { StringKey } from "../i18n/strings";
 import { BASE_PRESETS, DEFAULT_BASE_COLORS } from "../lib/base-color";
 import { formatBytes, formatDuration, formatTime } from "../lib/format";
 import { hub } from "../lib/ipc";
+import { BUILTIN_THEMES, themeAccent } from "../lib/themes";
 import type { LogEntry, Settings, ThemeMeta } from "../lib/types";
 import { errorMessage, useHub } from "../state/app-state";
 
@@ -19,11 +21,6 @@ const PAGES: Array<[string, StringKey]> = [
   ["modules", "nav.modules"],
   ["store", "nav.store"],
   ["settings", "nav.settings"],
-];
-const BUILTIN_THEMES: Array<{ id: string; label: StringKey; note: StringKey }> = [
-  { id: "terminal", label: "settings.themeTerminal", note: "settings.themeTerminalNote" },
-  { id: "win11", label: "settings.themeWin11", note: "settings.themeWin11Note" },
-  { id: "glass", label: "settings.themeGlass", note: "settings.themeGlassNote" },
 ];
 const TEXT_PRESETS: ColorPreset[] = [
   { name: "white", hex: "#f1f5f9", label: "settings.textColorWhite" },
@@ -122,8 +119,11 @@ export function SettingsPage() {
   if (!draft) {
     return (
       <div className="page">
-        <div className="page-head">
-          <h1 className="page-title">{t("nav.settings")}</h1>
+        <div className="page-head" data-index="03">
+          <h1 className="page-title">
+            {t("nav.settings")}
+            <Kanji k="decor.settings" className="page-kanji" />
+          </h1>
         </div>
         <div className="ui-empty">{t("settings.loading")}</div>
       </div>
@@ -141,6 +141,8 @@ export function SettingsPage() {
   const activeBaseTheme = draft.theme.startsWith("custom:")
     ? themes.find((theme) => `custom:${theme.id}` === draft.theme)?.base ?? "terminal"
     : draft.theme;
+  // EVA themes draw their own accent; the picker would contradict the palette.
+  const accentOwned = themeAccent(activeBaseTheme);
   const basePresets = BASE_PRESETS[activeBaseTheme] ?? BASE_PRESETS.terminal;
   const baseHex =
     draft.baseColor ?? DEFAULT_BASE_COLORS[activeBaseTheme] ?? DEFAULT_BASE_COLORS.terminal;
@@ -186,7 +188,10 @@ export function SettingsPage() {
     <div className="page">
       <div className="page-head">
         <div>
-          <h1 className="page-title">{t("nav.settings")}</h1>
+          <h1 className="page-title">
+            {t("nav.settings")}
+            <Kanji k="decor.settings" className="page-kanji" />
+          </h1>
           <p className="page-subtitle">{t("settings.subtitle")}</p>
         </div>
       </div>
@@ -196,12 +201,23 @@ export function SettingsPage() {
           <div className="srow srow-top">
             <span className="srow-label faint mono-sm">{t("settings.accent")}</span>
             <div className="srow-ctl">
-              <ColorPicker
-                accent={draft.accent}
-                hex={accentHex}
-                onAccent={(name) => update({ accent: name })}
-                onHex={(hex) => update({ accent: "custom", customAccent: hex })}
-              />
+              {accentOwned ? (
+                <span className="accent-owned">
+                  <span
+                    className="accent-owned-swatch"
+                    style={{ background: accentOwned }}
+                    aria-hidden
+                  />
+                  <span className="faint mono-sm">{t("settings.accentFromTheme")}</span>
+                </span>
+              ) : (
+                <ColorPicker
+                  accent={draft.accent}
+                  hex={accentHex}
+                  onAccent={(name) => update({ accent: name })}
+                  onHex={(hex) => update({ accent: "custom", customAccent: hex })}
+                />
+              )}
             </div>
           </div>
 
@@ -280,7 +296,10 @@ export function SettingsPage() {
                       <span className="theme-preview-bar" />
                       <span className="theme-preview-side" />
                       <span className="theme-preview-panel" />
-                      <span className="theme-preview-accent" style={{ background: accentHex }} />
+                      <span
+                        className="theme-preview-accent"
+                        style={{ background: theme.accent ?? accentHex }}
+                      />
                     </span>
                     <span className="theme-card-text">
                       <span className="theme-card-name">{t(theme.label)}</span>
@@ -306,7 +325,10 @@ export function SettingsPage() {
                         <span className="theme-preview-bar" />
                         <span className="theme-preview-side" />
                         <span className="theme-preview-panel" />
-                        <span className="theme-preview-accent" style={{ background: accentHex }} />
+                        <span
+                          className="theme-preview-accent"
+                          style={{ background: themeAccent(theme.base) ?? accentHex }}
+                        />
                       </span>
                       <span className="theme-card-text">
                         <span className="theme-card-name" title={theme.name}>{theme.name}</span>

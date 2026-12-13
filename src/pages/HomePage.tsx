@@ -1,20 +1,52 @@
+import { useEffect, useState } from "react";
+
 import { HubLogo } from "../components/HubLogo";
+import { EvaStatusRail } from "../components/EvaDecor";
+import { useThemeName } from "../components/Icon";
+import { Kanji } from "../components/Kanji";
 import { Panel } from "../components/Panel";
 import { ResourceMeter } from "../components/ResourceMeter";
 import { useI18n } from "../i18n";
 import { formatBytes, formatDuration } from "../lib/format";
 import { useHub } from "../state/app-state";
+import { KANJI_THEMES } from "../lib/themes";
 
 export function HomePage() {
   const { info, modules, diagnostics, systemMetrics, navigate } = useHub();
   const { t } = useI18n();
+  const theme = useThemeName();
+  const sourceUptime = diagnostics?.uptimeMs ?? info?.uptimeMs;
+  const [elapsed, setElapsed] = useState(0);
+  const live = KANJI_THEMES.has(theme);
+  useEffect(() => {
+    if (!live || sourceUptime === undefined) return;
+    const start = performance.now();
+    let timer: number;
+    const update = () => {
+      window.clearTimeout(timer);
+      if (document.hidden) return;
+      const delta = performance.now() - start;
+      setElapsed(delta);
+      timer = window.setTimeout(update, Math.ceil(1000 - (sourceUptime + delta) % 1000));
+    };
+    update();
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", update);
+    };
+  }, [live, sourceUptime]);
+  const uptimeMs = sourceUptime === undefined ? null : sourceUptime + (live ? elapsed : 0);
   const installed = modules.filter((module) => module.status === "active");
 
   return (
     <div className="page">
-      <div className="page-head">
+      <div className="page-head" data-index="00">
         <div>
-          <h1 className="page-title">EWO HUB</h1>
+          <h1 className="page-title">
+            EWO HUB
+            <Kanji k="decor.home" className="page-kanji" />
+          </h1>
           <p className="page-subtitle">
             {t("home.subtitle", {
               api: info?.coreApiVersion ?? "-",
@@ -25,15 +57,17 @@ export function HomePage() {
         <HubLogo />
       </div>
 
+      <EvaStatusRail uptimeMs={uptimeMs} />
+
       <div className="grid-3">
-        <Panel title={t("home.runtime")}>
+        <Panel title={t("home.runtime")} kanji="decor.runtime">
           <dl className="kv">
             <dt>{t("home.version")}</dt>
             <dd>{info?.version ?? "-"}</dd>
             <dt>{t("home.startup")}</dt>
             <dd>{formatDuration(info?.startupMs ?? 0)}</dd>
             <dt>{t("home.uptime")}</dt>
-            <dd>{formatDuration(info?.uptimeMs ?? 0)}</dd>
+            <dd>{uptimeMs === null ? "-" : formatDuration(uptimeMs)}</dd>
             {diagnostics ? (
               <>
                 <dt>{t("home.memory")}</dt>
@@ -49,7 +83,7 @@ export function HomePage() {
           </dl>
         </Panel>
 
-        <Panel title={t("home.modules")} note={t("home.activeModules", { count: installed.length })}>
+        <Panel title={t("home.modules")} kanji="decor.modulesPage" note={t("home.activeModules", { count: installed.length })}>
           {modules.length === 0 ? (
             <div className="faint mono-sm">{t("home.emptyModules")}</div>
           ) : (
@@ -66,7 +100,7 @@ export function HomePage() {
           )}
         </Panel>
 
-        <Panel title={t("home.system")} note={t("common.live")}>
+        <Panel title={t("home.system")} kanji="decor.system" note={t("common.live")}>
           {systemMetrics ? (
             <div className="meters">
               <ResourceMeter

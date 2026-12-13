@@ -1,6 +1,7 @@
 import { useRef, useState, type PointerEvent } from "react";
 
 import { Icon } from "./Icon";
+import { Kanji } from "./Kanji";
 import { LyricsPanel } from "./LyricsPanel";
 import { QueuePanel } from "./QueuePanel";
 import { useI18n } from "../i18n";
@@ -81,6 +82,7 @@ export function RightDock() {
         >
           <Icon name="queue" />
         </button>
+        <Kanji k="decor.signal" className="dock-kanji" />
         <span className="grow" />
         <button
           type="button"

@@ -1,6 +1,8 @@
 import { useRef, useState, type PointerEvent } from "react";
 
+import { HexEmblem } from "./EvaDecor";
 import { Icon, type IconName } from "./Icon";
+import { Kanji } from "./Kanji";
 import { useI18n } from "../i18n";
 import type { StringKey } from "../i18n/strings";
 import {
@@ -140,7 +142,10 @@ export function Sidebar() {
       ) : (
         <>
           <div className="sidebar-head-row">
-            <div className="sidebar-section">{t("sidebar.navigation")}</div>
+            <div className="sidebar-section">
+              {t("sidebar.navigation")}
+              <Kanji k="decor.nav" className="sidebar-kanji" />
+            </div>
             <button
               type="button"
               className="sidebar-collapse"
@@ -168,7 +173,10 @@ export function Sidebar() {
             ))}
           </nav>
 
-          <div className="sidebar-section">{t("sidebar.modules")}</div>
+          <div className="sidebar-section">
+            {t("sidebar.modules")}
+            <Kanji k="decor.modules" className="sidebar-kanji" />
+          </div>
           <div className="sidebar-list">
             {installed.length === 0 ? (
               <div className="faint mono-sm sidebar-empty">{t("sidebar.empty")}</div>
@@ -193,7 +201,11 @@ export function Sidebar() {
           </div>
 
           <div className="sidebar-footer">
-            api {info?.coreApiVersion ?? "-"} · v{info?.version ?? "-"}
+            <HexEmblem className="sidebar-hex" />
+            <span className="sidebar-footer-text">
+              api {info?.coreApiVersion ?? "-"} · v{info?.version ?? "-"}
+            </span>
+            <Kanji k="decor.hub" className="sidebar-footer-kanji" />
           </div>
         </>
       )}

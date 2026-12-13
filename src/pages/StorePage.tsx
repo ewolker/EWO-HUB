@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 
+import { Kanji } from "../components/Kanji";
 import { Panel } from "../components/Panel";
 import { useI18n } from "../i18n";
 import type { StringKey } from "../i18n/strings";
@@ -33,9 +34,12 @@ export function StorePage() {
 
   return (
     <div className="page">
-      <div className="page-head">
+      <div className="page-head" data-index="02">
         <div>
-          <h1 className="page-title">{t("nav.store")}</h1>
+          <h1 className="page-title">
+            {t("nav.store")}
+            <Kanji k="decor.store" className="page-kanji" />
+          </h1>
           <p className="page-subtitle">{t("store.subtitle")}</p>
         </div>
       </div>

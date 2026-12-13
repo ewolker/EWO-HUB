@@ -293,53 +293,155 @@ html[data-theme="glass"] {
   --cover-radius: 14px;
   --avatar-radius: 16px;
   --bg-root: #05070a;
-  --bg-shell: rgba(12, 16, 24, 0.58);
+  --bg-shell: rgba(11, 15, 23, 0.66);
   /* Glass is the most transparent theme: wallpaper reads through every panel. */
-  --bg-panel: rgba(12, 16, 23, 0.55);
-  --bg-raised: rgba(16, 21, 30, 0.7);
-  --bg-hover: rgba(20, 27, 38, 0.5);
-  --bg-active: rgba(24, 33, 48, 0.6);
-  --bg-well: rgba(0, 0, 0, 0.26);
+  --bg-panel: rgba(17, 22, 32, 0.58);
+  --bg-raised: rgba(30, 37, 51, 0.66);
+  --bg-hover: rgba(53, 65, 84, 0.52);
+  --bg-active: rgba(58, 76, 102, 0.58);
+  --bg-well: rgba(3, 7, 13, 0.36);
   --scrim: rgba(5, 7, 10, 0.62);
-  --border: rgba(255, 255, 255, 0.13);
-  --border-strong: rgba(255, 255, 255, 0.24);
-  --text: #eaf0f8;
-  --text-dim: #b9c4d4;
-  --text-faint: #8c99ad;
+  --border: rgba(213, 229, 255, 0.14);
+  --border-strong: rgba(222, 236, 255, 0.26);
+  --text: #f0f5ff;
+  --text-dim: #bac8dc;
+  --text-faint: #91a0b6;
   --radius: 14px;
   --radius-xs: 8px;
-  --panel-shadow: 0 14px 40px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  --panel-blur: blur(16px) saturate(1.5);
+  --panel-shadow: 0 18px 48px rgba(0, 0, 0, 0.3),
+    inset 0 1px 0 rgba(255, 255, 255, 0.15), inset 0 -1px 0 rgba(181, 207, 255, 0.045);
+  --panel-blur: blur(22px) saturate(1.55) brightness(1.08);
+  --glass-aura-cyan: rgba(75, 190, 226, 0.13);
+  --glass-aura-blue: rgba(96, 132, 218, 0.12);
+  --glass-aura-violet: rgba(168, 139, 232, 0.12);
+  --glass-reflection: linear-gradient(118deg,
+      rgba(255, 255, 255, 0.1) 0%,
+      rgba(255, 255, 255, 0.025) 24%,
+      transparent 48%,
+      rgba(169, 205, 255, 0.035) 100%);
+  --glass-edge: inset 0 1px 0 rgba(255, 255, 255, 0.19),
+    inset 1px 0 0 rgba(255, 255, 255, 0.045);
 }
 
 html[data-theme="glass"] body {
   background:
-    radial-gradient(900px 600px at 15% 8%, var(--accent-soft), transparent 62%),
-    radial-gradient(760px 560px at 88% 92%, rgba(76, 201, 240, 0.1), transparent 60%),
+    radial-gradient(760px 540px at 8% 0%, var(--glass-aura-cyan), transparent 66%),
+    radial-gradient(680px 600px at 96% 18%, var(--glass-aura-violet), transparent 66%),
+    radial-gradient(850px 620px at 84% 100%, var(--glass-aura-blue), transparent 64%),
     var(--bg-root);
 }
 
 html[data-theme="glass"] .app-main {
   background:
-    radial-gradient(900px 600px at 15% 8%, var(--accent-soft), transparent 62%),
-    radial-gradient(760px 560px at 88% 92%, rgba(76, 201, 240, 0.08), transparent 60%);
+    radial-gradient(760px 540px at 8% 0%, var(--glass-aura-cyan), transparent 66%),
+    radial-gradient(680px 600px at 96% 18%, var(--glass-aura-violet), transparent 66%),
+    radial-gradient(850px 620px at 84% 100%, var(--glass-aura-blue), transparent 64%);
+}
+
+html[data-theme="glass"] .titlebar,
+html[data-theme="glass"] .sidebar,
+html[data-theme="glass"] .statusbar,
+html[data-theme="glass"] .player-shell,
+html[data-theme="glass"] .right-dock,
+html[data-theme="glass"] .palette,
+html[data-theme="glass"] .player-lyrics {
+  position: relative;
+  background: linear-gradient(145deg, rgba(255,255,255,0.075), transparent 45%), var(--bg-shell);
+  backdrop-filter: var(--panel-blur);
+  -webkit-backdrop-filter: var(--panel-blur);
+}
+
+html[data-theme="glass"] .titlebar,
+html[data-theme="glass"] .sidebar,
+html[data-theme="glass"] .statusbar,
+html[data-theme="glass"] .player-shell,
+html[data-theme="glass"] .right-dock {
+  box-shadow: var(--glass-edge), 0 12px 34px rgba(0, 0, 0, 0.16);
+}
+
+html[data-theme="glass"] .panel,
+html[data-theme="glass"] .ui-panel,
+html[data-theme="glass"] .ui-shelf,
+html[data-theme="glass"] .collection-panel,
+html[data-theme="glass"] .metadata-dialog {
+  background: var(--glass-reflection), var(--bg-panel);
+  border-color: rgba(218, 233, 255, 0.17);
+  box-shadow: var(--panel-shadow);
+  backdrop-filter: var(--panel-blur);
+  -webkit-backdrop-filter: var(--panel-blur);
 }
 
 html[data-theme="glass"] .panel-head,
-html[data-theme="glass"] .player-shell,
-html[data-theme="glass"] .statusbar,
-html[data-theme="glass"] .titlebar,
-html[data-theme="glass"] .sidebar {
-  backdrop-filter: var(--panel-blur);
-  -webkit-backdrop-filter: var(--panel-blur);
+html[data-theme="glass"] .ui-panel-head,
+html[data-theme="glass"] .ui-shelf-head,
+html[data-theme="glass"] .player-lyrics-head,
+html[data-theme="glass"] .dock-head,
+html[data-theme="glass"] .dock-subhead,
+html[data-theme="glass"] .palette-head {
+  background: linear-gradient(115deg, rgba(255,255,255,0.09), rgba(255,255,255,0.025) 62%, transparent);
+  border-bottom-color: rgba(224, 237, 255, 0.13);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.08);
 }
 
 html[data-theme="glass"] .btn,
 html[data-theme="glass"] .sel-btn,
 html[data-theme="glass"] .input,
 html[data-theme="glass"] .select {
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: linear-gradient(140deg, rgba(255,255,255,0.075), transparent 75%), var(--bg-raised);
+  border-color: rgba(220, 235, 255, 0.2);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.12);
+  backdrop-filter: blur(12px) saturate(1.35);
+  -webkit-backdrop-filter: blur(12px) saturate(1.35);
+}
+
+html[data-theme="glass"] .btn:hover:not(:disabled),
+html[data-theme="glass"] .sel-btn:hover,
+html[data-theme="glass"] .ui-card:hover {
+  border-color: rgba(224, 238, 255, 0.34);
+  box-shadow: 0 8px 24px rgba(0,0,0,0.18), inset 0 1px 0 rgba(255,255,255,0.14);
+}
+
+html[data-theme="glass"] .btn-accent {
+  background: linear-gradient(145deg, color-mix(in srgb, var(--accent) 30%, white), var(--accent));
+  border-color: color-mix(in srgb, var(--accent) 54%, white);
+  color: #07111a;
+  box-shadow: 0 8px 22px color-mix(in srgb, var(--accent) 22%, transparent),
+    inset 0 1px 0 rgba(255,255,255,0.45);
+}
+
+html[data-theme="glass"] .btn-accent:hover:not(:disabled) {
+  background: linear-gradient(145deg, color-mix(in srgb, var(--accent) 22%, white), color-mix(in srgb, var(--accent) 92%, white));
+  color: #07111a;
+}
+
+html[data-theme="glass"] .nav-item.active,
+html[data-theme="glass"] .module-link.active,
+html[data-theme="glass"] .ui-tab.active {
+  background: linear-gradient(110deg, rgba(255,255,255,0.12), rgba(255,255,255,0.035));
+  box-shadow: inset 2px 0 0 var(--accent), inset 0 1px 0 rgba(255,255,255,0.1);
+}
+
+html[data-theme="glass"] .ui-hero {
+  background:
+    radial-gradient(ellipse at 8% 8%, var(--glass-aura-cyan), transparent 54%),
+    radial-gradient(ellipse at 92% 100%, var(--glass-aura-violet), transparent 58%),
+    var(--glass-reflection), var(--bg-panel);
+  border-color: rgba(226, 239, 255, 0.22);
+  box-shadow: 0 22px 54px rgba(0,0,0,0.26), var(--glass-edge);
+}
+
+html[data-theme="glass"] .ui-hero-cover,
+html[data-theme="glass"] .ui-card-cover,
+html[data-theme="glass"] .player-cover {
+  border-color: rgba(229, 240, 255, 0.28);
+  box-shadow: 0 8px 24px rgba(0,0,0,0.22), inset 0 1px 0 rgba(255,255,255,0.14);
+}
+
+html[data-theme="glass"] .ui-track.active,
+html[data-theme="glass"] .track-row-active {
+  background: linear-gradient(100deg, color-mix(in srgb, var(--accent) 17%, transparent), rgba(255,255,255,0.035) 65%);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  box-shadow: inset 2px 0 0 var(--accent), inset 0 1px 0 rgba(255,255,255,0.08);
 }
 
 /* ---------------- wallpaper: see-through shells ---------------- */
@@ -362,17 +464,17 @@ html[data-wallpaper="on"] .panel-head {
   background: color-mix(in srgb, var(--bg-panel) 40%, transparent);
 }
 
-/* Glass stays glass with and without a wallpaper: every shell surface gets
-   the same translucent fill and blur instead of holding an opaque colour. */
+/* Wallpaper translucency is declared above; restore the glass reflection while
+   keeping the wallpaper visible through its frosted surfaces. */
 html[data-theme="glass"] .titlebar,
 html[data-theme="glass"] .sidebar,
 html[data-theme="glass"] .statusbar,
 html[data-theme="glass"] .player-shell,
 html[data-theme="glass"] .right-dock,
 html[data-theme="glass"] .player-lyrics {
-  background: var(--bg-panel);
-  backdrop-filter: blur(18px) saturate(1.4);
-  -webkit-backdrop-filter: blur(18px) saturate(1.4);
+  background: linear-gradient(145deg, rgba(255,255,255,0.075), transparent 45%), var(--bg-shell);
+  backdrop-filter: var(--panel-blur);
+  -webkit-backdrop-filter: var(--panel-blur);
 }
 
 html[data-theme="glass"] .playerbar {
@@ -380,16 +482,34 @@ html[data-theme="glass"] .playerbar {
 }
 
 html[data-theme="glass"] .ui-hero {
-  backdrop-filter: blur(8px) saturate(1.2);
-  -webkit-backdrop-filter: blur(8px) saturate(1.2);
+  backdrop-filter: var(--panel-blur);
+  -webkit-backdrop-filter: var(--panel-blur);
 }
 
-html[data-theme="glass"] .panel-head,
-html[data-theme="glass"] .player-lyrics-head,
-html[data-theme="glass"] .dock-head,
-html[data-theme="glass"] .dock-subhead,
-html[data-theme="glass"] .palette-head {
-  background: color-mix(in srgb, var(--text) 5%, transparent);
+html[data-theme="glass"] .ui-empty {
+  border-color: rgba(220, 235, 255, 0.2);
+  background: linear-gradient(130deg, rgba(255,255,255,0.045), transparent 60%), var(--bg-panel);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.08);
+  backdrop-filter: var(--panel-blur);
+  -webkit-backdrop-filter: var(--panel-blur);
+}
+
+html[data-theme="glass"] .meter-track,
+html[data-theme="glass"] .ui-bar-track {
+  background: rgba(225, 237, 255, 0.12);
+  box-shadow: inset 0 1px 3px rgba(0,0,0,0.28);
+}
+
+html[data-theme="glass"] ::-webkit-scrollbar-thumb {
+  border: 2px solid rgba(8, 12, 19, 0.2);
+  background: linear-gradient(180deg, rgba(234, 243, 255, 0.36), rgba(174, 198, 232, 0.18));
+  background-clip: padding-box;
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,0.1);
+}
+
+html[data-theme="glass"] ::-webkit-scrollbar-thumb:hover {
+  background: linear-gradient(180deg, rgba(244, 249, 255, 0.54), rgba(196, 216, 246, 0.3));
+  background-clip: padding-box;
 }
 
 /* ---------------- theme preview swatches ---------------- */
@@ -421,6 +541,22 @@ html[data-theme="glass"] .palette-head {
   --pv-text: #eaf0f8;
 }
 
+.theme-preview[data-preview="eva"] {
+  --pv-radius: 0px;
+  --pv-bg: #060405;
+  --pv-panel: #12090a;
+  --pv-line: rgba(240, 135, 36, 0.5);
+  --pv-text: #f4e8dc;
+}
+
+.theme-preview[data-preview="eva-modern"] {
+  --pv-radius: 0px;
+  --pv-bg: #09090b;
+  --pv-panel: #18181b;
+  --pv-line: rgba(255, 255, 255, 0.16);
+  --pv-text: #fafafa;
+}
+
 [data-motion="reduced"] *,
 [data-motion="reduced"] *::before,
 [data-motion="reduced"] *::after {
@@ -446,4 +582,203 @@ html[data-theme="glass"] .palette-head {
 [data-density="compact"] .module-link {
   padding-top: 4px;
   padding-bottom: 4px;
+}
+
+/* ---------------- theme: EVA original ---------------- */
+
+/*
+ * The 1995 broadcast console: a warm near-black ground, amber live values,
+ * mint for nominal, vermilion for alarms, and halation on everything that is
+ * lit. Borders are 2px and every corner is square. The accent is owned by the
+ * theme: the amber is the picture, not a preference.
+ */
+html[data-theme="eva"] {
+  color-scheme: dark;
+
+  --bg-root: #060405;
+  --bg-shell: #080506;
+  --bg-panel: rgba(11, 6, 7, 0.9);
+  --bg-raised: rgba(18, 9, 10, 0.94);
+  --bg-hover: rgba(30, 14, 12, 0.82);
+  --bg-active: rgba(40, 18, 13, 0.9);
+  --bg-well: #040304;
+  --scrim: rgba(6, 4, 5, 0.82);
+
+  --border: rgba(240, 135, 36, 0.28);
+  --border-strong: rgba(240, 135, 36, 0.5);
+  --text: #f4e8dc;
+  --text-dim: rgba(244, 232, 220, 0.64);
+  --text-faint: rgba(244, 232, 220, 0.42);
+
+  --accent: #f08724;
+  --accent-soft: rgba(240, 135, 36, 0.14);
+  --accent-line: rgba(240, 135, 36, 0.5);
+  --accent-dim: #8a4a10;
+
+  --cyan: #4c96ff;
+  --amber: #f08724;
+  --red: #e31c18;
+  --violet: #b07bd8;
+  --mint: #5ee39b;
+
+  --radius: 0px;
+  --radius-xs: 0px;
+  --btn-radius: 0px;
+  --input-radius: 0px;
+  --badge-radius: 0px;
+  --tooltip-radius: 0px;
+  --progress-radius: 0px;
+  --cover-radius: 0px;
+  --avatar-radius: 0px;
+
+  --scrollbar-width: 10px;
+  --scrollbar-radius: 0px;
+  --scrollbar-thumb: rgba(240, 135, 36, 0.34);
+  --scrollbar-thumb-hover: rgba(240, 135, 36, 0.62);
+
+  --focus-width: 2px;
+  --focus-style: solid;
+  --focus-color: var(--accent);
+  --focus-blur: 0px;
+  --focus-offset: 2px;
+  --focus-rim: 0 0 0 0 transparent;
+
+  --input-shadow: none;
+  --btn-shadow: none;
+  --divider-height: 1px;
+  --divider-color: var(--border);
+  --divider-bg: var(--border);
+  --badge-padding: 2px 6px;
+
+  --toggle-radius: 0px;
+  --toggle-knob-radius: 0px;
+
+  --modal-duration: 120ms;
+  --modal-ease: cubic-bezier(0.23, 1, 0.32, 1);
+  --modal-transform: none;
+
+  --tooltip-shadow: none;
+
+  --progress-height: 12px;
+  --progress-bg: #040304;
+  --progress-fill: #5ee39b;
+
+  --panel-shadow: none;
+  --panel-blur: none;
+
+  --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
+  --font-data: "Cascadia Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
+  --font-display: "Bahnschrift", "Bahnschrift SemiCondensed", "Segoe UI", system-ui, sans-serif;
+  --font-kanji: "Yu Mincho", "YuMincho", "MS Mincho", "MS Gothic", "Meiryo", serif;
+
+  --glow: 0 0 12px rgba(240, 135, 36, 0.42);
+  --alert-glow: 0 0 14px rgba(227, 28, 24, 0.55);
+  --eva-console-light: radial-gradient(ellipse at 78% 0%, var(--accent-soft), transparent 48%);
+
+  --dur: 120ms;
+  --ease: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+/* ---------------- theme: EVA modern ---------------- */
+
+/*
+ * The same console in zinc: square solid cards, one sans face with
+ * uppercase tracked labels, and data that keeps its colour — gold live values,
+ * vermilion alarms, a muted blue second series. Grain and vignette come from
+ * the FX layer, with bloom on active instruments.
+ */
+html[data-theme="eva-modern"] {
+  color-scheme: dark;
+
+  --bg-root: #09090b;
+  --bg-shell: #0b0b0e;
+  --bg-panel: #18181b;
+  --bg-raised: #27272a;
+  --bg-hover: #232327;
+  --bg-active: #2c2c31;
+  --bg-well: #0c0c0f;
+  --scrim: rgba(9, 9, 11, 0.82);
+
+  --border: rgba(255, 255, 255, 0.1);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text: #fafafa;
+  --text-dim: #9f9fa9;
+  --text-faint: #71717b;
+
+  --accent: #d5b465;
+  --accent-soft: rgba(213, 180, 101, 0.12);
+  --accent-line: rgba(213, 180, 101, 0.4);
+  --accent-dim: #8a733f;
+
+  --cyan: #5a69c4;
+  --amber: #d5b465;
+  --red: #e0361c;
+  --violet: #8f9bdc;
+
+  --radius: 0px;
+  --radius-xs: 0px;
+  --btn-radius: 0px;
+  --input-radius: 0px;
+  --badge-radius: 0px;
+  --tooltip-radius: 0px;
+  --progress-radius: 0px;
+  --cover-radius: 0px;
+  --avatar-radius: 0px;
+
+  --scrollbar-width: 10px;
+  --scrollbar-radius: 0px;
+  --scrollbar-thumb: rgba(255, 255, 255, 0.18);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.32);
+
+  --focus-width: 1px;
+  --focus-style: solid;
+  --focus-color: var(--accent);
+  --focus-blur: 0px;
+  --focus-offset: 2px;
+  --focus-rim: 0 0 0 0 transparent;
+
+  --input-shadow: none;
+  --btn-shadow: none;
+  --divider-height: 1px;
+  --divider-color: var(--border);
+  --divider-bg: var(--border);
+  --badge-padding: 1px 0;
+
+  --toggle-radius: 0px;
+  --toggle-knob-radius: 0px;
+
+  --modal-duration: 160ms;
+  --modal-ease: cubic-bezier(0.23, 1, 0.32, 1);
+  --modal-transform: none;
+
+  --tooltip-bg: #18181b;
+  --tooltip-shadow: none;
+
+  --progress-height: 4px;
+  --progress-bg: #27272a;
+  --progress-fill: var(--accent);
+
+  --panel-shadow: none;
+  --panel-blur: none;
+
+  --font-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, "Noto Sans", Arial, sans-serif;
+  --font-display: var(--font-ui);
+  --font-data: "Cascadia Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
+  --font-kanji: "Yu Mincho", "YuMincho", "MS Mincho", "MS Gothic", "Meiryo", serif;
+  --badge-font: var(--font-ui);
+  --tooltip-font: var(--font-ui);
+
+  --glow: 0 0 16px rgba(213, 180, 101, 0.22);
+  --alert-glow: 0 0 18px rgba(224, 54, 28, 0.3);
+  --eva-bloom-near: 0 0 8px color-mix(in srgb, var(--accent) 55%, transparent);
+  --eva-bloom-hot: var(--eva-bloom-near), 0 0 24px color-mix(in srgb, var(--accent) 34%, transparent);
+  --eva-clock-ink: #f4cf78;
+  --eva-clock-light: drop-shadow(0 0 3px #ffcf68b0) drop-shadow(0 0 12px #ffae3666);
+  --eva-clock-halo: radial-gradient(ellipse, #ffb4441c, transparent 70%);
+  --eva-indicator-light: 0 0 5px #ffdc80b0, 0 0 16px #edaf4380;
+  --eva-console-light:
+    radial-gradient(ellipse at 78% 0%, color-mix(in srgb, var(--accent) 8%, transparent), transparent 48%),
+    radial-gradient(ellipse at 15% 46%, color-mix(in srgb, var(--cyan) 5%, transparent), transparent 58%);
+  --dur: 140ms;
+  --ease: cubic-bezier(0.23, 1, 0.32, 1);
 }

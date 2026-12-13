@@ -131,6 +131,8 @@ const THEME_SETS: Record<string, IconSet> = {
   terminal: TERMINAL,
   win11: MODERN,
   glass: MODERN,
+  eva: TERMINAL,
+  "eva-modern": MODERN,
 };
 
 /* ------------------------------------------------------------------ *

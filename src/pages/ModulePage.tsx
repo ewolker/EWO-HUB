@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 
 import { Icon } from "../components/Icon";
+import { Kanji } from "../components/Kanji";
 import { useI18n } from "../i18n";
 import { hub, onCoreEvent, onModuleView } from "../lib/ipc";
 import type { MediaState, ModuleView } from "../lib/types";
@@ -131,9 +132,12 @@ export function ModulePage({ id }: { id: string }) {
 
   return (
     <div className="page">
-      <div className="page-head">
+      <div className="page-head" data-index="05">
         <div>
-          <h1 className="page-title">{info?.name ?? id}</h1>
+          <h1 className="page-title">
+            {info?.name ?? id}
+            <Kanji k="decor.module" className="page-kanji" />
+          </h1>
           <p className="page-subtitle">
             v{info?.version ?? "-"} · api {info?.apiVersion ?? "-"} · {info?.runtime ?? "wasm"}{" "}
             {t("module.sandbox")}

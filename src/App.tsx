@@ -1,6 +1,8 @@
 import { useEffect, useState, type CSSProperties } from "react";
 
 import { CommandPalette } from "./components/CommandPalette";
+import { FxLayer } from "./components/FxLayer";
+import { Kanji } from "./components/Kanji";
 import { RightDock } from "./components/RightDock";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
@@ -10,6 +12,7 @@ import { I18nProvider } from "./i18n";
 import { applyBaseColor } from "./lib/base-color";
 import { rgba } from "./lib/color";
 import { hub } from "./lib/ipc";
+import { themeAccent } from "./lib/themes";
 import { trackKeyOf } from "./lib/track-key";
 import { HomePage } from "./pages/HomePage";
 import { ModulePage } from "./pages/ModulePage";
@@ -139,6 +142,18 @@ function Shell() {
 
   useEffect(() => {
     const root = document.documentElement;
+    const theme = settings?.theme ?? "terminal";
+    // A theme that names its own accent owns the colour: its frames, glow and
+    // alarm contrast are drawn around it. The accent setting is left untouched
+    // for the themes that let the user choose.
+    const owned = themeAccent(theme.startsWith("custom:") ? customBase : theme);
+    if (owned) {
+      root.removeAttribute("data-accent");
+      ["--accent", "--accent-soft", "--accent-line", "--accent-dim"].forEach((key) =>
+        root.style.removeProperty(key),
+      );
+      return;
+    }
     const accent = settings?.accent ?? "green";
     root.dataset.accent = accent;
     if (accent === "custom") {
@@ -152,7 +167,7 @@ function Shell() {
         root.style.removeProperty(key),
       );
     }
-  }, [settings?.accent, settings?.customAccent]);
+  }, [settings?.accent, settings?.customAccent, settings?.theme, customBase]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -285,6 +300,7 @@ function Shell() {
         <header className="titlebar">
         <span className="titlebar-mark">[HUB]</span>
         <span className="titlebar-name">EWO HUB</span>
+        <Kanji k="decor.hub" className="titlebar-kanji" />
         <span className="titlebar-sep">|</span>
         <span className="titlebar-state">
           <span className="dot" /> core {info?.coreApiVersion ?? "-"} · v{info?.version ?? "-"}
@@ -308,6 +324,7 @@ function Shell() {
       <CommandPalette />
       <StatusBar />
       <Toast />
+      <FxLayer />
       </div>
     </>
   );

@@ -2552,6 +2552,21 @@ input.ctl-num:focus { border-color: var(--accent-line); }
   background: var(--dot);
 }
 
+/* A theme that draws its own accent replaces the picker with one swatch. */
+.accent-owned {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.accent-owned-swatch {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+}
+
 /* ---------------- colour popover ---------------- */
 
 .color-pop-anchor { position: relative; display: flex; align-items: center; }
