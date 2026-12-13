@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::hitmoz::HitMozTrack;
-use super::likes::{LikeRecord, LikeSnapshot, LikeStore};
 use super::liked_order::{now_ms, LikedOrder};
+use super::likes::{LikeRecord, LikeSnapshot, LikeStore};
 use super::local_music::{LocalMusicService, LocalTrackView};
 use super::local_playlists::{LocalPlaylist, LocalPlaylists, PlaylistItem, PlaylistSnapshot};
 use super::media::{MediaService, MediaState, MediaTrack};
@@ -306,7 +306,12 @@ impl CollectionService {
             &self.order,
             records
                 .iter()
-                .map(|record| (self.liked_record_track(record, &local_views), record.liked_at))
+                .map(|record| {
+                    (
+                        self.liked_record_track(record, &local_views),
+                        record.liked_at,
+                    )
+                })
                 .collect(),
             &yandex_tracks,
         )?;
@@ -397,7 +402,10 @@ impl CollectionService {
     /// A page continues the list of the account, so its rows are older than
     /// the rows the shell already knows. Unknown rows get a moment below the
     /// oldest known like and keep the order of the page.
-    fn order_page(&self, items: Vec<CollectionTrack>) -> Result<Vec<CollectionTrack>, ServiceError> {
+    fn order_page(
+        &self,
+        items: Vec<CollectionTrack>,
+    ) -> Result<Vec<CollectionTrack>, ServiceError> {
         let mut base = self.order.oldest().unwrap_or_else(now_ms) - 1;
         let mut ordered = Vec::with_capacity(items.len());
         for track in items {
@@ -462,6 +470,9 @@ impl CollectionService {
                     album: track.album.clone(),
                     duration_ms: track.duration_ms,
                     cover_url: track.cover_url.clone(),
+                    // The row keeps the state of the moment of the like, so a
+                    // track that was playable stays playable in the list.
+                    available: track.available,
                 },
                 liked,
             )?;
@@ -880,7 +891,7 @@ impl CollectionService {
             album_id: None,
             duration_ms: record.snapshot.duration_ms,
             cover_url: record.snapshot.cover_url.clone(),
-            available: false,
+            available: record.snapshot.available,
             liked: true,
             version: None,
         }

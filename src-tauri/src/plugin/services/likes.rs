@@ -40,6 +40,18 @@ pub struct LikeSnapshot {
     pub duration_ms: Option<i64>,
     #[serde(default)]
     pub cover_url: Option<String>,
+    /// The row was playable when the like was made.
+    ///
+    /// A like of another source keeps the metadata of that moment, so the row
+    /// stays playable until the source says otherwise. Records written before
+    /// the field existed are playable: the user asked for that track.
+    #[serde(default = "default_available")]
+    pub available: bool,
+}
+
+/// A like without the field means a playable row.
+fn default_available() -> bool {
+    true
 }
 
 impl LikeSnapshot {
@@ -51,6 +63,7 @@ impl LikeSnapshot {
             album: None,
             duration_ms: None,
             cover_url: None,
+            available: true,
         }
     }
 }
@@ -288,7 +301,14 @@ mod tests {
             album: Some("Album".to_string()),
             duration_ms: Some(1000),
             cover_url: None,
+            available: true,
         }
+    }
+
+    #[test]
+    fn a_like_saved_before_the_availability_field_is_playable() {
+        let snapshot: LikeSnapshot = serde_json::from_str(r#"{"title":"Old"}"#).expect("old like");
+        assert!(snapshot.available);
     }
 
     #[test]

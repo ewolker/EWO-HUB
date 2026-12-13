@@ -26,9 +26,10 @@ use serde_json::{json, Value};
 
 use super::cursor::{self, hmac_sha256, PageStore};
 use super::genius;
-use super::local::LocalStreamProvider;
-use super::provider_meters::{ProviderMeters, ProviderOutcome};
 use super::hitmoz::HitMozService;
+use super::local::LocalStreamProvider;
+use super::lyrics_cache::{LyricsBasis, LyricsCache};
+use super::provider_meters::{ProviderMeters, ProviderOutcome};
 use super::source::{SourceCapability, SourceRegistry, HITMOZ_SOURCE, LOCAL_SOURCE, YANDEX_SOURCE};
 use super::stream_cache::{PreparedStream, StreamCache, StreamResolver};
 use super::track::TrackKey;
@@ -75,7 +76,7 @@ const MIN_SYNC_SCORE: f64 = 0.6;
 const MAX_GENIUS_CANDIDATES: usize = 4;
 
 /// One word of a time-synced lyric, with timings supplied by the source.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimedWord {
     pub text: String,
@@ -84,7 +85,7 @@ pub struct TimedWord {
 }
 
 /// One line of a time-synced lyric. `words` is empty for line-only timing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimedLine {
     pub text: String,
@@ -287,27 +288,46 @@ pub struct MusicService {
     liked_pages: PageStore<String>,
     /// Optional live configuration of the public lyrics providers.
     config: Option<Arc<ConfigStore>>,
+    /// Persistent text cache. Tests and ABI fixtures keep it absent, so their
+    /// answers never depend on a file of the developer machine.
+    lyrics_cache: Option<Arc<LyricsCache>>,
     /// Local counters of provider calls; they never leave the application.
     meters: ProviderMeters,
 }
 
 impl MusicService {
     pub fn new(token_path: PathBuf) -> AppResult<Self> {
-        Self::build(token_path, None)
+        Self::build(token_path, None, None)
     }
 
     /// Creates the service with live feature flags. Tests keep using `new`,
     /// where both public providers stay enabled as before.
     pub fn with_config(token_path: PathBuf, config: Arc<ConfigStore>) -> AppResult<Self> {
-        Self::build(token_path, Some(config))
+        Self::build(token_path, Some(config), None)
     }
 
-    fn build(token_path: PathBuf, config: Option<Arc<ConfigStore>>) -> AppResult<Self> {
+    /// Creates the service with live flags and the persistent lyrics cache of
+    /// the shell. The cache is read on the first lyrics request, not here, so
+    /// a large document does not delay the startup of the window.
+    pub fn with_config_and_lyrics(
+        token_path: PathBuf,
+        config: Arc<ConfigStore>,
+        cache_path: PathBuf,
+    ) -> AppResult<Self> {
+        Self::build(token_path, Some(config), Some(cache_path))
+    }
+
+    fn build(
+        token_path: PathBuf,
+        config: Option<Arc<ConfigStore>>,
+        cache_path: Option<PathBuf>,
+    ) -> AppResult<Self> {
         let client = Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .user_agent("EWO-HUB/0.1 (Yandex Music module)")
             .build()
             .map_err(|err| crate::core::error::AppError::Config(format!("http client: {err}")))?;
+        let lyrics_cache = cache_path.map(|path| Arc::new(LyricsCache::open(path)));
         Ok(Self {
             client,
             token_path,
@@ -319,6 +339,7 @@ impl MusicService {
             hitmoz: Mutex::new(None),
             liked_pages: PageStore::new(),
             config,
+            lyrics_cache,
             meters: ProviderMeters::new(),
         })
     }
@@ -1156,105 +1177,152 @@ impl MusicService {
 
     /// Returns lyrics for a track.
     ///
-    /// Yandex is tried first, because it is the only source that covers the
-    /// Russian catalog well and it is tied to the track id, not to a name.
-    /// Generic indexes are used only when the track is an unambiguous original:
-    /// a remix, live version or cover would otherwise get someone else's text.
-    /// A missing text is a normal answer, not a broken player.
+    /// A found text is served from the persistent cache until the metadata of
+    /// the track changes. Yandex is tried first, because it is the only source
+    /// that covers the Russian catalog well and it is tied to the track id,
+    /// not to a name. Generic indexes are used only when the track is an
+    /// unambiguous original: a remix, live version or cover would otherwise
+    /// get someone else's text. A missing text is a normal answer, not a
+    /// broken player.
     pub fn lyrics(&self, args: &Value) -> Result<Value, ServiceError> {
-        let track_id = require_id(args, "trackId")?;
-        let source = lyrics_source(args);
-        let query = lyrics_query(
-            args.get("title").and_then(Value::as_str).unwrap_or_default(),
-            args.get("artist").and_then(Value::as_str).unwrap_or_default(),
-        );
-        let title = query.title;
-        let artist = query.artist;
-        let album = args
-            .get("album")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
-        let duration_ms = args
-            .get("durationMs")
-            .and_then(Value::as_i64)
-            .filter(|value| *value > 0);
+        let request = LyricsRequest::parse(args)?;
+        let basis = request.basis();
+        let key = request.key();
+        if let Some(cache) = self.lyrics_cache.as_ref() {
+            if let Some(cached) = cache.plain(&key, &basis) {
+                let source = cached.source.as_deref().unwrap_or_default();
+                if source.is_empty() || self.plain_source_enabled(source) {
+                    return Ok(lyrics_result(
+                        &request.track_id,
+                        source,
+                        cached.text.unwrap_or_default(),
+                        cached.note,
+                    ));
+                }
+            }
+        }
+        let result = self.fetch_lyrics(&request)?;
+        if let Some(cache) = self.lyrics_cache.as_ref() {
+            // A negative answer is worth remembering only when a provider was
+            // actually asked. With every public provider switched off, a track
+            // of another source has no one to answer, and a cached "nothing"
+            // would hide the lyrics for an hour after the provider is back.
+            let asked = request.source == YANDEX_SOURCE || !self.public_lyrics_order().is_empty();
+            if asked {
+                cache.store_plain(
+                    &key,
+                    &basis,
+                    result.get("source").and_then(Value::as_str),
+                    result.get("text").and_then(Value::as_str),
+                    result.get("note").and_then(Value::as_str),
+                );
+            }
+        }
+        Ok(result)
+    }
+
+    /// Checks whether a cached text still belongs to an enabled provider.
+    fn plain_source_enabled(&self, source: &str) -> bool {
+        source == "yandex" || self.public_lyrics_order().contains(&source)
+    }
+
+    fn fetch_lyrics(&self, request: &LyricsRequest) -> Result<Value, ServiceError> {
+        let track_id = request.track_id.as_str();
+        let title = request.title.as_str();
+        let artist = request.artist.as_str();
+        let album = request.album.as_deref();
+        let duration_ms = request.duration_ms;
 
         // The signed endpoint is keyed by id, so its text belongs to this very
         // track even when its title is a remix or a live recording. A track of
         // another source has no Yandex id: only the name based providers can
         // answer for it.
-        if source == YANDEX_SOURCE {
-            if let Ok(Some(text)) = self.yandex_lyrics(&track_id) {
-                return Ok(lyrics_result(&track_id, "yandex", text, None));
+        if request.source == YANDEX_SOURCE {
+            if let Ok(Some(text)) = self.yandex_lyrics(track_id) {
+                return Ok(lyrics_result(track_id, "yandex", text, None));
             }
         }
 
         // A short preview or an edited version cannot be told apart in a
         // name-based index. It is better to show no text than a wrong one.
-        let versioned = !lyrics_version_words(&title).is_empty()
+        let versioned = !lyrics_version_words(title).is_empty()
             || album
-                .as_deref()
                 .map(|value| !lyrics_version_words(value).is_empty())
                 .unwrap_or(false)
             || duration_ms.is_some_and(|value| value < 15_000);
         if versioned || title.is_empty() {
-            return Ok(lyrics_result(&track_id, "", String::new(), None));
+            return Ok(lyrics_result(track_id, "", String::new(), None));
         }
 
         for provider in self.public_lyrics_order() {
             let found = match provider {
                 "lyricsovh" => self
-                    .lyrics_ovh(&title, &artist)
+                    .lyrics_ovh(title, artist)
                     .ok()
                     .flatten()
                     .map(|text| ("lyricsovh", text)),
                 "genius" => self
-                    .genius_lyrics(&title, &artist, album.as_deref(), duration_ms)
+                    .genius_lyrics(title, artist, album, duration_ms)
                     .ok()
                     .flatten()
                     .map(|text| ("genius", text)),
                 _ => None,
             };
             if let Some((source, text)) = found {
-                return Ok(lyrics_result(&track_id, source, text, None));
+                return Ok(lyrics_result(track_id, source, text, None));
             }
         }
 
         // Source failures are not user-facing: the interface shows its normal
         // "no lyrics" state instead of an HTTP status from a third-party site.
-        Ok(lyrics_result(&track_id, "", String::new(), None))
+        Ok(lyrics_result(track_id, "", String::new(), None))
     }
 
     /// Returns time-coded lyrics for the karaoke mode.
     ///
-    /// Only sources that provide real timings are used here: Better Lyrics
-    /// (TTML syllables, QQ QRC words, Kugou LRC lines) and LRCLIB (LRC lines).
-    /// A plain text is never turned into fake karaoke.
+    /// A found answer is served from the persistent cache until the metadata
+    /// of the track changes. Only sources that provide real timings are used
+    /// here: Better Lyrics (TTML syllables, QQ QRC words, Kugou LRC lines) and
+    /// LRCLIB (LRC lines). A plain text is never turned into fake karaoke.
     pub fn timed_lyrics(&self, args: &Value) -> Result<Value, ServiceError> {
-        let track_id = require_id(args, "trackId")?;
-        let query = lyrics_query(
-            args.get("title").and_then(Value::as_str).unwrap_or_default(),
-            args.get("artist").and_then(Value::as_str).unwrap_or_default(),
-        );
-        let title = query.title;
-        let artist = query.artist;
-        let album = args
-            .get("album")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
-        let duration_ms = args
-            .get("durationMs")
-            .and_then(Value::as_i64)
-            .filter(|value| *value > 0);
-        let empty = json!({ "trackId": track_id, "source": Value::Null, "lines": [] });
+        let request = LyricsRequest::parse(args)?;
+        let basis = request.basis();
+        let key = request.key();
+        if let Some(cache) = self.lyrics_cache.as_ref() {
+            if let Some(cached) = cache.timed(&key, &basis) {
+                return Ok(match cached.source {
+                    Some(source) if !cached.lines.is_empty() => json!({
+                        "trackId": request.track_id,
+                        "source": source,
+                        "lines": cached.lines,
+                    }),
+                    _ => timed_empty(&request.track_id),
+                });
+            }
+        }
+        let result = self.fetch_timed_lyrics(&request)?;
+        if let Some(cache) = self.lyrics_cache.as_ref() {
+            let source = result.get("source").and_then(Value::as_str);
+            let lines: Vec<TimedLine> = result
+                .get("lines")
+                .cloned()
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or_default();
+            cache.store_timed(&key, &basis, source, &lines);
+        }
+        Ok(result)
+    }
 
-        let versioned = !lyrics_version_words(&title).is_empty()
+    fn fetch_timed_lyrics(&self, request: &LyricsRequest) -> Result<Value, ServiceError> {
+        let track_id = request.track_id.as_str();
+        let title = request.title.as_str();
+        let artist = request.artist.as_str();
+        let album = request.album.as_deref();
+        let duration_ms = request.duration_ms;
+        let empty = timed_empty(track_id);
+
+        let versioned = !lyrics_version_words(title).is_empty()
             || album
-                .as_deref()
                 .map(|value| !lyrics_version_words(value).is_empty())
                 .unwrap_or(false)
             || duration_ms.is_some_and(|value| value < 15_000);
@@ -1264,7 +1332,7 @@ impl MusicService {
         let seconds = duration_ms.map(|value| (value / 1000).clamp(1, 3600));
 
         if let Some((text, score)) =
-            self.better_lyrics_get("/getLyrics", &title, &artist, album.as_deref(), seconds)
+            self.better_lyrics_get("/getLyrics", title, artist, album, seconds)
         {
             if score.map(|value| value >= MIN_SYNC_SCORE).unwrap_or(true) {
                 let lines = parse_ttml_lyrics(&text);
@@ -1278,7 +1346,7 @@ impl MusicService {
             }
         }
         if let Some((text, _)) =
-            self.better_lyrics_get("/qq/getLyrics", &title, &artist, album.as_deref(), seconds)
+            self.better_lyrics_get("/qq/getLyrics", title, artist, album, seconds)
         {
             let lines = parse_qrc_lyrics(&text);
             if validate_timed_lines(&lines, duration_ms) {
@@ -1289,13 +1357,9 @@ impl MusicService {
                 }));
             }
         }
-        if let Some((text, _)) = self.better_lyrics_get(
-            "/kugou/getLyrics",
-            &title,
-            &artist,
-            album.as_deref(),
-            seconds,
-        ) {
+        if let Some((text, _)) =
+            self.better_lyrics_get("/kugou/getLyrics", title, artist, album, seconds)
+        {
             let lines = parse_lrc_lyrics(&text);
             if validate_timed_lines(&lines, duration_ms) {
                 return Ok(json!({
@@ -1306,13 +1370,11 @@ impl MusicService {
             }
         }
 
-        if let Some(result) =
-            self.unison_timed(&track_id, &title, &artist, album.as_deref(), duration_ms)
-        {
+        if let Some(result) = self.unison_timed(track_id, title, artist, album, duration_ms) {
             return Ok(result);
         }
 
-        if let Some(record) = self.lrclib_record(&title, &artist, album.as_deref(), seconds) {
+        if let Some(record) = self.lrclib_record(title, artist, album, seconds) {
             let record_title = record
                 .get("trackName")
                 .or_else(|| record.get("name"))
@@ -1324,11 +1386,11 @@ impl MusicService {
                 .unwrap_or_default();
             let record_album = record.get("albumName").and_then(Value::as_str);
             let record_duration = record.get("duration").and_then(Value::as_f64);
-            let matches = !lyrics_title_matches(record_title, &title)
-                || !lyrics_artist_matches(&artist, record_artist)
+            let matches = !lyrics_title_matches(record_title, title)
+                || !lyrics_artist_matches(artist, record_artist)
                 || record.get("instrumental").and_then(Value::as_bool) == Some(true)
                 || record_album
-                    .map(|value| !lyrics_album_matches(value, album.as_deref().unwrap_or(value)))
+                    .map(|value| !lyrics_album_matches(value, album.unwrap_or(value)))
                     .unwrap_or(false)
                 || record_duration
                     .zip(duration_ms)
@@ -2215,10 +2277,12 @@ impl MusicService {
             })?;
             // The catalogue answers with the files of its delivery network.
             // The adapter confirms that a file is a whole recording before it
-            // becomes a playable link.
+            // becomes a playable link. A forced resolve is how the player
+            // replaces a link that stopped working, so the stored link is
+            // skipped too.
             return self
                 .streams
-                .resolve(key, force, || service.prepare_stream(key.track_id()));
+                .resolve(key, force, || service.prepare_stream(key.track_id(), force));
         }
         if descriptor.id.as_str() != YANDEX_SOURCE {
             // A descriptor without an adapter branch is a programming error:
@@ -2602,6 +2666,10 @@ fn lyrics_result(track_id: &str, source: &str, text: String, note: Option<String
     }
 }
 
+fn timed_empty(track_id: &str) -> Value {
+    json!({ "trackId": track_id, "source": Value::Null, "lines": [] })
+}
+
 /// Builds the public lyrics.ovh lookup URL.
 ///
 /// The base path has no trailing slash on purpose: `path_segments_mut` keeps
@@ -2631,6 +2699,62 @@ fn lyrics_source(args: &Value) -> &str {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(YANDEX_SOURCE)
+}
+
+/// One parsed lyrics request of the window.
+struct LyricsRequest {
+    track_id: String,
+    source: String,
+    title: String,
+    artist: String,
+    album: Option<String>,
+    duration_ms: Option<i64>,
+}
+
+impl LyricsRequest {
+    fn parse(args: &Value) -> Result<Self, ServiceError> {
+        let track_id = require_id(args, "trackId")?;
+        let source = lyrics_source(args).to_string();
+        let query = lyrics_query(
+            args.get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            args.get("artist")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        );
+        let album = args
+            .get("album")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let duration_ms = args
+            .get("durationMs")
+            .and_then(Value::as_i64)
+            .filter(|value| *value > 0);
+        Ok(Self {
+            track_id,
+            source,
+            title: query.title,
+            artist: query.artist,
+            album,
+            duration_ms,
+        })
+    }
+
+    fn basis(&self) -> LyricsBasis {
+        LyricsBasis::new(
+            self.title.clone(),
+            self.artist.clone(),
+            self.album.clone(),
+            self.duration_ms,
+        )
+    }
+
+    fn key(&self) -> String {
+        LyricsCache::key(&self.source, &self.track_id)
+    }
 }
 
 /// The metadata a lyrics provider is asked for.
@@ -4082,7 +4206,10 @@ mod tests {
             "Ало я в мясо (Acoustic Version)"
         );
         // A number is not a site.
-        assert_eq!(lyrics_query("Ало я в мясо (2007)", "").title, "Ало я в мясо (2007)");
+        assert_eq!(
+            lyrics_query("Ало я в мясо (2007)", "").title,
+            "Ало я в мясо (2007)"
+        );
     }
 
     #[test]
@@ -4261,6 +4388,102 @@ plain: |-
             .expect("update");
         assert!(!service.genius_enabled());
         assert!(service.public_lyrics_order().is_empty());
+    }
+
+    #[test]
+    fn a_cached_text_is_served_after_a_restart() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!("project-hub-lyrics-service-{stamp}"));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("lyrics.json");
+        let key = LyricsCache::key("hitmoz", "abc123");
+        let basis = LyricsBasis::new("Song", "Artist", None, None);
+        {
+            let cache = LyricsCache::open(path.clone());
+            cache.store_plain(&key, &basis, Some("genius"), Some("First line"), None);
+        }
+
+        let config = Arc::new(ConfigStore::load(&dir).expect("config"));
+        let service =
+            MusicService::with_config_and_lyrics(dir.join("yandex-music.bin"), config, path)
+                .expect("music");
+        let answer = service
+            .lyrics(&json!({
+                "trackId": "abc123",
+                "source": "hitmoz",
+                "title": "Song",
+                "artist": "Artist",
+            }))
+            .expect("lyrics");
+        assert_eq!(answer["source"], "genius");
+        assert_eq!(answer["text"], "First line");
+    }
+
+    #[test]
+    fn a_cached_text_of_a_disabled_provider_is_not_served() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!("project-hub-lyrics-flags-{stamp}"));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config = Arc::new(ConfigStore::load(&dir).expect("config"));
+        let service =
+            MusicService::with_config(dir.join("yandex-music.bin"), config.clone()).expect("music");
+
+        assert!(service.plain_source_enabled("yandex"));
+        assert!(service.plain_source_enabled("genius"));
+        config
+            .update(|config| {
+                config.settings.lyrics_genius = false;
+            })
+            .expect("update");
+        assert!(service.plain_source_enabled("yandex"));
+        assert!(!service.plain_source_enabled("genius"));
+        assert!(!service.plain_source_enabled("unknown"));
+    }
+
+    #[test]
+    fn a_negative_answer_is_not_cached_when_no_provider_is_enabled() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!("project-hub-lyrics-off-{stamp}"));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config = Arc::new(ConfigStore::load(&dir).expect("config"));
+        config
+            .update(|config| {
+                config.settings.lyrics_ovh = false;
+                config.settings.lyrics_genius = false;
+            })
+            .expect("update");
+        let path = dir.join("lyrics.json");
+        let service = MusicService::with_config_and_lyrics(
+            dir.join("yandex-music.bin"),
+            config,
+            path.clone(),
+        )
+        .expect("music");
+
+        let answer = service
+            .lyrics(&json!({
+                "trackId": "abc123",
+                "source": "hitmoz",
+                "title": "Song",
+                "artist": "Artist",
+            }))
+            .expect("lyrics");
+        assert_eq!(answer["text"], Value::Null);
+
+        let cache = LyricsCache::open(path);
+        let key = LyricsCache::key("hitmoz", "abc123");
+        assert!(cache
+            .plain(&key, &LyricsBasis::new("Song", "Artist", None, None))
+            .is_none());
     }
 
     #[test]

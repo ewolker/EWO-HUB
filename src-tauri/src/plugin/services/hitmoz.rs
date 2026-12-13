@@ -9,16 +9,18 @@
 //! the shell never uploads anything and never writes to the catalogue.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::blocking::Client;
 use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, RANGE, REFERER};
 use reqwest::StatusCode;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::core::error::{AppError, AppResult};
 
+use super::local_store;
 use super::music::ServiceError;
 use super::source::HITMOZ_SOURCE;
 use super::stream_cache::PreparedStream;
@@ -31,6 +33,13 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const SEARCH_TTL: Duration = Duration::from_secs(600);
 /// How many search results are kept.
 const SEARCH_CAPACITY: usize = 24;
+/// Resolved file links are kept between runs: the delivery network serves a
+/// file by a stable address that names the recording, so a known link does not
+/// cost a page request and a probe on the next start.
+const LINKS_VERSION: u32 = 1;
+/// How many resolved links are kept. One entry is about two hundred bytes, so
+/// the whole cache stays a small document even when it is full.
+const LINKS_CAPACITY: usize = 512;
 /// The site returns more rows than the interface shows.
 const MAX_RESULTS: usize = 50;
 /// A page larger than this is refused instead of read into memory.
@@ -143,14 +152,53 @@ impl AudioInfo {
     }
 }
 
+/// A file link that the adapter already confirmed as a whole recording.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedLink {
+    url: String,
+    saved_at: i64,
+}
+
+/// The persistent part of the link cache.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LinkState {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    links: HashMap<String, CachedLink>,
+}
+
+impl Default for LinkState {
+    fn default() -> Self {
+        Self {
+            version: LINKS_VERSION,
+            links: HashMap::new(),
+        }
+    }
+}
+
 /// The HitMoz source of the shell.
 pub struct HitMozService {
     client: Client,
     cache: Mutex<HashMap<String, (Instant, Vec<HitMozTrack>)>>,
+    /// Where resolved links are kept between runs. `None` is an in-memory
+    /// adapter for tests and probes.
+    links_path: Option<PathBuf>,
+    links: Mutex<LinkState>,
 }
 
 impl HitMozService {
     pub fn new() -> AppResult<Self> {
+        Self::build(None)
+    }
+
+    /// Creates the adapter with a persistent cache of resolved file links.
+    pub fn with_cache(path: PathBuf) -> AppResult<Self> {
+        Self::build(Some(path))
+    }
+
+    fn build(links_path: Option<PathBuf>) -> AppResult<Self> {
         let client = Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .user_agent("EWO-HUB/1.0 (https://github.com/ewolker/EWO-HUB)")
@@ -165,10 +213,25 @@ impl HitMozService {
             .no_proxy()
             .build()
             .map_err(|err| AppError::Config(format!("http client: {err}")))?;
-        Ok(Self {
+        let mut links: LinkState = match links_path.as_deref() {
+            Some(path) => local_store::load(path)
+                .map_err(AppError::Config)?
+                .unwrap_or_default(),
+            None => LinkState::default(),
+        };
+        let changed = sanitize_links(&mut links);
+        let service = Self {
             client,
             cache: Mutex::new(HashMap::new()),
-        })
+            links_path,
+            links: Mutex::new(links),
+        };
+        if changed {
+            // A cache that cannot be rewritten is not a reason to disable the
+            // catalogue: the next resolve simply asks the site again.
+            let _ = service.save_links();
+        }
+        Ok(service)
     }
 
     /// The source identifier of this catalogue.
@@ -215,11 +278,19 @@ impl HitMozService {
 
     /// Resolves a track into a link that plays the whole recording.
     ///
+    /// A link that was confirmed earlier is returned without a request. A
+    /// forced resolve ignores the cache: the player asks for it when a stored
+    /// link stopped working, so a removed file must never be returned twice.
+    ///
     /// The page of the track lists several files. A cut of the track is
     /// skipped, and the first file that the delivery network confirms as a
     /// whole recording is used. Nothing is returned before the file answered.
-    pub fn prepare_stream(&self, track_id: &str) -> Result<PreparedStream, ServiceError> {
-        let (url, _) = self.resolve_file(track_id)?;
+    pub fn prepare_stream(
+        &self,
+        track_id: &str,
+        force: bool,
+    ) -> Result<PreparedStream, ServiceError> {
+        let url = self.resolve_link(track_id, force)?;
         Ok(PreparedStream {
             url,
             preview: false,
@@ -252,15 +323,21 @@ impl HitMozService {
     /// whole recording before it is handed out, so a cut is never offered as
     /// a download.
     pub fn download_link(&self, track_id: &str) -> Result<String, ServiceError> {
-        self.resolve_file(track_id).map(|(url, _)| url)
+        self.resolve_link(track_id, false)
     }
 
     /// Finds the file of a track and confirms that it is a whole recording.
     ///
     /// The page of the track is read once: it holds both the metadata and the
-    /// files of the delivery network.
-    fn resolve_file(&self, track_id: &str) -> Result<(String, HitMozTrack), ServiceError> {
+    /// files of the delivery network. A confirmed link is remembered, so the
+    /// next play of the same track does not touch the site.
+    fn resolve_link(&self, track_id: &str, force: bool) -> Result<String, ServiceError> {
         let id = valid_track_id(track_id)?;
+        if !force {
+            if let Some(url) = self.cached_link(&id) {
+                return Ok(url);
+            }
+        }
         let html = self.get(&format!("{SITE}/song/{id}"))?;
         let track = parse_track_page(&html, &id).ok_or_else(|| {
             ServiceError::new("not_found", "HitMoz has no track with this identifier")
@@ -271,7 +348,8 @@ impl HitMozService {
             }
             match self.probe(&link) {
                 Ok(info) if info.is_whole_recording(track.duration_ms) => {
-                    return Ok((link, track));
+                    self.remember_link(&id, &link);
+                    return Ok(link);
                 }
                 Ok(_) => continue,
                 Err(_) => continue,
@@ -281,6 +359,56 @@ impl HitMozService {
             "unavailable",
             "HitMoz has no whole recording of this track",
         ))
+    }
+
+    fn links(&self) -> MutexGuard<'_, LinkState> {
+        self.links
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn cached_link(&self, track_id: &str) -> Option<String> {
+        self.links()
+            .links
+            .get(track_id)
+            .map(|entry| entry.url.clone())
+    }
+
+    fn remember_link(&self, track_id: &str, url: &str) {
+        let mut state = self.links();
+        state.version = LINKS_VERSION;
+        if state.links.len() >= LINKS_CAPACITY && !state.links.contains_key(track_id) {
+            let oldest = state
+                .links
+                .iter()
+                .min_by_key(|(_, entry)| entry.saved_at)
+                .map(|(id, _)| id.clone());
+            if let Some(oldest) = oldest {
+                state.links.remove(&oldest);
+            }
+        }
+        state.links.insert(
+            track_id.to_string(),
+            CachedLink {
+                url: url.to_string(),
+                saved_at: now_ms(),
+            },
+        );
+        let snapshot = state.clone();
+        drop(state);
+        if let Some(path) = self.links_path.as_ref() {
+            // A play must not fail because the cache is read-only. The next
+            // run simply resolves the track again.
+            let _ = local_store::save(path, &snapshot, "the HitMoz links");
+        }
+    }
+
+    fn save_links(&self) -> Result<(), ServiceError> {
+        let Some(path) = self.links_path.as_ref() else {
+            return Ok(());
+        };
+        let snapshot = self.links().clone();
+        local_store::save(path, &snapshot, "the HitMoz links")
     }
 
     /// Reads a page of the site.
@@ -390,6 +518,49 @@ fn valid_track_id(track_id: &str) -> Result<String, ServiceError> {
         ));
     }
     Ok(id.to_string())
+}
+
+/// Checks a link before it is kept or reused.
+///
+/// The link comes from the catalogue itself, but the cache is a file on disk:
+/// a damaged or edited entry must not turn into a source of playback.
+fn valid_cached_link(url: &str) -> bool {
+    url.len() <= 2048
+        && url.starts_with("https://")
+        && url.ends_with(".mp3")
+        && !url
+            .chars()
+            .any(|value| value.is_control() || value.is_whitespace())
+}
+
+/// Drops entries that no longer look like a file link and caps the cache.
+/// Returns true when the stored document changed.
+fn sanitize_links(state: &mut LinkState) -> bool {
+    let changed = state.version != LINKS_VERSION;
+    state.version = LINKS_VERSION;
+    let before = state.links.len();
+    state
+        .links
+        .retain(|id, entry| valid_track_id(id).is_ok() && valid_cached_link(&entry.url));
+    if state.links.len() > LINKS_CAPACITY {
+        let mut order: Vec<(String, i64)> = state
+            .links
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.saved_at))
+            .collect();
+        order.sort_by_key(|(_, saved_at)| *saved_at);
+        for (id, _) in order.into_iter().take(state.links.len() - LINKS_CAPACITY) {
+            state.links.remove(&id);
+        }
+    }
+    changed || state.links.len() != before
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default()
 }
 
 /// Puts the rows that match the query first.
@@ -585,7 +756,8 @@ fn parse_duration(value: &str) -> Option<i64> {
 fn parse_track_page(html: &str, id: &str) -> Option<HitMozTrack> {
     let title = element_text(html, "song-title\">").unwrap_or_default();
     let artist = element_text(html, "song-artist\">").unwrap_or_default();
-    let duration_ms = element_text(html, "song-duration\">").and_then(|value| parse_duration(&value));
+    let duration_ms =
+        element_text(html, "song-duration\">").and_then(|value| parse_duration(&value));
     Some(HitMozTrack {
         source: HITMOZ_SOURCE.to_string(),
         id: id.to_string(),
@@ -831,5 +1003,81 @@ mod tests {
         assert_eq!(unescape("&#39;quoted&#39;"), "'quoted'");
         assert_eq!(unescape("&#x27;quoted&#x27;"), "'quoted'");
         assert_eq!(unescape("&unknown;"), "&unknown;");
+    }
+
+    fn temp_file(name: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!("project-hub-hitmoz-{name}-{stamp}"));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir.join("hitmoz_links.json")
+    }
+
+    #[test]
+    fn a_confirmed_link_survives_a_restart() {
+        let path = temp_file("restart");
+        {
+            let service = HitMozService::with_cache(path.clone()).expect("service");
+            service.remember_link("16854308", "https://dw1.hitmos.fm/a/b.mp3");
+            assert_eq!(
+                service.cached_link("16854308").as_deref(),
+                Some("https://dw1.hitmos.fm/a/b.mp3")
+            );
+        }
+        let reopened = HitMozService::with_cache(path).expect("reopen");
+        assert_eq!(
+            reopened.cached_link("16854308").as_deref(),
+            Some("https://dw1.hitmos.fm/a/b.mp3")
+        );
+    }
+
+    #[test]
+    fn a_damaged_link_cache_is_moved_aside() {
+        let path = temp_file("corrupt");
+        std::fs::write(&path, b"{oops").expect("write");
+        let service = HitMozService::with_cache(path.clone()).expect("open");
+        assert!(service.cached_link("1").is_none());
+        assert!(path.with_extension("corrupt.json").exists());
+    }
+
+    #[test]
+    fn a_link_that_is_not_a_file_is_dropped() {
+        let mut state = LinkState::default();
+        state.links.insert(
+            "1".to_string(),
+            CachedLink {
+                url: "file:///c:/evil.mp3".to_string(),
+                saved_at: 1,
+            },
+        );
+        state.links.insert(
+            "2".to_string(),
+            CachedLink {
+                url: "https://dw1.hitmos.fm/a/b.mp3".to_string(),
+                saved_at: 2,
+            },
+        );
+        assert!(sanitize_links(&mut state));
+        assert!(!state.links.contains_key("1"));
+        assert!(state.links.contains_key("2"));
+    }
+
+    #[test]
+    fn the_link_cache_keeps_the_newest_entries() {
+        let mut state = LinkState::default();
+        for index in 0..=LINKS_CAPACITY {
+            state.links.insert(
+                index.to_string(),
+                CachedLink {
+                    url: format!("https://dw1.hitmos.fm/{index}.mp3"),
+                    saved_at: index as i64,
+                },
+            );
+        }
+        assert!(sanitize_links(&mut state));
+        assert_eq!(state.links.len(), LINKS_CAPACITY);
+        assert!(!state.links.contains_key("0"));
     }
 }

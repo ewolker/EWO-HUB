@@ -1359,7 +1359,19 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
     if let Some(kind) = action.strip_prefix("type:") {
         state.insert("search_type".to_string(), json!(kind));
         state.insert("page".to_string(), json!(0));
-        if !text_of(state, "query").trim().is_empty() {
+        if kind == "hitmoz" {
+            // The external catalogue is searched by the host: the module only
+            // marks the mode and leaves the single search field to the shell.
+            state.insert(
+                "searched".to_string(),
+                json!(!text_of(state, "query").trim().is_empty()),
+            );
+            state.insert(
+                "last_query".to_string(),
+                json!(text_of(state, "query").trim().to_string()),
+            );
+            set_view(state, "search");
+        } else if !text_of(state, "query").trim().is_empty() {
             run_search(state);
         } else {
             set_view(state, "search");
@@ -1373,6 +1385,9 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
         let query = query.trim().to_string();
         state.insert("query".to_string(), json!(query));
         state.insert("page".to_string(), json!(0));
+        // The shell search always means the account catalogue, even when the
+        // previous query was sent to HitMoz.
+        state.insert("search_type".to_string(), json!("all"));
         set_view(state, "search");
         run_search(state);
         return;
@@ -1380,18 +1395,32 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
 
     if action == "search" {
         state.insert("page".to_string(), json!(0));
+        if text_of(state, "search_type") == "hitmoz" {
+            let query = text_of(state, "query").trim().to_string();
+            if query.is_empty() {
+                set_error(state, "enter a search query");
+                return;
+            }
+            state.insert("searched".to_string(), json!(true));
+            state.insert("last_query".to_string(), json!(query));
+            set_view(state, "search");
+            return;
+        }
         run_search(state);
         return;
     }
-    if action == "page:next" {
+    if action == "page:next" || action == "page:prev" {
+        if text_of(state, "search_type") == "hitmoz" {
+            // The host renders one page of the external catalogue.
+            return;
+        }
         let page = number_of(state, "page");
-        state.insert("page".to_string(), json!(page + 1));
-        run_search(state);
-        return;
-    }
-    if action == "page:prev" {
-        let page = number_of(state, "page");
-        state.insert("page".to_string(), json!(page.saturating_sub(1)));
+        let next = if action == "page:next" {
+            page + 1
+        } else {
+            page.saturating_sub(1)
+        };
+        state.insert("page".to_string(), json!(next));
         run_search(state);
         return;
     }
@@ -1643,7 +1672,16 @@ fn build_ui(request: &Request, state: &Map<String, Value>) -> Value {
         "playlist" => children.push(detail_panel(request, state, "playlist")),
         _ => {
             children.push(search_panel(request, state));
-            children.push(results_panel(request, state));
+            if text_of(state, "search_type") == "hitmoz" {
+                // One search field, one extra type button. The shell renders
+                // the external catalogue under the same query.
+                children.push(json!({
+                    "type": "catalogSearch",
+                    "query": text_of(state, "query"),
+                }));
+            } else {
+                children.push(results_panel(request, state));
+            }
         }
     }
 
@@ -2413,6 +2451,7 @@ fn search_panel(request: &Request, state: &Map<String, Value>) -> Value {
         ("artist", tr(lang, "artists", "исполнители")),
         ("album", tr(lang, "albums", "альбомы")),
         ("playlist", tr(lang, "playlists", "плейлисты")),
+        ("hitmoz", "hitmoz"),
     ];
     let mut buttons: Vec<Value> = types
         .iter()

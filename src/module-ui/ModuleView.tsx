@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactElement } from "react";
 
 import { Icon } from "../components/Icon";
+import { CatalogSearch } from "../components/CatalogSearch";
 import { MusicCollection } from "../components/MusicCollection";
 import { TrackActions } from "../components/TrackRow";
 import { useI18n } from "../i18n";
@@ -455,6 +456,9 @@ function renderNode(node: UiNode, handlers: Handlers): ReactElement {
           onModuleAction={(action) => handlers.onAction(action)}
         />
       );
+
+    case "catalogSearch":
+      return <CatalogSearch query={node.query} />;
 
     case "track":
       return (

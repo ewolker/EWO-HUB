@@ -698,6 +698,15 @@ export interface UiCollection extends UiBase {
   section?: "all" | "liked" | "playlists" | "local";
 }
 
+/**
+ * Host-rendered HitMoz catalogue under the module search field. The module
+ * passes the shared query and never receives files or network handles.
+ */
+export interface UiCatalogSearch extends UiBase {
+  type: "catalogSearch";
+  query?: string;
+}
+
 /** One row of a track list. */
 export interface UiTrack extends UiBase {
   type: "track";
@@ -745,5 +754,6 @@ export type UiNode =
   | UiShelf
   | UiCard
   | UiCollection
+  | UiCatalogSearch
   | UiTrack
   | UiTimedLyrics;

@@ -13,6 +13,7 @@ pub mod local_query;
 pub mod local_roots;
 pub mod local_scan;
 pub mod local_store;
+pub(crate) mod lyrics_cache;
 pub mod media;
 pub mod music;
 pub(crate) mod provider_meters;

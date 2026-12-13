@@ -28,19 +28,6 @@ export type Route =
   | { name: "home" | "modules" | "store" | "settings" }
   | { name: "module"; id: string; action?: string; token?: number };
 
-/**
- * A lookup in the external catalogue, asked by the player.
- *
- * The catalogue belongs to the core, not to a module: a click on an artist
- * name travels through the shell state and is answered by the collection.
- */
-export interface CollectionSearchRequest {
-  query: string;
-  mode: "title" | "artist";
-  /** Grows with every request, so the same query is never swallowed twice. */
-  requestId: number;
-}
-
 export type ToastAction = { label: string; run: () => void };
 export type ToastTone = "error" | "ok";
 
@@ -99,10 +86,6 @@ interface HubContextValue {
   setDockTab: (tab: "text" | "queue") => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
   setSidebarWidth: (width: number) => void;
-  /** A pending lookup in the external catalogue. */
-  collectionSearch: CollectionSearchRequest | null;
-  requestCollectionSearch: (query: string, mode: "title" | "artist") => void;
-  clearCollectionSearch: () => void;
 }
 
 const HubContext = createContext<HubContextValue | null>(null);
@@ -134,8 +117,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [toastTone, setToastTone] = useState<ToastTone>("error");
   const [overlay, setOverlay] = useState<"palette" | null>(null);
   const [transportPlaying, setTransportPlaying] = useState(false);
-  const [collectionSearch, setCollectionSearch] = useState<CollectionSearchRequest | null>(null);
-  const searchCounter = useRef(0);
   const playbackToggle = useRef<(() => void) | null>(null);
   const settingsTimer = useRef<number | null>(null);
   const pendingSettings = useRef<Settings | null>(null);
@@ -358,21 +339,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const navigate = useCallback((next: Route) => setRoute(next), []);
 
-  /**
-   * Asks the collection to look a query up in the external catalogue.
-   *
-   * The player owns the click on an artist name, the core owns the catalogue,
-   * so the request is shell state: no module action and no module data.
-   */
-  const requestCollectionSearch = useCallback((query: string, mode: "title" | "artist") => {
-    const trimmed = query.trim();
-    if (!trimmed) return;
-    searchCounter.current += 1;
-    setCollectionSearch({ query: trimmed, mode, requestId: searchCounter.current });
-  }, []);
-
-  const clearCollectionSearch = useCallback(() => setCollectionSearch(null), []);
-
   useEffect(() => {
     let cancelled = false;
 
@@ -479,9 +445,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setDockTab,
       setSidebarCollapsed,
       setSidebarWidth,
-      collectionSearch,
-      requestCollectionSearch,
-      clearCollectionSearch,
     }),
     [
       info,
@@ -526,9 +489,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setDockTab,
       setSidebarCollapsed,
       setSidebarWidth,
-      collectionSearch,
-      requestCollectionSearch,
-      clearCollectionSearch,
     ],
   );
 

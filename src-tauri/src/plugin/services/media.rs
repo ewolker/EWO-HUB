@@ -50,6 +50,8 @@ fn like_snapshot(track: &MediaTrack) -> LikeSnapshot {
         album: track.album.clone(),
         duration_ms: track.duration_ms,
         cover_url: track.cover_url.clone(),
+        // The track was playing, so the row of the like stays playable.
+        available: track.available,
     }
 }
 

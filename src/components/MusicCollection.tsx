@@ -34,10 +34,6 @@ type Availability = "all" | "available" | "unavailable";
  */
 const PAGE = 300;
 const LIKED_PAGE = 100;
-/** Rows of the catalogue for one query. */
-const CATALOG_LIMIT = 30;
-/** Rows of one artist: the site answers with a mixed ranking of fifty rows. */
-const CATALOG_ARTIST_LIMIT = 50;
 
 interface EditorState {
   track: LocalTrack;
@@ -216,7 +212,7 @@ export function MusicCollection({
   onModuleAction?: (action: string) => void;
 }) {
   const { t, locale } = useI18n();
-  const { media, notify, collectionSearch, clearCollectionSearch } = useHub();
+  const { media, notify } = useHub();
   const [snapshot, setSnapshot] = useState<CollectionSnapshot | null>(null);
   const [section, setSection] = useState<Section>(normalizeSection(initialSection));
   const [search, setSearch] = useState("");
@@ -247,10 +243,6 @@ export function MusicCollection({
   const [detailsTrack, setDetailsTrack] = useState<CollectionTrack | null>(null);
   const [detailsLocal, setDetailsLocal] = useState<LocalTrack | null>(null);
 
-  const [catalogMode, setCatalogMode] = useState<"title" | "artist">("title");
-  const [catalogQuery, setCatalogQuery] = useState("");
-  const [catalogTracks, setCatalogTracks] = useState<CollectionTrack[]>([]);
-  const [catalogSearched, setCatalogSearched] = useState(false);
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
   const [newPlaylistName, setNewPlaylistName] = useState("");
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -515,28 +507,16 @@ export function MusicCollection({
     void loadLikedPage();
   };
 
-  // The catalogue rows join the rows of the collection in one list. The
-  // star next to the title names the source, so a recording of the external
-  // catalogue is never mistaken for a record of the account.
-  const mergedTracks = useMemo(() => {
-    if (section !== "all") return sectionTracks;
-    const known = new Set(sectionTracks.map(collectionKey));
-    return [
-      ...sectionTracks,
-      ...catalogTracks.filter((track) => !known.has(collectionKey(track))),
-    ];
-  }, [section, sectionTracks, catalogTracks]);
-
   const startPlay = useCallback(
     (track: CollectionTrack) => {
-      const list = section === "playlists" ? selectedItems : mergedTracks;
+      const list = section === "playlists" ? selectedItems : sectionTracks;
       const index = list.findIndex((item) => sameTrack(item, track));
       if (index < 0) return;
       void run(`play:${collectionKey(track)}`, async () => {
         await hub.playCollectionTracks(list, index);
       });
     },
-    [mergedTracks, run, section, selectedItems],
+    [run, section, sectionTracks, selectedItems],
   );
 
   const queueTrack = useCallback(
@@ -554,71 +534,6 @@ export function MusicCollection({
         const updated = await hub.setCollectionLike(track, !track.liked);
         likeOverrides.current.set(collectionKey(updated), updated.liked);
         setSnapshot((current) => (current ? patchLike(current, updated) : current));
-      });
-    },
-    [run],
-  );
-
-  /**
-   * Asks the external catalogue for recordings that are not in the account.
-   *
-   * The request goes to the core: the interface never talks to the site and
-   * never sees its markup. The rows are candidates, the file behind a row is
-   * confirmed as a whole recording when the track is played.
-   */
-  const searchCatalog = useCallback(
-    (query: string, mode: "title" | "artist") => {
-      const trimmed = query.trim();
-      if (!trimmed) return;
-      void run("hitmoz-search", async () => {
-        const tracks = await hub.searchHitmoz(
-          trimmed,
-          mode,
-          mode === "artist" ? CATALOG_ARTIST_LIMIT : CATALOG_LIMIT,
-        );
-        if (!mounted.current) return;
-        setCatalogTracks(tracks);
-        setCatalogQuery(trimmed);
-        setCatalogMode(mode);
-        setCatalogSearched(true);
-      });
-    },
-    [run],
-  );
-
-  /**
-   * The player can ask for the recordings of an artist.
-   *
-   * The request belongs to the shell, so the collection takes it, opens the
-   * list of all tracks and answers with the catalogue of the core.
-   */
-  useEffect(() => {
-    if (!collectionSearch) return;
-    const request = collectionSearch;
-    clearCollectionSearch();
-    setSection("all");
-    setSearch(request.query);
-    setGenreFilter("");
-    searchCatalog(request.query, request.mode);
-  }, [collectionSearch, clearCollectionSearch, searchCatalog]);
-
-  /** Opens the file of a row of the external catalogue. */
-  const openExternalFile = useCallback(
-    (track: CollectionTrack) => {
-      void run(`hitmoz-file:${track.id}`, async () => {
-        const url = await hub.hitmozDownload(track.id);
-        await hub.openExternal(url);
-      });
-    },
-    [run],
-  );
-
-  /** Opens the page of a row on the site of the catalogue. */
-  const openExternalPage = useCallback(
-    (track: CollectionTrack) => {
-      void run(`hitmoz-page:${track.id}`, async () => {
-        const url = await hub.hitmozPage(track.id);
-        await hub.openExternal(url);
       });
     },
     [run],
@@ -997,28 +912,6 @@ export function MusicCollection({
       onAddToPlaylist={addToPlaylist}
       onCreatePlaylist={createPlaylistWithTrack}
       onEditLocal={track.source === "local" ? openEditor : undefined}
-      extras={
-        track.source === "hitmoz" ? (
-          <>
-            <button
-              type="button"
-              className="track-menu-item"
-              onClick={() => openExternalFile(track)}
-              disabled={busy !== null}
-            >
-              {t("collection.catalog.download")}
-            </button>
-            <button
-              type="button"
-              className="track-menu-item"
-              onClick={() => openExternalPage(track)}
-              disabled={busy !== null}
-            >
-              {t("collection.catalog.openPage")}
-            </button>
-          </>
-        ) : undefined
-      }
     />
   );
 
@@ -1136,11 +1029,6 @@ export function MusicCollection({
                   placeholder={t("collection.search")}
                   aria-label={t("collection.search")}
                   onChange={(event) => setSearch(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" && section === "all") {
-                      searchCatalog(search, catalogMode);
-                    }
-                  }}
                 />
                 {section !== "playlists" || selectedPlaylist ? (
                   <select
@@ -1172,70 +1060,20 @@ export function MusicCollection({
                     <option value="unavailable">{t("local.filterUnavailable")}</option>
                   </select>
                 ) : null}
-                {section === "all" ? (
-                  <>
-                    <select
-                      className="select"
-                      value={catalogMode}
-                      aria-label={t("collection.catalog.mode")}
-                      onChange={(event) =>
-                        setCatalogMode(event.target.value as "title" | "artist")
-                      }
-                    >
-                      <option value="title">{t("collection.catalog.byTitle")}</option>
-                      <option value="artist">{t("collection.catalog.byArtist")}</option>
-                    </select>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-accent"
-                      onClick={() => searchCatalog(search, catalogMode)}
-                      disabled={busy !== null || !search.trim()}
-                      title={t("collection.catalog.note")}
-                    >
-                      {t("collection.catalog.find")}
-                    </button>
-                  </>
-                ) : null}
               </div>
             ) : null}
 
             {section === "all" ? (
-              <>
-                {busy === "hitmoz-search" ? (
-                  <div className="collection-page-status mono-sm faint">
-                    {t("collection.catalog.searching")}
+              sectionTracks.length === 0 ? (
+                <div className="ui-empty">{emptyMessage}</div>
+              ) : (
+                <>
+                  <div className="track-list">
+                    {sectionTracks.slice(0, visibleCount).map((track) => renderTrack(track))}
                   </div>
-                ) : null}
-                {catalogSearched && catalogTracks.length === 0 && busy !== "hitmoz-search" ? (
-                  <p className="collection-note mono-sm faint">
-                    {t("collection.catalog.empty", { query: catalogQuery })}
-                  </p>
-                ) : null}
-                {catalogTracks.length > 0 ? (
-                  <p className="collection-note mono-sm faint">
-                    {t("collection.catalog.found", {
-                      count: catalogTracks.length,
-                      query: catalogQuery,
-                    })}
-                  </p>
-                ) : null}
-                {sectionTracks.length === 0 && catalogTracks.length === 0 ? (
-                  <div className="ui-empty">{emptyMessage}</div>
-                ) : (
-                  <>
-                    <div className="track-list">
-                      {sectionTracks.slice(0, visibleCount).map((track) => renderTrack(track))}
-                      {catalogTracks.map((track) => {
-                        const override = likeOverrides.current.get(collectionKey(track));
-                        return renderTrack(
-                          override === undefined ? track : { ...track, liked: override },
-                        );
-                      })}
-                    </div>
-                    {moreRows(sectionTracks.length)}
-                  </>
-                )}
-              </>
+                  {moreRows(sectionTracks.length)}
+                </>
+              )
             ) : null}
 
             {section === "liked" ? (

@@ -115,7 +115,14 @@ fn main() {
             };
             for (index, row) in targets.iter().enumerate() {
                 checked += 1;
-                match check_row(&service, &client, &strict, &row.id, row.duration_ms, index == 0) {
+                match check_row(
+                    &service,
+                    &client,
+                    &strict,
+                    &row.id,
+                    row.duration_ms,
+                    index == 0,
+                ) {
                     Ok(true) => {}
                     Ok(false) => broken += 1,
                     Err(err) => {
@@ -204,12 +211,15 @@ fn check_row(
     // the track it belongs to.
     // A file of the catalogue starts with a tag that can hold a picture, so
     // the first frame of the audio is read from a larger block.
-    let head = read_range(client, &url, 0, 65_535).map_err(|err| format!("cannot read the head: {err}"))?;
+    let head = read_range(client, &url, 0, 65_535)
+        .map_err(|err| format!("cannot read the head: {err}"))?;
     if let Some(estimated) = file_duration_ms(&head, total) {
         println!("   mpeg: {estimated} ms from the size of {total} bytes");
         if let Some(expected) = duration_ms {
             let difference = (estimated - expected).abs();
-            println!("   duration: catalogue {expected} ms | file {estimated} ms | {difference} ms off");
+            println!(
+                "   duration: catalogue {expected} ms | file {estimated} ms | {difference} ms off"
+            );
             // A file of a lower bitrate is shorter, a variable bitrate makes
             // it longer. A cut of the track is far below both bounds.
             if estimated < expected * 70 / 100 || estimated > expected * 130 / 100 {
@@ -266,7 +276,10 @@ fn check_row(
         .header(RANGE, "bytes=0-1")
         .send()
         .map_err(|err| format!("cannot check the redirect: {err}"))?;
-    println!("   redirect check: {} (no redirect expected)", response.status().as_u16());
+    println!(
+        "   redirect check: {} (no redirect expected)",
+        response.status().as_u16()
+    );
 
     Ok(ok)
 }

@@ -82,7 +82,12 @@ pub async fn search_hitmoz(
     blocking(move || {
         service
             .search(&query, mode, limit)
-            .map(|tracks| tracks.into_iter().map(CollectionTrack::from_hitmoz).collect())
+            .map(|tracks| {
+                tracks
+                    .into_iter()
+                    .map(CollectionTrack::from_hitmoz)
+                    .collect()
+            })
             .map_err(command_error)
     })
     .await

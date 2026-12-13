@@ -94,14 +94,19 @@ impl AppContext {
 
         // The music credential lives outside the module sandbox and is bound
         // to the Windows user profile through DPAPI.
-        let music = Arc::new(MusicService::with_config(
+        let music = Arc::new(MusicService::with_config_and_lyrics(
             data_dir.join("secrets").join("yandex-music.bin"),
             config.clone(),
+            music_dir.join("lyrics.json"),
         )?);
         // The HitMoz catalogue is an external source of whole recordings.
         // It needs no account and no module, so the adapter is attached to
-        // the shared player right here.
-        let hitmoz = Arc::new(HitMozService::new()?);
+        // the shared player right here. Confirmed file links are kept in the
+        // music directory: the delivery network serves them by a stable
+        // address, so a known track starts without a page request.
+        let hitmoz = Arc::new(HitMozService::with_cache(
+            music_dir.join("hitmoz_links.json"),
+        )?);
         music.attach_hitmoz(hitmoz.clone());
         // Likes of the local library and future providers live in the shell,
         // never in the Yandex account and never inside a module sandbox.

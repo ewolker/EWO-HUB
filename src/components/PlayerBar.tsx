@@ -83,7 +83,6 @@ export function PlayerBar() {
     setPlayback,
     setDockOpen,
     setDockTab,
-    requestCollectionSearch,
   } = useHub();
   const [previousVolume, setPreviousVolume] = useState(volume || 0.8);
   const [hoverSeek, setHoverSeek] = useState<number | null>(null);
@@ -420,16 +419,15 @@ export function PlayerBar() {
   };
 
   /**
-   * Opens every recording of an artist in the collection.
+   * Opens the recordings of an artist on the search page of the module.
    *
    * The Yandex catalogue knows its artists by id, so the module renders the
-   * artist page itself. The external catalogue has no ids: the shell asks the
-   * core for the recordings of that name and opens the collection with them.
+   * artist page itself. The external catalogue has no ids: its artist is a
+   * plain search query on the same page.
    */
   const openArtistInCatalog = (artist: string) => {
     if (!musicModule) return;
-    requestCollectionSearch(artist, "artist");
-    openInModule("tab:library");
+    openInModule(`search:${artist}`);
   };
 
   const describeRecovery = (status: RecoveryStatus): string => {

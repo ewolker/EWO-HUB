@@ -90,7 +90,8 @@ impl LikedOrder {
             return Ok(());
         };
         let snapshot = self.lock().clone();
-        local_store::save(path, &snapshot, "the like order").map_err(|err| AppError::Config(err.message))
+        local_store::save(path, &snapshot, "the like order")
+            .map_err(|err| AppError::Config(err.message))
     }
 
     /// The moment of the like, if the shell knows it.

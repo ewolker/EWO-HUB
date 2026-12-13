@@ -211,6 +211,7 @@ pub async fn get_track_timed_lyrics(
     artist: Option<String>,
     album: Option<String>,
     duration_ms: Option<i64>,
+    source: Option<String>,
 ) -> AppResult<Value> {
     let music = context.inner().music.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -221,6 +222,7 @@ pub async fn get_track_timed_lyrics(
                 "artist": artist,
                 "album": album,
                 "durationMs": duration_ms,
+                "source": source,
             }))
             .map_err(|err| AppError::plugin(err.message))
     })
