@@ -1,4 +1,4 @@
-//! Yandex Music for EWO HUB.
+//! EWO MUSIC for EWO HUB.
 //!
 //! The module owns only the interface logic. Every privileged operation goes
 //! through the host: `music:yandex` for the account and the catalog, and
@@ -20,6 +20,7 @@ const LIKED_PAGE: usize = 100;
 const DETAIL_LIMIT: usize = 200;
 const HOME_CARDS: usize = 12;
 const WAVE_STATION: &str = "user:onyourwave";
+const MIX_STATION: &str = "ewo:mix";
 const WAVE_BATCH_LIMIT: usize = 12;
 /// Page size of the listening history, bounded by the host page contract.
 const HISTORY_PAGE: usize = 100;
@@ -304,6 +305,7 @@ fn track_from_media(track: &Value) -> Value {
         "albumId": track.get("albumId").cloned().unwrap_or(Value::Null),
         "coverUrl": track.get("coverUrl").cloned().unwrap_or(Value::Null),
         "durationMs": track.get("durationMs").cloned().unwrap_or(Value::Null),
+        "version": track.get("version").cloned().unwrap_or(Value::Null),
         "available": true,
         "preview": false,
     })
@@ -347,14 +349,15 @@ fn refresh_status(request: &Request, state: &mut Map<String, Value>, force: bool
             } else {
                 // Downloads and EWO HUB playlists stay available without an
                 // account; only Yandex pages fall back to the auth panel.
-                if !is_collection_view(&text_of(state, "view")) {
+                if !is_collection_view(text_of(state, "view")) && text_of(state, "view") != "search"
+                {
                     set_view(state, "auth");
                 }
                 state.insert("auth".to_string(), Value::Null);
             }
         }
         Err(err) => {
-            if !bool_of(state, "connected") {
+            if !bool_of(state, "connected") && text_of(state, "view") != "search" {
                 set_view(state, "auth");
             }
             set_error(state, err);
@@ -443,12 +446,20 @@ fn take_tracks(mut value: Value) -> Value {
     value
 }
 
+fn clear_search_results(state: &mut Map<String, Value>) {
+    let cache = cache_mut(state);
+    for key in ["tracks", "artists", "albums", "searchPlaylists"] {
+        cache.remove(key);
+    }
+}
+
 fn run_search(state: &mut Map<String, Value>) {
     let query = text_of(state, "query").trim().to_string();
     if query.is_empty() {
         set_error(state, "enter a search query");
         return;
     }
+    clear_search_results(state);
     state.insert("searched".to_string(), json!(true));
     state.insert("last_query".to_string(), json!(query.clone()));
     let kind = {
@@ -473,7 +484,7 @@ fn run_search(state: &mut Map<String, Value>) {
             cache.insert("tracks".to_string(), json!(tracks));
             cache.insert("artists".to_string(), json!(artists));
             cache.insert("albums".to_string(), json!(albums));
-            cache.insert("playlists".to_string(), json!(playlists));
+            cache.insert("searchPlaylists".to_string(), json!(playlists));
             set_view(state, "search");
         }
         Err(err) => set_error(state, err),
@@ -710,6 +721,9 @@ fn sync_liked_from_media(request: &Request, state: &mut Map<String, Value>) {
     let Some(track) = snapshot.get("track").filter(|track| !track.is_null()) else {
         return;
     };
+    if track_source(track) != "yandex" {
+        return;
+    }
     let Some(id) = track.get("id").and_then(Value::as_str) else {
         return;
     };
@@ -796,10 +810,7 @@ fn start_session(
 ) {
     let queue: Vec<Value> = tracks
         .iter()
-        .map(|track| {
-            let id = track.get("id").and_then(Value::as_str).unwrap_or_default();
-            media_track(track, is_liked(state, id))
-        })
+        .map(|track| media_track(track, track_liked(track, &|id| is_liked(state, id))))
         .collect();
     let Some(track) = queue.get(index).cloned() else {
         set_error(state, "the track is no longer in the current list");
@@ -853,6 +864,14 @@ fn start_wave(request: &Request, state: &mut Map<String, Value>, station: Option
             format!("permission '{AUDIO}' is required to play audio"),
         );
         return;
+    }
+    set_view(state, "wave");
+    if bool_of(state, "mix_mode") && station.is_none() {
+        mix_action(state, "mixStart", json!({}));
+        return;
+    }
+    if station.is_some() {
+        state.insert("mix_mode".into(), json!(false));
     }
     let station = station.unwrap_or(WAVE_STATION);
     let data = match music("wave", json!({ "station": station })) {
@@ -1019,6 +1038,11 @@ fn wave_feedback(request: &Request, state: &mut Map<String, Value>, kind: &str) 
         .as_ref()
         .and_then(|value| value.get("track").cloned())
         .unwrap_or(Value::Null);
+    if snapshot.as_ref().is_some_and(is_mix_snapshot) {
+        let op = if kind == "like" { "like" } else { "feedback" };
+        mix_action(state, op, json!({ "kind": kind }));
+        return;
+    }
     let Some(track_id) = track.get("id").and_then(Value::as_str).map(str::to_string) else {
         set_error(state, "start the wave first");
         return;
@@ -1164,6 +1188,9 @@ fn sync_wave_from_snapshot(state: &mut Map<String, Value>, snapshot: &Value) {
     else {
         return;
     };
+    if station == MIX_STATION {
+        return;
+    }
     let queue = snapshot
         .get("queue")
         .and_then(Value::as_array)
@@ -1288,17 +1315,68 @@ fn media_track(track: &Value, liked: bool) -> Value {
         "title": track.get("title").cloned().unwrap_or(Value::Null),
         "artists": artists,
         "artistIds": artist_ids,
-        "album": track.get("albumTitle").cloned().unwrap_or(Value::Null),
+        "album": track.get("albumTitle").or_else(|| track.get("album")).cloned().unwrap_or(Value::Null),
         "albumId": track.get("albumId").cloned().unwrap_or(Value::Null),
         "coverUrl": track.get("coverUrl").cloned().unwrap_or(Value::Null),
         "durationMs": track.get("durationMs").cloned().unwrap_or(Value::Null),
+        "version": track.get("version").cloned().unwrap_or(Value::Null),
         "liked": liked,
+        "available": track.get("available").and_then(Value::as_bool).unwrap_or(true),
     })
 }
 
 /* ------------------------------------------------------------------ *
  * Actions
  * ------------------------------------------------------------------ */
+
+fn track_source(track: &Value) -> &str {
+    track
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("yandex")
+}
+
+fn track_liked(track: &Value, yandex_liked: &dyn Fn(&str) -> bool) -> bool {
+    track
+        .get("liked")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| {
+            track_source(track) == "yandex"
+                && track
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(yandex_liked)
+        })
+}
+
+fn is_mix_snapshot(snapshot: &Value) -> bool {
+    snapshot.get("station").and_then(Value::as_str) == Some(MIX_STATION)
+}
+
+fn mix_action(state: &mut Map<String, Value>, op: &str, args: Value) {
+    match media(op, args) {
+        Ok(snapshot) => {
+            if let Some(err) = snapshot.get("error").and_then(Value::as_str) {
+                set_error(state, err);
+            }
+        }
+        Err(err) => set_error(state, err),
+    }
+}
+
+fn start_mix_from_track(state: &mut Map<String, Value>, track: Value) {
+    match media("trackWaveStart", json!({ "track": track })) {
+        Ok(snapshot) => {
+            if let Some(error) = snapshot.get("error").and_then(Value::as_str) {
+                set_error(state, error);
+            } else if is_mix_snapshot(&snapshot) {
+                state.insert("back_stack".to_string(), json!([]));
+                set_view(state, "wave");
+            }
+        }
+        Err(error) => set_error(state, error),
+    }
+}
 
 fn apply_action(request: &Request, state: &mut Map<String, Value>) {
     let action = request
@@ -1310,6 +1388,37 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
         .to_string();
     clear_error(state);
     state.insert("auth_note".to_string(), Value::Null);
+
+    let guest = !request.can(MUSIC) || !bool_of(state, "connected");
+    if guest && action == "tab:search" {
+        state.insert("back_stack".into(), json!([]));
+        if !external_search_mode(text_of(state, "search_type")) {
+            state.insert("search_type".into(), json!("hitmoz"));
+            state.remove("last_query");
+        }
+        set_view(state, "search");
+        return;
+    }
+    if let Some(kind) = action
+        .strip_prefix("type:")
+        .filter(|kind| external_search_mode(kind))
+    {
+        state.insert("search_type".into(), json!(kind));
+        set_view(state, "search");
+        return;
+    }
+    if action == "search"
+        && (external_search_mode(text_of(state, "search_type"))
+            || (guest && text_of(state, "view") == "search"))
+    {
+        if !external_search_mode(text_of(state, "search_type")) {
+            state.insert("search_type".into(), json!("hitmoz"));
+        }
+        let query = text_of(state, "query").trim().to_owned();
+        state.insert("last_query".into(), json!(query));
+        set_view(state, "search");
+        return;
+    }
 
     if !request.can(MUSIC) {
         set_error(
@@ -1359,21 +1468,11 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
     if let Some(kind) = action.strip_prefix("type:") {
         state.insert("search_type".to_string(), json!(kind));
         state.insert("page".to_string(), json!(0));
-        if kind == "hitmoz" {
-            // The external catalogue is searched by the host: the module only
-            // marks the mode and leaves the single search field to the shell.
-            state.insert(
-                "searched".to_string(),
-                json!(!text_of(state, "query").trim().is_empty()),
-            );
-            state.insert(
-                "last_query".to_string(),
-                json!(text_of(state, "query").trim().to_string()),
-            );
-            set_view(state, "search");
-        } else if !text_of(state, "query").trim().is_empty() {
+        if !text_of(state, "query").trim().is_empty() {
             run_search(state);
         } else {
+            clear_search_results(state);
+            state.insert("searched".to_string(), json!(false));
             set_view(state, "search");
         }
         return;
@@ -1395,22 +1494,11 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
 
     if action == "search" {
         state.insert("page".to_string(), json!(0));
-        if text_of(state, "search_type") == "hitmoz" {
-            let query = text_of(state, "query").trim().to_string();
-            if query.is_empty() {
-                set_error(state, "enter a search query");
-                return;
-            }
-            state.insert("searched".to_string(), json!(true));
-            state.insert("last_query".to_string(), json!(query));
-            set_view(state, "search");
-            return;
-        }
         run_search(state);
         return;
     }
     if action == "page:next" || action == "page:prev" {
-        if text_of(state, "search_type") == "hitmoz" {
+        if external_search_mode(text_of(state, "search_type")) {
             // The host renders one page of the external catalogue.
             return;
         }
@@ -1483,11 +1571,72 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
         }
         return;
     }
+    if action == "wave:mix" {
+        let snapshot = media_state(request);
+        let active = snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.get("station"))
+            .and_then(Value::as_str)
+            .is_some();
+        let enabled = if active {
+            !snapshot.as_ref().is_some_and(is_mix_snapshot)
+        } else {
+            !bool_of(state, "mix_mode")
+        };
+        state.insert("mix_mode".into(), json!(enabled));
+        if active {
+            start_wave(request, state, None);
+        }
+        return;
+    }
+    if let Some(row) = action.strip_prefix("mix:row:") {
+        if let Some((op, key)) = row.split_once(':') {
+            let mut fields = key.splitn(3, ':');
+            if let (Some(index), Some(source), Some(id)) =
+                (fields.next(), fields.next(), fields.next())
+            {
+                if let Ok(index) = index.parse::<usize>() {
+                    if op == "play" {
+                        mix_action(
+                            state,
+                            "jump",
+                            json!({ "index": index, "source": source, "trackId": id }),
+                        );
+                    } else if matches!(op, "like" | "unlike") {
+                        mix_action(
+                            state,
+                            "likeTrack",
+                            json!({ "source": source, "trackId": id, "liked": op == "like" }),
+                        );
+                    } else if matches!(op, "dislike" | "undoDislike") {
+                        mix_action(
+                            state,
+                            "queueDislike",
+                            json!({ "source": source, "trackId": id, "disliked": op == "dislike" }),
+                        );
+                    }
+                }
+            }
+        }
+        return;
+    }
     if action == "wave:play" {
         start_wave(request, state, None);
         return;
     }
     if action == "wave:restart" {
+        if media_state(request).is_some_and(|snapshot| {
+            ["waveSeed", "waveArtist"]
+                .iter()
+                .any(|key| snapshot.get(key).is_some_and(|seed| !seed.is_null()))
+        }) {
+            mix_action(state, "trackWaveRestart", json!({}));
+            return;
+        }
+        if bool_of(state, "mix_mode") {
+            start_wave(request, state, None);
+            return;
+        }
         let station = text_of(state, "wave_station").to_string();
         let station = if station.is_empty() {
             WAVE_STATION.to_string()
@@ -1507,8 +1656,26 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
         return;
     }
     if let Some(id) = action.strip_prefix("wave:track:") {
-        if !id.is_empty() {
-            start_wave(request, state, Some(&format!("track:{id}")));
+        if let Some(track) = track_by_id(state, id).filter(|track| track_source(track) == "yandex")
+        {
+            start_mix_from_track(state, media_track(&track, is_liked(state, id)));
+        } else {
+            set_error(state, "track_wave_empty");
+        }
+        return;
+    }
+    if action == "wave:current-track" {
+        if let Some(track) = media_state(request)
+            .and_then(|snapshot| snapshot.get("track").cloned())
+            .filter(|track| {
+                !track.is_null()
+                    && matches!(
+                        track_source(track),
+                        "yandex" | "hitmoz" | "drivemusic" | "fkcensor" | "liberty"
+                    )
+            })
+        {
+            start_mix_from_track(state, track);
         }
         return;
     }
@@ -1533,7 +1700,11 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
         return;
     }
     if action == "wave:dislikeUndo" {
-        undo_dislike(state);
+        if media_state(request).as_ref().is_some_and(is_mix_snapshot) {
+            mix_action(state, "mixUndo", json!({}));
+        } else {
+            undo_dislike(state);
+        }
         return;
     }
     if action == "back" {
@@ -1559,6 +1730,15 @@ fn apply_action(request: &Request, state: &mut Map<String, Value>) {
         return;
     }
     if let Some(rest) = action.strip_prefix("play:") {
+        if let Some(index) = rest
+            .strip_prefix("history-index:")
+            .and_then(|value| value.parse::<usize>().ok())
+        {
+            if request.can(AUDIO) {
+                start_session(state, &source_tracks(state, "history"), index, None, None);
+            }
+            return;
+        }
         match rest.split_once(':') {
             Some((source, id))
                 if !id.is_empty()
@@ -1598,6 +1778,25 @@ fn tr<'a>(lang: &str, en: &'a str, ru: &'a str) -> &'a str {
     }
 }
 
+/// Russian needs three plural forms, English needs two. Counts in shelves and
+/// cards are the only place the module shows a number next to a noun.
+fn plural<'a>(lang: &str, count: usize, en: [&'a str; 2], ru: [&'a str; 3]) -> &'a str {
+    if lang != "ru" {
+        return if count == 1 { en[0] } else { en[1] };
+    }
+    let hundreds = count % 100;
+    let tens = count % 10;
+    if (11..=14).contains(&hundreds) {
+        ru[2]
+    } else if tens == 1 {
+        ru[0]
+    } else if (2..=4).contains(&tens) {
+        ru[1]
+    } else {
+        ru[2]
+    }
+}
+
 /// The collection is rendered by the shell from the host library, so its
 /// sections stay reachable without a Yandex account: local downloads and EWO
 /// HUB playlists do not depend on the service.
@@ -1605,11 +1804,30 @@ fn is_collection_view(view: &str) -> bool {
     matches!(view, "library" | "liked" | "playlists")
 }
 
+fn external_search_mode(kind: &str) -> bool {
+    matches!(kind, "hitmoz" | "uncensored")
+}
+
+fn external_search_panel(request: &Request, state: &Map<String, Value>) -> Value {
+    json!({
+        "type": "catalogSearch",
+        "query": text_of(state, "last_query"),
+        "uncensored": text_of(state, "search_type") == "uncensored",
+        "allowAudio": request.can(AUDIO),
+    })
+}
+
 fn build_ui(request: &Request, state: &Map<String, Value>) -> Value {
     let lang = request.locale();
     let mut children: Vec<Value> = Vec::new();
 
     if !request.can(MUSIC) {
+        children.push(header(request, state));
+        if text_of(state, "view") == "search" {
+            children.push(search_panel(request, state));
+            children.push(external_search_panel(request, state));
+            return vertical(children);
+        }
         children.push(json!({
             "type": "permission",
             "permission": MUSIC,
@@ -1644,6 +1862,24 @@ fn build_ui(request: &Request, state: &Map<String, Value>) -> Value {
         }));
     }
     if let Some(message) = state.get("error").and_then(Value::as_str) {
+        let message = match message {
+            "track_wave_empty" => tr(
+                lang,
+                "No playable tracks similar to this one were found. Try another track.",
+                "Не нашлось похожих треков, которые можно воспроизвести. Попробуй другой трек.",
+            ),
+            "mix_empty" => tr(
+                lang,
+                "EWO MIX couldn’t find more playable tracks right now. Try again later.",
+                "EWO MIX пока не нашёл больше доступных треков. Попробуй чуть позже.",
+            ),
+            "original_version_unavailable" => tr(
+                lang,
+                "No matching recording could be played from an external catalogue.",
+                "Не удалось воспроизвести совпадающую запись из внешних каталогов.",
+            ),
+            _ => message,
+        };
         children.push(json!({ "type": "text", "tone": "err", "size": "sm", "value": message }));
     }
     if let Some(warning) = state.get("warning").and_then(Value::as_str) {
@@ -1651,7 +1887,10 @@ fn build_ui(request: &Request, state: &Map<String, Value>) -> Value {
     }
 
     let view = text_of(state, "view");
-    if (!bool_of(state, "connected") || view == "auth") && !is_collection_view(view) {
+    if (!bool_of(state, "connected") || view == "auth")
+        && !is_collection_view(view)
+        && view != "search"
+    {
         children.push(auth_panel(request, state));
         return vertical(children);
     }
@@ -1672,13 +1911,8 @@ fn build_ui(request: &Request, state: &Map<String, Value>) -> Value {
         "playlist" => children.push(detail_panel(request, state, "playlist")),
         _ => {
             children.push(search_panel(request, state));
-            if text_of(state, "search_type") == "hitmoz" {
-                // One search field, one extra type button. The shell renders
-                // the external catalogue under the same query.
-                children.push(json!({
-                    "type": "catalogSearch",
-                    "query": text_of(state, "query"),
-                }));
+            if external_search_mode(text_of(state, "search_type")) || !bool_of(state, "connected") {
+                children.push(external_search_panel(request, state));
             } else {
                 children.push(results_panel(request, state));
             }
@@ -1696,21 +1930,28 @@ fn header(request: &Request, state: &Map<String, Value>) -> Value {
         "not connected",
         "не подключено",
     ));
-    let connected = bool_of(state, "connected");
-    let library_view = matches!(
-        view,
-        "library" | "liked" | "playlists" | "album" | "artist" | "playlist"
-    );
+    let connected = request.can(MUSIC) && bool_of(state, "connected");
+
+    // A detail page belongs to the section it was opened from. The bottom of
+    // the back stack is that section, so the tab stays lit while the user is
+    // looking at an album or an artist and the way back is always visible.
+    let root = state
+        .get("back_stack")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(Value::as_str)
+        .unwrap_or(view);
+    let root = if root.is_empty() { "search" } else { root };
+    let in_section = |names: &[&str]| names.contains(&root);
 
     let tabs = json!({
         "type": "tabs",
         "grow": true,
         "items": [
-            tab_item(tr(lang, "home", "главная"), "tab:home", view == "home"),
-            tab_item(tr(lang, "search", "поиск"), "tab:search", view == "search"),
-            tab_item(tr(lang, "my wave", "моя волна"), "tab:wave", view == "wave" || view == "wave-settings"),
-            tab_item(tr(lang, "library", "коллекция"), "tab:library", library_view),
-            tab_item(tr(lang, "history", "история"), "tab:history", view == "history"),
+            tab_item(tr(lang, "Home", "Главная"), "tab:home", in_section(&["home"])),
+            tab_item(tr(lang, "Search", "Поиск"), "tab:search", in_section(&["search"])),
+            tab_item(tr(lang, "My Wave", "Моя волна"), "tab:wave", in_section(&["wave", "wave-settings"])),
+            tab_item(tr(lang, "Collection", "Коллекция"), "tab:library", in_section(&["library", "liked", "playlists"])),
         ],
     });
 
@@ -1723,7 +1964,6 @@ fn header(request: &Request, state: &Map<String, Value>) -> Value {
             "dir": "horizontal",
             "gap": 8,
             "children": [
-                json!({ "type": "badge", "value": tr(lang, "connected", "подключено"), "tone": "ok" }),
                 json!({
                     "type": "text",
                     "size": "sm",
@@ -1731,20 +1971,11 @@ fn header(request: &Request, state: &Map<String, Value>) -> Value {
                     "icon": "account",
                     "value": login,
                 }),
-                icon_button(
-                    "refresh",
-                    "refresh",
-                    "refresh",
-                    tr(lang, "refresh", "обновить"),
-                    "default",
-                ),
-                icon_button(
-                    "auth:logout",
-                    "auth:logout",
-                    "disconnect",
-                    tr(lang, "disconnect", "отключить"),
-                    "default",
-                ),
+                json!({ "type": "actions", "label": tr(lang, "Music options", "Действия с музыкой"), "items": [
+                    tab_item(tr(lang, "Listening history", "История прослушиваний"), "tab:history", false),
+                    tab_item(tr(lang, "Refresh account data", "Обновить данные аккаунта"), "refresh", false),
+                    tab_item(tr(lang, "Disconnect account", "Отключить аккаунт"), "auth:logout", false),
+                ]}),
             ],
         }));
     } else if is_collection_view(&view) {
@@ -1793,26 +2024,12 @@ fn home_panel(request: &Request, state: &Map<String, Value>) -> Value {
 
     let mut children = vec![wave_hero(
         lang,
-        vec![
-            button(
-                "wave:play",
-                "wave:play",
-                tr(lang, "start the wave", "включить волну"),
-                "accent",
-            ),
-            button(
-                "tab:wave",
-                "tab:wave",
-                tr(lang, "open the station", "открыть станцию"),
-                "default",
-            ),
-            button(
-                "tab:history",
-                "tab:history",
-                tr(lang, "history", "история"),
-                "default",
-            ),
-        ],
+        vec![button(
+            "wave:play",
+            "wave:play",
+            tr(lang, "start the wave", "включить волну"),
+            "accent",
+        )],
     )];
 
     if liked.is_empty() && playlists.is_empty() {
@@ -1836,7 +2053,16 @@ fn home_panel(request: &Request, state: &Map<String, Value>) -> Value {
     if !liked.is_empty() {
         children.push(shelf(
             tr(lang, "recently liked", "недавно отмечено"),
-            Some(&format!("{} {}", liked.len(), tr(lang, "tracks", "треков"))),
+            Some(&format!(
+                "{} {}",
+                liked.len(),
+                plural(
+                    lang,
+                    liked.len(),
+                    ["track", "tracks"],
+                    ["трек", "трека", "треков"]
+                )
+            )),
             Some("tab:liked"),
             tr(lang, "show all", "показать все"),
             liked
@@ -1848,14 +2074,19 @@ fn home_panel(request: &Request, state: &Map<String, Value>) -> Value {
     }
     if !playlists.is_empty() {
         children.push(shelf(
-            tr(lang, "your playlists", "ваши плейлисты"),
+            tr(lang, "Yandex Music playlists", "плейлисты Яндекс Музыки"),
             Some(&format!(
                 "{} {}",
                 playlists.len(),
-                tr(lang, "playlists", "плейлистов")
+                plural(
+                    lang,
+                    playlists.len(),
+                    ["playlist", "playlists"],
+                    ["плейлист", "плейлиста", "плейлистов"]
+                )
             )),
-            Some("tab:playlists"),
-            tr(lang, "show all", "показать все"),
+            None,
+            "",
             playlists
                 .iter()
                 .take(HOME_CARDS)
@@ -1883,34 +2114,25 @@ fn wave_hero(lang: &str, actions: Vec<Value>) -> Value {
 
 fn wave_panel(request: &Request, state: &Map<String, Value>) -> Value {
     let lang = request.locale();
+    let snapshot = media_state(request);
+    let mix_active = snapshot.as_ref().is_some_and(is_mix_snapshot);
+    let wave_seed = snapshot
+        .as_ref()
+        .and_then(|value| value.get("waveSeed"))
+        .and_then(|seed| seed.get("title"))
+        .and_then(Value::as_str);
+    let wave_artist = snapshot
+        .as_ref()
+        .and_then(|value| value.get("waveArtist"))
+        .and_then(|artist| artist.get("name"))
+        .and_then(Value::as_str);
+    let mix_mode = bool_of(state, "mix_mode");
     let wave = cache(state)
         .get("wave")
         .and_then(|value| value.get("tracks"))
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    if wave.is_empty() {
-        let mut children = vec![wave_hero(
-            lang,
-            vec![button(
-                "wave:play",
-                "wave:play",
-                tr(lang, "start the wave", "включить волну"),
-                "accent",
-            )],
-        )];
-        children.push(json!({
-            "type": "text",
-            "size": "sm",
-            "tone": "muted",
-            "value": tr(lang,
-                "The station needs an active Yandex Music account. The stream link stays inside the host player.",
-                "Для станции нужен активный аккаунт Яндекс Музыки. Ссылка на поток остаётся внутри плеера ядра."),
-        }));
-        return vertical(children);
-    }
-
-    let snapshot = media_state(request);
     let wave_active = snapshot
         .as_ref()
         .and_then(|value| value.get("station"))
@@ -1941,13 +2163,20 @@ fn wave_panel(request: &Request, state: &Map<String, Value>) -> Value {
     } else {
         None
     };
-    let liked = active_id.is_some_and(|id| is_liked(state, id));
+    let liked = track
+        .as_ref()
+        .is_some_and(|track| track_liked(track, &|id| is_liked(state, id)));
 
-    let mut actions: Vec<Value> = Vec::new();
+    // The toggle keeps the quiet shape in both states: the pressed state draws
+    // the accent border, so the filled button on the screen is always the one
+    // the user came for — listening.
+    let mut mix_button = button("wave:mix", "wave:mix", "EWO MIX", "default");
+    mix_button["pressed"] = json!(if wave_active { mix_active } else { mix_mode });
+    let mut actions = vec![mix_button];
     if wave_active {
-        // The card carries the actions of the station itself: the transport,
-        // the marks that train it and the settings. Skipping and going back
-        // stay in the player of the shell, the batch is listed below.
+        // The hero carries the three actions of listening: play, like and
+        // dislike. Restarting the station, the next batch and the settings are
+        // rare, so they live in the `⋯` menu instead of a row of glyphs.
         actions.push(icon_button(
             "wave:toggle",
             "wave:toggle",
@@ -1959,17 +2188,21 @@ fn wave_panel(request: &Request, state: &Map<String, Value>) -> Value {
             },
             "accent",
         ));
-        actions.push(icon_button(
+        // The heart is a toggle, not a second primary: the pressed state draws
+        // the accent, and only play/pause stays filled.
+        let mut like = icon_button(
             "wave:like",
             "wave:like",
             "like",
             if liked {
-                tr(lang, "liked", "нравится")
+                tr(lang, "unlike", "убрать лайк")
             } else {
                 tr(lang, "like", "нравится")
             },
-            if liked { "accent" } else { "default" },
-        ));
+            "default",
+        );
+        like["pressed"] = json!(liked);
+        actions.push(like);
         actions.push(icon_button(
             "wave:dislike",
             "wave:dislike",
@@ -1977,7 +2210,15 @@ fn wave_panel(request: &Request, state: &Map<String, Value>) -> Value {
             tr(lang, "dislike", "не нравится"),
             "danger",
         ));
-        if let Some(item) = cache(state).get("waveLastDislike") {
+        let rejected = if mix_active {
+            snapshot
+                .as_ref()
+                .and_then(|value| value.get("lastDislike"))
+                .filter(|item| !item.is_null())
+        } else {
+            cache(state).get("waveLastDislike")
+        };
+        if let Some(item) = rejected {
             let title = item
                 .get("title")
                 .and_then(Value::as_str)
@@ -1994,47 +2235,49 @@ fn wave_panel(request: &Request, state: &Map<String, Value>) -> Value {
                 "default",
             ));
         }
-        actions.push(icon_button(
+        let mut more = vec![tab_item(
+            tr(lang, "Restart the wave", "Заново включить волну"),
             "wave:restart",
-            "wave:restart",
-            "wave",
-            tr(lang, "restart the wave", "заново включить волну"),
-            "default",
-        ));
-        if has_wave_forward(state) {
-            actions.push(icon_button(
+            false,
+        )];
+        if !mix_active && !mix_mode && has_wave_forward(state) {
+            more.push(tab_item(
+                tr(lang, "Next batch", "Следующая партия"),
                 "wave:forward",
-                "wave:forward",
-                "forward",
-                tr(lang, "next batch", "следующая партия"),
-                "default",
+                false,
             ));
         }
-        actions.push(icon_button(
-            "wave:settings",
-            "wave:settings",
-            "settings",
-            tr(lang, "settings", "настройки"),
-            "default",
-        ));
+        if !mix_active && !mix_mode {
+            more.push(tab_item(
+                tr(lang, "Wave settings", "Настройки волны"),
+                "wave:settings",
+                false,
+            ));
+        }
+        actions.push(json!({
+            "type": "actions",
+            "label": tr(lang, "Wave options", "Действия с волной"),
+            "items": more,
+        }));
     } else {
         // The cache may still hold a batch after a restart or after another
         // station took over the player. A fresh session is started instead of
         // toggling a player that is not on the wave.
-        actions.push(icon_button(
+        actions.push(button(
             "wave:play",
             "wave:play",
-            "play",
             tr(lang, "start the wave", "включить волну"),
             "accent",
         ));
-        actions.push(icon_button(
-            "wave:settings",
-            "wave:settings",
-            "settings",
-            tr(lang, "settings", "настройки"),
-            "default",
-        ));
+        if !mix_mode {
+            actions.push(icon_button(
+                "wave:settings",
+                "wave:settings",
+                "settings",
+                tr(lang, "settings", "настройки"),
+                "default",
+            ));
+        }
     }
 
     let mut children = if wave_active {
@@ -2045,16 +2288,18 @@ fn wave_panel(request: &Request, state: &Map<String, Value>) -> Value {
         let subtitle = join_artists(&hero_track);
         let cover = hero_track.get("coverUrl").and_then(Value::as_str);
         vec![hero(
-            tr(
-                lang,
-                "live radio · user:onyourwave",
-                "живое радио · user:onyourwave",
-            ),
+            if mix_active {
+                "EWO MIX"
+            } else {
+                tr(lang, "live radio · My Wave", "живое радио · Моя волна")
+            },
             title,
             &subtitle,
-            tr(lang,
-                "The queue refills by itself. The next batch is requested when this one ends.",
-                "Очередь пополняется сама: следующая партия запрашивается, когда заканчивается текущая."),
+            tr(
+                lang,
+                "The queue refills as you listen.",
+                "Очередь пополняется во время прослушивания.",
+            ),
             cover,
             Some(tr(lang, "wave", "волна")),
             actions,
@@ -2063,21 +2308,94 @@ fn wave_panel(request: &Request, state: &Map<String, Value>) -> Value {
         vec![wave_hero(lang, actions)]
     };
 
-    children.push(panel(
-        if wave_active {
-            tr(lang, "current batch", "текущая партия")
-        } else {
-            tr(lang, "last batch", "прошлая партия")
-        },
-        None,
-        vec![track_block(
-            &wave,
-            &|track_id| is_liked(state, track_id),
-            active_id,
-            "wave",
-            "wave",
-        )],
-    ));
+    if let Some(title) = wave_seed {
+        children.push(section_title(&format!(
+            "{}: {title}",
+            tr(lang, "Wave from track", "Волна по треку")
+        )));
+    } else if let Some(name) = wave_artist {
+        children.push(section_title(&format!(
+            "{}: {name}",
+            tr(lang, "Artist wave", "Волна по исполнителю")
+        )));
+    } else if mix_mode {
+        children.push(section_title(tr(
+            lang,
+            "EWO MIX adds HitMoz and DriveMusic and learns from your listening.",
+            "EWO MIX добавляет HitMoz и DriveMusic и учится на ваших прослушиваниях.",
+        )));
+    }
+    if let Some(snapshot) = snapshot
+        .as_ref()
+        .filter(|snapshot| is_mix_snapshot(snapshot))
+    {
+        let current = snapshot
+            .get("index")
+            .and_then(Value::as_u64)
+            .unwrap_or_default() as usize;
+        let offset = snapshot
+            .get("queueOffset")
+            .and_then(Value::as_u64)
+            .unwrap_or_default() as usize;
+        let rows = snapshot
+            .get("queue")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(index, track)| {
+                let index = offset + index;
+                let id = track.get("id").and_then(Value::as_str).unwrap_or_default();
+                let mut row = track_row(track, &|_| false, None, "mix", "wave", index);
+                let key = format!("{index}:{}:{id}", track_source(track));
+                let op = if track_liked(track, &|_| false) {
+                    "unlike"
+                } else {
+                    "like"
+                };
+                row["active"] = json!(index == current);
+                row["playAction"] = json!(format!("mix:row:play:{key}"));
+                row["likeAction"] = json!(format!("mix:row:{op}:{key}"));
+                let disliked = snapshot
+                    .get("dislikedTracks")
+                    .and_then(Value::as_array)
+                    .is_some_and(|keys| {
+                        keys.iter().any(|key| {
+                            key.get("source").and_then(Value::as_str) == Some(track_source(track))
+                                && key.get("trackId").and_then(Value::as_str) == Some(id)
+                        })
+                    });
+                row["disliked"] = json!(disliked);
+                row["dislikeAction"] = json!(format!(
+                    "mix:row:{}:{key}",
+                    if disliked { "undoDislike" } else { "dislike" }
+                ));
+                row["waveTrack"] = media_track(track, false);
+                row
+            })
+            .collect();
+        children.push(panel(
+            tr(lang, "wave queue", "очередь волны"),
+            None,
+            vec![track_block_rows(rows)],
+        ));
+    } else if !mix_mode && !wave.is_empty() {
+        children.push(panel(
+            if wave_active {
+                tr(lang, "current batch", "текущая партия")
+            } else {
+                tr(lang, "last batch", "прошлая партия")
+            },
+            None,
+            vec![track_block(
+                &wave,
+                &|track_id| is_liked(state, track_id),
+                active_id,
+                "wave",
+                "wave",
+            )],
+        ));
+    }
 
     vertical(children)
 }
@@ -2125,46 +2443,49 @@ fn wave_settings_panel(request: &Request, state: &Map<String, Value>) -> Value {
 
     if let Some(snapshot) = media_state(request) {
         let track = snapshot.get("track").filter(|value| !value.is_null());
-        if let Some(track) = track {
-            if let Some(id) = track.get("id").and_then(Value::as_str) {
-                let title = track.get("title").and_then(Value::as_str).unwrap_or(tr(
-                    lang,
-                    "current track",
-                    "текущий трек",
-                ));
-                let artists = track
-                    .get("artists")
-                    .and_then(Value::as_array)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default();
-                children.push(panel(
-                    tr(lang, "from a track", "от трека"),
-                    None,
-                    vec![
-                        json!({
-                            "type": "text",
-                            "size": "sm",
-                            "value": format!("{title} — {artists}"),
-                        }),
-                        button(
-                            "wave:from-track",
-                            &format!("wave:track:{id}"),
-                            tr(
-                                lang,
-                                "start a station from this track",
-                                "запустить станцию от этого трека",
-                            ),
-                            "accent",
+        if let Some(track) = track.filter(|track| {
+            matches!(
+                track_source(track),
+                "yandex" | "hitmoz" | "drivemusic" | "fkcensor" | "liberty"
+            )
+        }) {
+            let title = track.get("title").and_then(Value::as_str).unwrap_or(tr(
+                lang,
+                "current track",
+                "текущий трек",
+            ));
+            let artists = track
+                .get("artists")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            children.push(panel(
+                tr(lang, "from a track", "от трека"),
+                None,
+                vec![
+                    json!({
+                        "type": "text",
+                        "size": "sm",
+                        "value": format!("{title} — {artists}"),
+                    }),
+                    button(
+                        "wave:from-track",
+                        "wave:current-track",
+                        tr(
+                            lang,
+                            "start a station from this track",
+                            "запустить станцию от этого трека",
                         ),
-                    ],
-                ));
-            }
+                        "accent",
+                    ),
+                ],
+            ));
         }
     }
 
@@ -2257,15 +2578,7 @@ fn history_panel(request: &Request, state: &Map<String, Value>) -> Value {
         vec![
             button(
                 "history:play",
-                &format!(
-                    "play:history:{}",
-                    entries
-                        .first()
-                        .and_then(|entry| entry.get("track"))
-                        .and_then(|track| track.get("id"))
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                ),
+                "play:history-index:0",
                 tr(lang, "play the last track", "играть последний трек"),
                 "accent",
             ),
@@ -2285,11 +2598,20 @@ fn history_panel(request: &Request, state: &Map<String, Value>) -> Value {
             let track = entry.get("track")?;
             let mut row = track_row(track, &liked, now.as_deref(), "history", "history", index);
             if let Some(object) = row.as_object_mut() {
+                object.insert(
+                    "playAction".to_string(),
+                    json!(format!("play:history-index:{index}")),
+                );
                 if let Some(played_at) = entry.get("playedAt").and_then(Value::as_i64) {
                     object.insert("playedAt".to_string(), json!(played_at));
                 }
                 if let Some(station) = entry.get("station").and_then(Value::as_str) {
-                    object.insert("station".to_string(), json!(station));
+                    let label = match station {
+                        MIX_STATION => "EWO MIX",
+                        WAVE_STATION => tr(lang, "My Wave", "Моя волна"),
+                        _ => station,
+                    };
+                    object.insert("station".to_string(), json!(label));
                 }
             }
             Some(row)
@@ -2329,12 +2651,21 @@ fn playlist_card(lang: &str, playlist: &Value) -> Value {
         .get("trackCount")
         .and_then(Value::as_i64)
         .unwrap_or_default();
+    let count = count.max(0) as usize;
     json!({
         "type": "card",
         "id": format!("playlist:card:{uid}:{kind}"),
         "cover": playlist.get("coverUrl").cloned().unwrap_or(Value::Null),
         "title": playlist.get("title").cloned().unwrap_or(Value::Null),
-        "subtitle": format!("{count} {}", tr(lang, "tracks", "треков")),
+        "subtitle": format!(
+            "{count} {}",
+            plural(
+                lang,
+                count,
+                ["track", "tracks"],
+                ["трек", "трека", "треков"]
+            )
+        ),
         "action": format!("open:playlist:{uid}:{kind}"),
     })
 }
@@ -2433,16 +2764,23 @@ fn search_panel(request: &Request, state: &Map<String, Value>) -> Value {
     let lang = request.locale();
     let query = text_of(state, "query");
     let kind = text_of(state, "search_type");
-    let kind = if kind.is_empty() { "all" } else { kind };
+    let connected = request.can(MUSIC) && bool_of(state, "connected");
+    let kind = if kind == "uncensored" || (!connected && !external_search_mode(kind)) {
+        "hitmoz"
+    } else if kind.is_empty() {
+        "all"
+    } else {
+        kind
+    };
 
     let mut children: Vec<Value> = Vec::new();
     children.push(json!({
         "type": "input",
         "id": "query",
-        "label": tr(lang, "search", "поиск"),
         "placeholder": tr(lang, "track, artist, album or playlist", "трек, исполнитель, альбом или плейлист"),
         "value": query,
         "enterAction": "search",
+        "submitLabel": tr(lang, "Find", "Найти"),
     }));
 
     let types = [
@@ -2451,26 +2789,21 @@ fn search_panel(request: &Request, state: &Map<String, Value>) -> Value {
         ("artist", tr(lang, "artists", "исполнители")),
         ("album", tr(lang, "albums", "альбомы")),
         ("playlist", tr(lang, "playlists", "плейлисты")),
-        ("hitmoz", "hitmoz"),
+        (
+            "hitmoz",
+            if connected {
+                tr(lang, "Other catalogues", "Другие каталоги")
+            } else {
+                tr(lang, "Standard search", "Обычный поиск")
+            },
+        ),
     ];
-    let mut buttons: Vec<Value> = types
+    let items: Vec<Value> = types
         .iter()
-        .map(|(value, label)| {
-            button(
-                &format!("type:{value}"),
-                &format!("type:{value}"),
-                label,
-                if kind == *value { "accent" } else { "default" },
-            )
-        })
+        .filter(|(value, _)| connected || external_search_mode(value))
+        .map(|(value, label)| tab_item(label, &format!("type:{value}"), kind == *value))
         .collect();
-    buttons.push(button(
-        "search",
-        "search",
-        tr(lang, "find", "найти"),
-        "accent",
-    ));
-    children.push(horizontal(buttons));
+    children.push(json!({ "type": "tabs", "chips": true, "items": items }));
 
     panel(tr(lang, "search", "поиск"), None, children)
 }
@@ -2497,7 +2830,7 @@ fn results_panel(request: &Request, state: &Map<String, Value>) -> Value {
         .cloned()
         .unwrap_or_default();
     let playlists = cache
-        .get("playlists")
+        .get("searchPlaylists")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
@@ -2744,8 +3077,9 @@ fn track_row(
         .get("title")
         .and_then(Value::as_str)
         .unwrap_or("Untitled");
-    let is_liked = liked(id);
-    let is_now = now == Some(id);
+    let catalog = track_source(track);
+    let is_liked = track_liked(track, liked);
+    let is_now = catalog == "yandex" && now == Some(id);
     let duration = track
         .get("durationMs")
         .and_then(Value::as_i64)
@@ -2758,22 +3092,29 @@ fn track_row(
         .get("available")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let mut action_track = media_track(track, is_liked);
+    action_track["genres"] = track.get("genres").cloned().unwrap_or_else(|| json!([]));
+    action_track["version"] = track.get("version").cloned().unwrap_or(Value::Null);
 
     json!({
         "type": "track",
+        "track": action_track,
         "id": format!("{prefix}:track:{index}"),
         "index": index + 1,
         "cover": track.get("coverUrl").cloned().unwrap_or(Value::Null),
         "title": title,
         "subtitle": join_artists(track),
+        "source": catalog,
         "duration": clock(duration),
         "active": is_now,
         "liked": is_liked,
         "preview": preview,
         "unavailable": !available,
         "playAction": format!("play:{source}:{id}"),
-        "likeAction": format!("like:{id}:{}", if is_liked { 0 } else { 1 }),
-        "waveAction": format!("wave:track:{id}"),
+        "likeAction": (catalog == "yandex").then(|| format!("like:{id}:{}", if is_liked { 0 } else { 1 })),
+        "waveAction": (catalog == "yandex").then(|| format!("wave:track:{id}")),
+        "waveTrack": matches!(catalog, "hitmoz" | "drivemusic" | "fkcensor" | "liberty").then(|| media_track(track, false)),
+        "dislikeAction": (prefix == "wave" && is_now).then_some("wave:dislike"),
     })
 }
 

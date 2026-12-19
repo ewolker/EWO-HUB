@@ -242,6 +242,17 @@ pub async fn import_local_tracks(
     Ok(LocalImportResult { report, tracks })
 }
 
+#[tauri::command]
+pub async fn export_local_track(context: State<'_, AppContext>, id: String) -> AppResult<bool> {
+    let service = context.local_music.clone();
+    blocking(move || {
+        service
+            .export_track(&id)
+            .map_err(|error| AppError::plugin(error.message))
+    })
+    .await
+}
+
 /// Lists the folders the listener asked to scan.
 #[tauri::command]
 pub async fn list_local_roots(context: State<'_, AppContext>) -> AppResult<Vec<LocalRoot>> {

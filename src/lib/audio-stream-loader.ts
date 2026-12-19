@@ -36,7 +36,7 @@ export interface StreamLoadTimers {
 export interface StreamLoadOptions {
   audio: AudioStreamPort;
   url: string;
-  position: number;
+  position: number | (() => number);
   timeoutMs: number;
   timers: StreamLoadTimers;
   onPosition(position: number, duration: number): void;
@@ -55,7 +55,7 @@ export interface PendingStreamLoad {
 }
 
 export function beginStreamLoad(options: StreamLoadOptions): PendingStreamLoad {
-  const { audio, url, position, timeoutMs, timers, onPosition, onSettled } = options;
+  const { audio, url, timeoutMs, timers, onPosition, onSettled } = options;
   let settled = false;
   let timeout: number | null = null;
   let unlistenMetadata: (() => void) | null = null;
@@ -122,6 +122,7 @@ export function beginStreamLoad(options: StreamLoadOptions): PendingStreamLoad {
     if (settled) return;
     try {
       const duration = Number.isFinite(audio.duration) ? audio.duration : null;
+      const position = typeof options.position === "function" ? options.position() : options.position;
       const limit = duration === null ? position : Math.max(0, duration - 0.25);
       const start = Math.min(limit, Math.max(0, position));
       if (start > 0) audio.setPosition(start);

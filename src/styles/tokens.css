@@ -36,6 +36,10 @@
 
   --fs: 13px;
   --lh: 1.55;
+  --layout-gap: 0.65rem;
+  --music-header-layer: 4;
+  --page-gutter: 26px;
+  --page-limit: 1180px;
   --radius: 3px;
   --radius-xs: 2px;
   /* Size of an icon box. The glyph of the theme is drawn inside it. */
@@ -95,6 +99,12 @@
   --progress-bg: var(--bg-well);
   --progress-thumb: 10px;
   --progress-fill: var(--accent);
+
+  --player-cover-size: clamp(2.75rem, 4vw, 3.75rem);
+  --player-control-size: 2.35rem;
+  --player-play-size: 3.05rem;
+  --player-rail-height: 3px;
+  --player-progress-tint: color-mix(in srgb, var(--accent) 5%, transparent);
 
   --cover-radius: 0px;
   --avatar-radius: 0px;
@@ -477,10 +487,6 @@ html[data-theme="glass"] .player-lyrics {
   -webkit-backdrop-filter: var(--panel-blur);
 }
 
-html[data-theme="glass"] .playerbar {
-  background: transparent;
-}
-
 html[data-theme="glass"] .ui-hero {
   backdrop-filter: var(--panel-blur);
   -webkit-backdrop-filter: var(--panel-blur);
@@ -571,7 +577,8 @@ html[data-theme="glass"] ::-webkit-scrollbar-thumb:hover {
 }
 
 [data-density="compact"] .page {
-  padding: 14px 18px 28px;
+  --page-gutter: 18px;
+  padding: 14px var(--page-gutter) 28px;
 }
 
 [data-density="compact"] .sidebar-section {

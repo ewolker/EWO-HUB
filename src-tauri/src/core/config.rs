@@ -209,6 +209,8 @@ pub struct Config {
     pub version: u32,
     pub settings: Settings,
     pub modules: Vec<ModuleRecord>,
+    #[serde(default)]
+    pub music_edition: ewo_music_core::TrackSearchEdition,
 }
 
 impl Default for Config {
@@ -217,6 +219,7 @@ impl Default for Config {
             version: CONFIG_VERSION,
             settings: Settings::default(),
             modules: Vec::new(),
+            music_edition: Default::default(),
         }
     }
 }
@@ -268,6 +271,25 @@ impl ConfigStore {
     /// Returns a copy of the current configuration.
     pub fn snapshot(&self) -> Config {
         self.inner.read().unwrap().clone()
+    }
+
+    pub fn music_edition(&self) -> ewo_music_core::TrackSearchEdition {
+        self.inner.read().unwrap().music_edition
+    }
+
+    pub fn set_music_edition(
+        &self,
+        edition: ewo_music_core::TrackSearchEdition,
+    ) -> AppResult<bool> {
+        let mut current = self.inner.write().unwrap();
+        if current.music_edition == edition {
+            return Ok(false);
+        }
+        let mut next = current.clone();
+        next.music_edition = edition;
+        self.persist(&next)?;
+        *current = next;
+        Ok(true)
     }
 
     /// Mutates the configuration and persists it to disk.

@@ -2,14 +2,18 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import { streamRefreshRequest } from "./track-key";
+import { preferredRows } from "./recording-choice";
 import type {
   AppInfo,
+  ArtistPageData,
+  ArtistTrack,
   CatalogItem,
   CollectionPlaylist,
   CollectionLikesPage,
   CollectionSnapshot,
   CollectionTrack,
   CoreEvent,
+  FavoriteArtist,
   Diagnostics,
   LocalImportResult,
   LocalPlaylist,
@@ -33,6 +37,7 @@ import type {
   Settings,
   SystemMetrics,
   TrackLyrics,
+  TrackSearchEdition,
   TrackTimedLyrics,
   ThemeMeta,
   CustomTheme,
@@ -58,12 +63,19 @@ export const hub = {
   setPermission: (id: string, permission: string, granted: boolean) =>
     invoke<ModuleInfo>("set_module_permission", { id, permission, granted }),
   mediaState: () => invoke<MediaState>("get_media_state"),
-  controlMedia: (action: string) => invoke<MediaState>("control_media", { action }),
+  musicEdition: () => invoke<TrackSearchEdition>("get_music_edition"),
+  setMusicEdition: (edition: TrackSearchEdition) => invoke<TrackSearchEdition>("set_music_edition", { edition }),
+  controlMedia: (action: string, playedSeconds?: number, playbackId?: number) =>
+    invoke<MediaState>("control_media", { action, playedSeconds, playbackId }),
+  startTrackWave: (track: MediaTrack) => invoke<MediaState>("start_track_wave", { track }),
+  startArtistWave: (artist: FavoriteArtist) => invoke<MediaState>("start_artist_wave", { artist }),
+  setQueueDislike: (track: MediaTrack, disliked: boolean) =>
+    invoke<MediaState>("set_queue_dislike", { key: { source: track.source ?? "yandex", trackId: track.id }, disliked }),
   /** Resolves a fresh link for the current track, used by playback recovery. */
   refreshMediaStream: (trackId: string, source?: string) =>
     invoke<MediaState>("refresh_media_stream", streamRefreshRequest(trackId, source)),
-  restoreQueue: (queue: MediaTrack[], index: number) =>
-    invoke<MediaState>("restore_queue", { queue, index }),
+  restoreQueue: (revision: number) =>
+    invoke<MediaState>("restore_queue", { revision }),
   localTracks: () => invoke<LocalTrack[]>("list_local_tracks"),
   queryLocalTracks: (query: LocalQuery) =>
     invoke<LocalQueryResult>("query_local_tracks", { query }),
@@ -84,6 +96,29 @@ export const hub = {
   /** Searches the external catalogue of whole recordings. */
   searchHitmoz: (query: string, mode: "title" | "artist" = "title", limit = 30) =>
     invoke<CollectionTrack[]>("search_hitmoz", { query, mode, limit }),
+  suggestMusicArtists: (query: string) => invoke<string[]>("suggest_music_artists", { query }),
+  musicReleases: (artist: string) => invoke<ArtistPageData["albums"]>("music_releases", { artist }),
+  musicSearchHistory: () => invoke<{ track: MediaTrack }[]>("music_search_history"),
+  musicSearchLibrary: () => invoke<CollectionTrack[]>("music_search_library"),
+  searchAudius: (query: string) => invoke<CollectionTrack[]>("search_audius", { query }),
+  searchExternalCatalog: (query: string, limit: number, edition: TrackSearchEdition = "standard") =>
+    invoke<ArtistTrack[]>("search_external_catalog", { query, limit, edition }),
+  externalTrackLink: (track: Pick<CollectionTrack, "source" | "id">, download: boolean) =>
+    invoke<string>("get_external_track_link", { source: track.source, id: track.id, download }),
+  artistPage: (name: string, yandexId: string | undefined, pages: number, musicbrainzId?: string) =>
+    invoke<ArtistPageData>("get_artist_page", { name, yandexId, pages, musicbrainzId }),
+  favoriteArtists: () => invoke<FavoriteArtist[]>("list_favorite_artists"),
+  exportLocalTrack: (id: string) => invoke<boolean>("export_local_track", { id }),
+  setFavoriteArtist: (artist: FavoriteArtist, favorite: boolean) =>
+    invoke<FavoriteArtist[]>("set_favorite_artist", { artist, favorite }),
+  artistAlbumTracks: (album: ArtistPageData["albums"][number]) =>
+    invoke<ArtistTrack[]>("get_artist_album_tracks", {
+      source: album.source, id: album.id, geniusId: album.geniusId, title: album.title, year: album.year, artist: album.artist,
+    }),
+  playArtistRows: (rows: ArtistTrack[], index: number) =>
+    invoke<MediaState>("play_artist_rows", { rows: preferredRows(rows), index }),
+  resolveArtistTrack: (row: ArtistTrack) =>
+    invoke<CollectionTrack | null>("resolve_artist_track", { row }),
   /** The direct link to the whole recording of an external track. */
   hitmozDownload: (id: string) => invoke<string>("get_hitmoz_download", { id }),
   /** The page of an external track on the site of the catalogue. */

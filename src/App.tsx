@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 
 import { CommandPalette } from "./components/CommandPalette";
 import { FxLayer } from "./components/FxLayer";
@@ -8,7 +8,7 @@ import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 import { PlayerBar } from "./components/PlayerBar";
 import { Toast } from "./components/Toast";
-import { I18nProvider } from "./i18n";
+import { I18nProvider, useI18n } from "./i18n";
 import { applyBaseColor } from "./lib/base-color";
 import { rgba } from "./lib/color";
 import { hub } from "./lib/ipc";
@@ -22,6 +22,7 @@ import { StorePage } from "./pages/StorePage";
 import { AppProvider, useHub } from "./state/app-state";
 
 const PAGES = ["home", "modules", "store", "settings"] as const;
+const ArtistPage = lazy(() => import("./pages/ArtistPage"));
 
 function isTyping(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -29,7 +30,8 @@ function isTyping(target: EventTarget | null): boolean {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
 }
 
-function Shell() {
+export function Shell() {
+  const { t } = useI18n();
   const {
     route,
     media,
@@ -50,6 +52,24 @@ function Shell() {
   } = useHub();
   const [wallpaperUrl, setWallpaperUrl] = useState<string | null>(null);
   const [customBase, setCustomBase] = useState("terminal");
+  const main = useRef<HTMLElement | null>(null);
+  const scrollPositions = useRef(new Map<string, number>());
+  const moduleId = route.name === "module" ? route.id : route.name === "artist" && route.back.name === "module" ? route.back.id : undefined;
+  const scrollKey = route.name === "module" ? `module:${route.id}` : route.name === "artist" ? `artist:${route.yandexId ?? route.musicbrainzId ?? route.artist}` : route.name;
+
+  useLayoutEffect(() => {
+    const element = main.current;
+    if (!element) return;
+    const restore = scrollPositions.current.get(scrollKey) ?? 0;
+    element.scrollTop = restore;
+    const frame = requestAnimationFrame(() => { element.scrollTop = restore; });
+    const save = () => scrollPositions.current.set(scrollKey, element.scrollTop);
+    element.addEventListener("scroll", save, { passive: true });
+    return () => {
+      cancelAnimationFrame(frame);
+      element.removeEventListener("scroll", save);
+    };
+  }, [scrollKey]);
 
   useEffect(() => {
     const name = settings?.ui?.wallpaper ?? "";
@@ -138,6 +158,11 @@ function Shell() {
       root.style.setProperty("--text-dim", `color-mix(in srgb, ${textColor} 78%, var(--bg-root))`);
       root.style.setProperty("--text-faint", `color-mix(in srgb, ${textColor} 58%, var(--bg-root))`);
     }
+    return () => {
+      if (textColor && /^#[0-9a-f]{6}$/i.test(textColor)) {
+        ["--text", "--text-dim", "--text-faint"].forEach((key) => root.style.removeProperty(key));
+      }
+    };
   }, [settings?.baseColor, settings?.textColor, settings?.theme, customBase]);
 
   useEffect(() => {
@@ -181,10 +206,19 @@ function Shell() {
       // A modal dialog owns the keyboard: Escape closes it and its own field
       // navigation must not trigger playback or leave the current page.
       if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      if (event.defaultPrevented) return;
+      if (event.altKey && event.key === "ArrowLeft" && route.name === "artist") {
+        event.preventDefault();
+        if (window.dispatchEvent(new Event("hub://artist-back", { cancelable: true }))) navigate(route.back);
+        return;
+      }
       if (event.key === "Escape") {
         if (overlay === "palette") {
           event.preventDefault();
           setOverlay(null);
+        } else if (route.name === "artist") {
+          event.preventDefault();
+          if (window.dispatchEvent(new Event("hub://artist-back", { cancelable: true }))) navigate(route.back);
         } else if (ui.dockOpen) {
           event.preventDefault();
           setDockOpen(false);
@@ -212,7 +246,7 @@ function Shell() {
       if (isTyping(event.target)) return;
       const focusedButton =
         event.target instanceof HTMLElement &&
-        (event.target.tagName === "BUTTON" || event.target.getAttribute("role") === "button");
+        (event.target.matches("button, summary, a[href], [role=button]"));
 
       switch (event.code) {
         case "Space":
@@ -267,7 +301,7 @@ function Shell() {
     setOverlay,
     ui.dockOpen,
     ui.sidebarCollapsed,
-    route.name,
+    route,
     navigate,
     setDockOpen,
     setDockTab,
@@ -310,12 +344,17 @@ function Shell() {
 
       <div className="app-body">
         <Sidebar />
-        <main className="app-main">
+        <main className="app-main" ref={main}>
           {route.name === "home" ? <HomePage /> : null}
           {route.name === "modules" ? <ModulesPage /> : null}
           {route.name === "store" ? <StorePage /> : null}
           {route.name === "settings" ? <SettingsPage /> : null}
-          {route.name === "module" ? <ModulePage id={route.id} /> : null}
+          {moduleId ? <div key={moduleId} hidden={route.name !== "module"}><ModulePage id={moduleId} visible={route.name === "module"} /></div> : null}
+          {route.name === "artist" ? (
+            <Suspense fallback={<div className="ui-empty" role="status">{t("artist.loading")}</div>}>
+              <ArtistPage key={JSON.stringify([route.artist, route.yandexId, route.musicbrainzId])} route={route} />
+            </Suspense>
+          ) : null}
         </main>
         <RightDock />
       </div>

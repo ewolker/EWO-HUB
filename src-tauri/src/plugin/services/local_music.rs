@@ -207,6 +207,59 @@ impl LocalMusicService {
         self.streams.library.get(id).map(|track| self.view(&track))
     }
 
+    /// Copies the audio and applies the library's tag edits to the copy only.
+    pub fn export_track(&self, id: &str) -> Result<bool, ServiceError> {
+        use tauri_plugin_dialog::DialogExt;
+
+        let (track, source) = self.streams.library.require_playable(id)?;
+        let name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| ServiceError::new("input", "invalid track file name"))?;
+        let mut dialog = self.app.dialog().file().set_file_name(name);
+        if let Ok(downloads) = self.app.path().download_dir() {
+            dialog = dialog.set_directory(downloads);
+        }
+        let Some(destination) = dialog.blocking_save_file() else {
+            return Ok(false);
+        };
+        let destination = destination
+            .into_path()
+            .map_err(|err| ServiceError::new("input", err.to_string()))?;
+        if !destination
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .zip(source.extension().and_then(|ext| ext.to_str()))
+            .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right))
+        {
+            return Err(ServiceError::new(
+                "input",
+                "the export must keep the original audio extension",
+            ));
+        }
+        let io_error = |err: std::io::Error| ServiceError::new("io", err.to_string());
+        let mut input = std::fs::File::open(source).map_err(io_error)?;
+        let mut output = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&destination)
+            .map_err(io_error)?;
+        let result = (|| {
+            std::io::copy(&mut input, &mut output).map_err(io_error)?;
+            if let Some(overrides) = track.overrides.as_ref().filter(|value| !value.is_empty()) {
+                super::local_export::write_tags(&mut output, overrides)?;
+            }
+            output.sync_all().map_err(io_error)
+        })();
+        drop(output);
+        if let Err(err) = result {
+            let _ = std::fs::remove_file(destination);
+            return Err(err);
+        }
+        Ok(true)
+    }
+
     /// Converts a live local record into the shared player contract.
     pub fn media_track_by_id(&self, id: &str) -> Option<MediaTrack> {
         self.streams
@@ -221,6 +274,27 @@ impl LocalMusicService {
             .tracks()
             .into_iter()
             .map(|track| self.view(&track))
+            .collect()
+    }
+
+    pub(super) fn matching_tracks(
+        &self,
+        matches: impl Fn(&str) -> bool,
+        limit: usize,
+    ) -> Vec<LocalTrackView> {
+        self.streams
+            .library
+            .tracks()
+            .iter()
+            .filter(|track| {
+                let artist = track
+                    .overrides
+                    .as_ref()
+                    .and_then(|metadata| metadata.artist.as_deref());
+                matches(artist.unwrap_or(&track.artist))
+            })
+            .take(limit)
+            .map(|track| self.view(track))
             .collect()
     }
 
@@ -673,6 +747,7 @@ impl LocalMusicService {
                 vec![metadata.artist]
             },
             album: metadata.album,
+            genres: metadata.genre.into_iter().collect(),
             cover_url: self.streams.cover_url(track),
             duration_ms: track.duration_ms,
             available: track.available,
@@ -704,6 +779,7 @@ impl LocalMusicService {
 fn snapshot(track: &LocalTrack) -> PlaylistSnapshot {
     let metadata = track.effective_metadata();
     PlaylistSnapshot {
+        version: None,
         title: metadata.title,
         artist: metadata.artist,
         album: metadata.album,

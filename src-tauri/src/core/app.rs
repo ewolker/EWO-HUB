@@ -14,7 +14,9 @@ use crate::core::state::AppPhase;
 use crate::plugin::api::CORE_API_VERSION;
 use crate::plugin::host::MetricsSnapshot;
 use crate::plugin::manager::PluginManager;
+use crate::plugin::services::artist::ArtistService;
 use crate::plugin::services::collection::CollectionService;
+use crate::plugin::services::favorite_artists::FavoriteArtists;
 use crate::plugin::services::hitmoz::HitMozService;
 use crate::plugin::services::liked_order::LikedOrder;
 use crate::plugin::services::likes::LikeStore;
@@ -23,6 +25,7 @@ use crate::plugin::services::local_music::{LocalMusicService, LocalStreams};
 use crate::plugin::services::local_playlists::LocalPlaylists;
 use crate::plugin::services::local_roots::LocalRoots;
 use crate::plugin::services::media::MediaService;
+use crate::plugin::services::mix::MixService;
 use crate::plugin::services::music::MusicService;
 
 /// Shared application context handed to every IPC command.
@@ -38,6 +41,8 @@ pub struct AppContext {
     pub local_music: Arc<LocalMusicService>,
     /// Unified collection of local and Yandex tracks.
     pub collection: Arc<CollectionService>,
+    pub artists: Arc<ArtistService>,
+    pub favorite_artists: Arc<FavoriteArtists>,
     /// External catalogue of whole recordings. It has no account and no
     /// module, so the shell owns the adapter itself.
     pub hitmoz: Arc<HitMozService>,
@@ -120,6 +125,20 @@ impl AppContext {
             likes.clone(),
             data_dir.join("media-history.json"),
         ));
+        // EWO MIX belongs to the host: it sees the account, the external
+        // catalogues, the local likes and the listening history, none of which
+        // a sandboxed module is allowed to read.
+        let favorite_artists = Arc::new(FavoriteArtists::open(
+            music_dir.join("favorite-artists.json"),
+        )?);
+        let local_playlists = Arc::new(LocalPlaylists::open(music_dir.clone())?);
+        let mix = Arc::new(
+            MixService::open(music_dir.clone(), music.clone(), likes.clone())?
+                .with_playlists(local_playlists.clone())
+                .with_favorite_artists(favorite_artists.clone())
+                .with_logger(logger.clone()),
+        );
+        media.attach_mix(mix);
 
         // The local source is a shell feature: the library owns the files and
         // the asset scope, while the shared player only sees a prepared URL.
@@ -128,7 +147,6 @@ impl AppContext {
         local_streams.restore_permissions();
         music.attach_local_streams(local_streams.clone());
         let local_roots = Arc::new(LocalRoots::open(music_dir.clone())?);
-        let local_playlists = Arc::new(LocalPlaylists::open(music_dir)?);
         let local_music = Arc::new(LocalMusicService::new(
             local_streams,
             media.clone(),
@@ -144,6 +162,12 @@ impl AppContext {
             music.clone(),
             media.clone(),
         ));
+        let artists = Arc::new(ArtistService::new(
+            music.clone(),
+            hitmoz.clone(),
+            local_music.clone(),
+            collection.clone(),
+        )?);
 
         let plugins = Arc::new(PluginManager::new(
             app.clone(),
@@ -195,6 +219,8 @@ impl AppContext {
             media,
             local_music,
             collection,
+            artists,
+            favorite_artists,
             hitmoz,
             phase: RwLock::new(AppPhase::Ready),
             startup_ms: AtomicU64::new(startup_ms as u64),

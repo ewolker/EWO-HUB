@@ -3,13 +3,15 @@
 //! The player itself lives in the core so playback survives a module switch.
 //! The window only mirrors the state and forwards user commands.
 
+use ewo_music_core::TrackSearchEdition;
 use serde_json::{json, Value};
 use tauri::State;
 
 use crate::core::app::AppContext;
 use crate::core::error::{AppError, AppResult};
-use crate::plugin::services::media::{MediaState, StepReason};
+use crate::plugin::services::media::{MediaState, MediaTrack, StepReason};
 use crate::plugin::services::music::ServiceError;
+use crate::plugin::services::track::TrackKey;
 
 /// Serializable failure of a stream refresh.
 ///
@@ -57,37 +59,123 @@ pub fn get_media_state(context: State<'_, AppContext>) -> MediaState {
     context.media.snapshot()
 }
 
+#[tauri::command]
+pub fn get_music_edition(context: State<'_, AppContext>) -> TrackSearchEdition {
+    context.config.music_edition()
+}
+
+#[tauri::command]
+pub async fn set_music_edition(
+    context: State<'_, AppContext>,
+    edition: TrackSearchEdition,
+) -> AppResult<TrackSearchEdition> {
+    let config = context.config.clone();
+    let media = context.media.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if config.set_music_edition(edition)? {
+            media.maybe_prefetch_stream();
+        }
+        Ok(edition)
+    })
+    .await
+    .map_err(|err| AppError::plugin(format!("music settings task failed: {err}")))?
+}
+
+#[tauri::command]
+pub async fn start_track_wave(
+    context: State<'_, AppContext>,
+    track: MediaTrack,
+) -> AppResult<MediaState> {
+    if !track.can_seed_mix() {
+        return Err(AppError::not_found("invalid track wave seed"));
+    }
+    let media = context.inner().media.clone();
+    tauri::async_runtime::spawn_blocking(move || media.start_track_wave(track))
+        .await
+        .map_err(|err| AppError::plugin(format!("player task failed: {err}")))
+}
+
+#[tauri::command]
+pub async fn start_artist_wave(
+    context: State<'_, AppContext>,
+    artist: ewo_music_core::FavoriteArtist,
+) -> AppResult<MediaState> {
+    if !artist.key.is_valid() || artist.name.trim().is_empty() || artist.name.len() > 512 {
+        return Err(AppError::Config("invalid artist wave seed".into()));
+    }
+    let media = context.media.clone();
+    tauri::async_runtime::spawn_blocking(move || media.start_artist_wave(artist))
+        .await
+        .map_err(|err| AppError::plugin(format!("player task failed: {err}")))
+}
+
+#[tauri::command]
+pub async fn set_queue_dislike(
+    context: State<'_, AppContext>,
+    key: TrackKey,
+    disliked: bool,
+) -> AppResult<MediaState> {
+    let media = context.inner().media.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if disliked {
+            media.dislike_key(&key, None)
+        } else {
+            media.undo_dislike_key(Some(&key))
+        }
+    })
+    .await
+    .map_err(|err| AppError::plugin(format!("player task failed: {err}")))
+}
+
 /// Applies a transport command: play, pause, toggle, next, ended, previous, stop.
 #[tauri::command]
 pub async fn control_media(
     context: State<'_, AppContext>,
     action: String,
+    played_seconds: Option<i64>,
+    playback_id: Option<u64>,
 ) -> AppResult<MediaState> {
+    let played_seconds = played_seconds.filter(|seconds| *seconds >= 0);
     let media = context.inner().media.clone();
     let current = media.snapshot();
     match action.as_str() {
+        "autoMix:on" => Ok(media.set_auto_mix(true)),
+        "autoMix:off" => Ok(media.set_auto_mix(false)),
         "play" => Ok(media.set_playing(true)),
         "pause" => Ok(media.set_playing(false)),
         "toggle" => Ok(media.set_playing(!current.playing)),
         "stop" => Ok(media.stop()),
-        "next" => {
-            tauri::async_runtime::spawn_blocking(move || media.step(1, StepReason::User, None))
-                .await
-                .map_err(|err| AppError::plugin(format!("player task failed: {err}")))
-        }
+        "next" => tauri::async_runtime::spawn_blocking(move || {
+            media.step(1, StepReason::User, played_seconds)
+        })
+        .await
+        .map_err(|err| AppError::plugin(format!("player task failed: {err}"))),
         // The element reached the end of the track: the station must receive
         // "trackFinished", not a deliberate "skip".
-        "ended" => {
-            tauri::async_runtime::spawn_blocking(move || media.step(1, StepReason::Finished, None))
-                .await
-                .map_err(|err| AppError::plugin(format!("player task failed: {err}")))
-        }
-        "previous" => {
-            tauri::async_runtime::spawn_blocking(move || media.step(-1, StepReason::User, None))
-                .await
-                .map_err(|err| AppError::plugin(format!("player task failed: {err}")))
-        }
+        "ended" | "finishSingle" => tauri::async_runtime::spawn_blocking(move || {
+            media.step_for(1, StepReason::Finished, played_seconds, playback_id)
+        })
+        .await
+        .map_err(|err| AppError::plugin(format!("player task failed: {err}"))),
+        "unavailable" => tauri::async_runtime::spawn_blocking(move || {
+            media.step_for(1, StepReason::Unavailable, None, playback_id)
+        })
+        .await
+        .map_err(|err| AppError::plugin(format!("player task failed: {err}"))),
+        "previous" => tauri::async_runtime::spawn_blocking(move || {
+            media.step(-1, StepReason::User, played_seconds)
+        })
+        .await
+        .map_err(|err| AppError::plugin(format!("player task failed: {err}"))),
         "like" => tauri::async_runtime::spawn_blocking(move || media.toggle_like())
+            .await
+            .map_err(|err| AppError::plugin(format!("player task failed: {err}"))),
+        "dislike" => {
+            tauri::async_runtime::spawn_blocking(move || media.feedback("dislike", played_seconds))
+                .await
+                .map_err(|err| AppError::plugin(format!("player task failed: {err}")))
+        }
+        "undoDislike" => tauri::async_runtime::spawn_blocking(move || media.undo_dislike())
             .await
             .map_err(|err| AppError::plugin(format!("player task failed: {err}"))),
         "shuffle" => Ok(media.set_shuffle(!current.shuffle)),
@@ -158,13 +246,9 @@ fn parse_index(action: &str, part: usize, max: Option<usize>) -> AppResult<usize
 
 /// Restores a queue snapshot after an undo in the shell.
 #[tauri::command]
-pub async fn restore_queue(
-    context: State<'_, AppContext>,
-    queue: Vec<crate::plugin::services::media::MediaTrack>,
-    index: usize,
-) -> AppResult<MediaState> {
+pub async fn restore_queue(context: State<'_, AppContext>, revision: u64) -> AppResult<MediaState> {
     let media = context.inner().media.clone();
-    tauri::async_runtime::spawn_blocking(move || media.restore_queue(queue, index))
+    tauri::async_runtime::spawn_blocking(move || media.restore_queue(revision))
         .await
         .map_err(|err| AppError::plugin(format!("player task failed: {err}")))
 }

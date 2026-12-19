@@ -20,13 +20,22 @@ import type {
   SystemMetrics,
   UiSettings,
   MediaState,
-  MediaTrack,
+  TrackSearchEdition,
   UiTimedLyrics,
 } from "../lib/types";
 
-export type Route =
+type MainRoute =
   | { name: "home" | "modules" | "store" | "settings" }
-  | { name: "module"; id: string; action?: string; token?: number };
+  | { name: "module"; id: string; action?: string; token?: number; section?: string };
+
+export type Route = MainRoute | {
+  name: "artist";
+  artist: string;
+  yandexId?: string;
+  musicbrainzId?: string;
+  back: MainRoute;
+  backLabel?: "search" | "collection" | "wave";
+};
 
 export type ToastAction = { label: string; run: () => void };
 export type ToastTone = "error" | "ok";
@@ -45,6 +54,9 @@ interface HubContextValue {
   settings: Settings | null;
   modules: ModuleInfo[];
   media: MediaState | null;
+  edition: TrackSearchEdition | null;
+  savingEdition: boolean;
+  toggleEdition: () => Promise<void>;
   playbackPosition: number;
   playbackDuration: number;
   lyricLine: string | null;
@@ -64,7 +76,7 @@ interface HubContextValue {
   refreshSystemMetrics: () => Promise<void>;
   saveSettings: (next: Settings) => Promise<void>;
   patchSettings: (patch: Partial<Settings>) => void;
-  controlMedia: (action: string) => Promise<MediaState | null>;
+  controlMedia: (action: string, playedSeconds?: number, playbackId?: number) => Promise<MediaState | null>;
   /** Re-resolves the current link; failures are handled by the player. */
   refreshMediaStream: (trackId: string, source?: string) => Promise<MediaState>;
   /** Recovery-aware transport state shared by the keyboard and palette. */
@@ -73,7 +85,7 @@ interface HubContextValue {
   togglePlayback: () => void;
   registerPlaybackToggle: (handler: (() => void) | null) => void;
   reportTransportPlaying: (playing: boolean) => void;
-  restoreQueue: (queue: MediaTrack[], index: number) => Promise<void>;
+  restoreQueue: (revision: number) => Promise<void>;
   setPlayback: (position: number, duration: number) => void;
   seek: (key: TrackKey, seconds: number) => void;
   setLyricLine: (line: string | null) => void;
@@ -103,7 +115,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [modules, setModules] = useState<ModuleInfo[]>([]);
-  const [media, setMedia] = useState<MediaState | null>(null);
+  const [media, updateMedia] = useState<MediaState | null>(null);
+  const setMedia = useCallback((next: MediaState) => {
+    updateMedia((current) => current && current.revision >= next.revision ? current : next);
+  }, []);
+  const [edition, setEdition] = useState<TrackSearchEdition | null>(null);
+  const [savingEdition, setSavingEdition] = useState(false);
   const [playbackPosition, setPlaybackPosition] = useState(0);
   const [playbackDuration, setPlaybackDuration] = useState(0);
   const [lyricLine, setLyricLineState] = useState<string | null>(null);
@@ -226,10 +243,32 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  const musicVisible = route.name === "artist" || (route.name === "module" && route.id === "yandex.music");
+  useEffect(() => {
+    if (!musicVisible || edition !== null) return;
+    let active = true;
+    void hub.musicEdition().then((value) => {
+      if (active) setEdition(value);
+    }).catch((err) => { if (active) notify(errorMessage(err), undefined, "error"); });
+    return () => { active = false; };
+  }, [musicVisible, edition, notify]);
+
+  const toggleEdition = useCallback(async () => {
+    if (savingEdition || edition === null) return;
+    setSavingEdition(true);
+    try {
+      setEdition(await hub.setMusicEdition(edition === "uncensored" ? "standard" : "uncensored"));
+    } catch (err) {
+      notify(errorMessage(err), undefined, "error");
+    } finally {
+      setSavingEdition(false);
+    }
+  }, [edition, savingEdition, notify]);
+
   const controlMedia = useCallback(
-    async (action: string): Promise<MediaState | null> => {
+    async (action: string, playedSeconds?: number, playbackId?: number): Promise<MediaState | null> => {
       try {
-        const next = await hub.controlMedia(action);
+        const next = await hub.controlMedia(action, playedSeconds, playbackId);
         setMedia(next);
         return next;
       } catch (err) {
@@ -269,9 +308,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const restoreQueue = useCallback(
-    async (queue: MediaTrack[], index: number) => {
+    async (revision: number) => {
       try {
-        setMedia(await hub.restoreQueue(queue, index));
+        setMedia(await hub.restoreQueue(revision));
       } catch (err) {
         notify(errorMessage(err));
       }
@@ -281,7 +320,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const setPlayback = useCallback((position: number, duration: number) => {
     setPlaybackPosition(position);
-    if (Number.isFinite(duration) && duration > 0) setPlaybackDuration(duration);
+    setPlaybackDuration(Number.isFinite(duration) && duration > 0 ? duration : 0);
   }, []);
 
   const seek = useCallback((key: TrackKey, seconds: number) => {
@@ -337,7 +376,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [updateUi],
   );
 
-  const navigate = useCallback((next: Route) => setRoute(next), []);
+  const navigationToken = useRef(0);
+  const navigate = useCallback((next: Route) => {
+    setRoute(next.name === "module" && next.action ? { ...next, token: ++navigationToken.current } : next);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -407,6 +449,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       settings,
       modules,
       media,
+      edition,
+      savingEdition,
+      toggleEdition,
       playbackPosition,
       playbackDuration,
       lyricLine,
@@ -451,6 +496,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       settings,
       modules,
       media,
+      edition,
+      savingEdition,
+      toggleEdition,
       playbackPosition,
       playbackDuration,
       lyricLine,

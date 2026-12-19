@@ -1,9 +1,8 @@
 //! Persistent likes of sources that have no account of their own.
 //!
 //! A like is a source-aware [`TrackKey`] plus a metadata snapshot. The
-//! snapshot keeps the row readable after a local file is moved or removed, but
-//! it is never identity: the key decides whether two records are the same
-//! composition. Yandex likes stay account state of Yandex and are not copied
+//! snapshot keeps the row readable and matches equivalent recordings across
+//! catalogues. Yandex likes stay account state of Yandex and are not copied
 //! here, so this store never pretends to be a cloud sync.
 
 use std::collections::HashSet;
@@ -30,6 +29,8 @@ const MAX_TEXT: usize = 512;
 #[serde(rename_all = "camelCase")]
 pub struct LikeSnapshot {
     pub title: String,
+    #[serde(default)]
+    pub version: Option<String>,
     #[serde(default)]
     pub artists: Vec<String>,
     #[serde(default)]
@@ -58,6 +59,7 @@ impl LikeSnapshot {
     pub fn new(title: impl Into<String>) -> Self {
         Self {
             title: title.into(),
+            version: None,
             artists: Vec::new(),
             genres: Vec::new(),
             album: None,
@@ -66,14 +68,78 @@ impl LikeSnapshot {
             available: true,
         }
     }
+
+    pub(super) fn same_recording(&self, other: &Self) -> bool {
+        let normalize = super::artist::normalized;
+        if normalize(&self.title) != normalize(&other.title)
+            || normalize(self.version.as_deref().unwrap_or_default())
+                != normalize(other.version.as_deref().unwrap_or_default())
+            || !matches!((self.duration_ms, other.duration_ms), (Some(a), Some(b))
+                if a > 0 && b > 0 && a.abs_diff(b) <= 2_000)
+        {
+            return false;
+        }
+        fn credits(names: &[String]) -> std::collections::BTreeSet<String> {
+            names
+                .iter()
+                .flat_map(|name| ewo_music_core::split_credits(name))
+                .map(|name| super::artist::normalized(&name))
+                .filter(|name| !name.is_empty())
+                .collect()
+        }
+        let artists = credits(&self.artists);
+        !artists.is_empty() && !self.title.trim().is_empty() && artists == credits(&other.artists)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LikeRecord {
     pub key: TrackKey,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<TrackKey>,
     pub snapshot: LikeSnapshot,
     pub liked_at: i64,
+}
+
+impl LikeRecord {
+    fn matches(&self, key: &TrackKey, snapshot: &LikeSnapshot) -> bool {
+        &self.key == key || self.aliases.contains(key) || self.snapshot.same_recording(snapshot)
+    }
+
+    fn merge(&mut self, other: Self) {
+        let is_metadata =
+            |key: &TrackKey| matches!(key.source(), "deezer" | "genius" | "musicbrainz");
+        let prefer_metadata = is_metadata(&other.key) && !is_metadata(&self.key);
+        if let Some(album) = other
+            .snapshot
+            .album
+            .filter(|_| prefer_metadata || self.snapshot.album.is_none())
+        {
+            self.snapshot.album = Some(album);
+        }
+        if let Some(cover) = other
+            .snapshot
+            .cover_url
+            .filter(|_| prefer_metadata || self.snapshot.cover_url.is_none())
+        {
+            self.snapshot.cover_url = Some(cover);
+        }
+        if other.snapshot.available
+            && (!self.snapshot.available || is_metadata(&self.key) && !is_metadata(&other.key))
+        {
+            self.aliases
+                .push(std::mem::replace(&mut self.key, other.key));
+            self.snapshot.available = true;
+        } else if other.key != self.key {
+            self.aliases.push(other.key);
+        }
+        for alias in other.aliases {
+            if alias != self.key && !self.aliases.contains(&alias) {
+                self.aliases.push(alias);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,7 +205,17 @@ impl LikeStore {
     }
 
     pub fn contains(&self, key: &TrackKey) -> bool {
-        self.lock().likes.iter().any(|record| &record.key == key)
+        self.lock()
+            .likes
+            .iter()
+            .any(|record| &record.key == key || record.aliases.contains(key))
+    }
+
+    pub(super) fn contains_recording(&self, key: &TrackKey, snapshot: &LikeSnapshot) -> bool {
+        self.lock()
+            .likes
+            .iter()
+            .any(|record| record.matches(key, snapshot))
     }
 
     pub fn keys(&self) -> HashSet<TrackKey> {
@@ -167,16 +243,26 @@ impl LikeStore {
         validate_key(&key)?;
         let snapshot = clean_snapshot(snapshot);
         let mut state = self.lock();
-        let existing = state.likes.iter().position(|record| record.key == key);
+        let existing = state
+            .likes
+            .iter()
+            .position(|record| record.matches(&key, &snapshot));
         let mut next = state.clone();
         if liked {
             let record = LikeRecord {
                 key,
+                aliases: Vec::new(),
                 snapshot,
                 liked_at: now_ms(),
             };
             match existing {
-                Some(index) => next.likes[index] = record,
+                Some(index) => {
+                    if next.likes[index].key == record.key {
+                        next.likes[index].snapshot = record.snapshot;
+                    } else {
+                        next.likes[index].merge(record);
+                    }
+                }
                 None => {
                     if next.likes.len() >= MAX_LIKES {
                         return Err(ServiceError::new(
@@ -187,8 +273,8 @@ impl LikeStore {
                     next.likes.push(record);
                 }
             }
-        } else if let Some(index) = existing {
-            next.likes.remove(index);
+        } else if existing.is_some() {
+            next.likes.retain(|record| !record.matches(&key, &snapshot));
         } else {
             return Ok(false);
         }
@@ -269,6 +355,25 @@ fn sanitize(state: &mut LikeState) -> bool {
         }
         true
     });
+    let mut groups = std::collections::HashMap::<String, Vec<usize>>::new();
+    let mut records: Vec<LikeRecord> = Vec::new();
+    for record in std::mem::take(&mut state.likes) {
+        let candidates = groups
+            .entry(super::artist::normalized(&record.snapshot.title))
+            .or_default();
+        if let Some(&index) = candidates
+            .iter()
+            .find(|&&i| records[i].snapshot.same_recording(&record.snapshot))
+        {
+            records[index].liked_at = records[index].liked_at.max(record.liked_at);
+            records[index].merge(record);
+            changed = true;
+        } else {
+            candidates.push(records.len());
+            records.push(record);
+        }
+    }
+    state.likes = records;
     changed
 }
 
@@ -296,6 +401,7 @@ mod tests {
     fn snapshot(title: &str) -> LikeSnapshot {
         LikeSnapshot {
             title: title.to_string(),
+            version: None,
             artists: vec!["Artist".to_string()],
             genres: vec!["rock".to_string()],
             album: Some("Album".to_string()),
@@ -345,6 +451,77 @@ mod tests {
             .set(external.clone(), snapshot("External"), true)
             .expect("like");
         assert_eq!(store.list().len(), 2);
+    }
+
+    #[test]
+    fn cross_catalogue_like_and_unlike_use_one_recording() {
+        let store = LikeStore::memory();
+        let search = TrackKey::new("fkcensor", "search");
+        let album = TrackKey::new("deezer", "album");
+        let original = snapshot("лиза, настя");
+        let mut metadata = original.clone();
+        metadata.title = " ЛИЗА,  НАСТЯ ".into();
+        metadata.duration_ms = Some(2900);
+        store
+            .set(search.clone(), original.clone(), true)
+            .expect("search like");
+        assert!(store.contains_recording(&album, &metadata));
+        store
+            .set(album.clone(), metadata.clone(), true)
+            .expect("album like");
+        let likes = store.list();
+        assert_eq!(likes.len(), 1);
+        assert_eq!(likes[0].key, search);
+        assert!(likes[0].aliases.contains(&album));
+        assert!(store.set(album, metadata, false).expect("unlike"));
+        assert!(!store.contains_recording(&search, &original));
+    }
+
+    #[test]
+    fn migration_keeps_distinct_editions_and_duration() {
+        let root = temp_root("editions");
+        let original = snapshot("лиза, настя");
+        let mut remix = original.clone();
+        remix.version = Some("Remix".into());
+        let mut live = original.clone();
+        live.title.push_str(" (Live)");
+        let mut longer = original.clone();
+        longer.duration_ms = Some(3001);
+        let likes = [
+            ("fkcensor", original.clone()),
+            ("deezer", original.clone()),
+            ("musicbrainz", original),
+            ("hitmoz", remix),
+            ("hitmoz", live),
+            ("hitmoz", longer),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (source, snapshot))| LikeRecord {
+            key: TrackKey::new(source, index.to_string()),
+            aliases: Vec::new(),
+            snapshot,
+            liked_at: index as i64,
+        })
+        .collect();
+        local_store::save(
+            &root.join(LIKES_FILE),
+            &LikeState { version: 1, likes },
+            "likes",
+        )
+        .expect("fixture");
+        let store = LikeStore::open(root.clone()).expect("migrate");
+        let records = store.list();
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[3].aliases.len(), 2);
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.liked_at)
+                .collect::<Vec<_>>(),
+            vec![5, 4, 3, 2]
+        );
+        assert_eq!(LikeStore::open(root).expect("reopen").list(), records);
     }
 
     #[test]

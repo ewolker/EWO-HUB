@@ -144,6 +144,16 @@ test("a cancelled load does not block the next URL-less transition", async () =>
   assert.equal(second.audio.src, "https://cdn.test/track");
 });
 
+test("a seek while waiting for metadata supersedes the recovery position", async () => {
+  let target = 90;
+  const { audio, load, positions } = setup({ position: () => target });
+  target = 15;
+  audio.emit("loadedmetadata");
+  await load.promise;
+  assert.equal(audio.currentTime, 15);
+  assert.deepEqual(positions, [{ position: 15, duration: 240 }]);
+});
+
 test("metadata restores the saved position and starts playback", async () => {
   const { audio, timers, positions, load } = setup({ position: 33 });
   audio.duration = 200;
