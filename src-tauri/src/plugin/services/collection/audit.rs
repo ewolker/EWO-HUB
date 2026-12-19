@@ -98,35 +98,34 @@ impl CollectionService {
         let next = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..2 {
-                scope.spawn(|| loop {
-                    let Some(track) = rows.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                        break;
-                    };
-                    let outcome = self.probe_liked_audio(track, &client);
-                    let mut report = report.lock().unwrap_or_else(|e| e.into_inner());
-                    report.checked += 1;
-                    match outcome {
-                        Ok((source, true, _)) => {
-                            report.preview += 1;
-                            *report
-                                .sources
-                                .entry(format!("{source} (preview)"))
-                                .or_default() += 1;
-                        }
-                        Ok((source, false, unverified)) => {
-                            report.full += 1;
-                            report.unverified += usize::from(unverified);
-                            if source != track.source {
+                scope.spawn(|| {
+                    while let Some(track) = rows.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let outcome = self.probe_liked_audio(track, &client);
+                        let mut report = report.lock().unwrap_or_else(|e| e.into_inner());
+                        report.checked += 1;
+                        match outcome {
+                            Ok((source, true, _)) => {
+                                report.preview += 1;
                                 *report
-                                    .substitutions
-                                    .entry(format!("{} → {source}", track.source))
+                                    .sources
+                                    .entry(format!("{source} (preview)"))
                                     .or_default() += 1;
                             }
-                            *report.sources.entry(source).or_default() += 1;
+                            Ok((source, false, unverified)) => {
+                                report.full += 1;
+                                report.unverified += usize::from(unverified);
+                                if source != track.source {
+                                    *report
+                                        .substitutions
+                                        .entry(format!("{} → {source}", track.source))
+                                        .or_default() += 1;
+                                }
+                                *report.sources.entry(source).or_default() += 1;
+                            }
+                            Err(error) => *report.errors.entry(error).or_default() += 1,
                         }
-                        Err(error) => *report.errors.entry(error).or_default() += 1,
+                        persist(path, &report);
                     }
-                    persist(path, &report);
                 });
             }
         });
