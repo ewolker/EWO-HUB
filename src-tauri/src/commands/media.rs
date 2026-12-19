@@ -69,16 +69,9 @@ pub async fn set_music_edition(
     context: State<'_, AppContext>,
     edition: TrackSearchEdition,
 ) -> AppResult<TrackSearchEdition> {
-    let config = context.config.clone();
-    let media = context.media.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        if config.set_music_edition(edition)? {
-            media.maybe_prefetch_stream();
-        }
-        Ok(edition)
-    })
-    .await
-    .map_err(|err| AppError::plugin(format!("music settings task failed: {err}")))?
+    // Keep the command compatible with older clients.
+    let _ = edition;
+    Ok(context.config.music_edition())
 }
 
 #[tauri::command]

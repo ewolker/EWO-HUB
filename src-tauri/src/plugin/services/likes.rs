@@ -148,6 +148,28 @@ struct LikeState {
     version: u32,
     #[serde(default)]
     likes: Vec<LikeRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sources: Vec<LikeSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedRecording {
+    pub key: TrackKey,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LikeSource {
+    key: TrackKey,
+    snapshot: LikeSnapshot,
+    recording: SavedRecording,
+}
+
+impl LikeSource {
+    fn matches(&self, key: &TrackKey, snapshot: &LikeSnapshot) -> bool {
+        &self.key == key || self.snapshot.same_recording(snapshot)
+    }
 }
 
 impl Default for LikeState {
@@ -155,6 +177,7 @@ impl Default for LikeState {
         Self {
             version: LIKES_VERSION,
             likes: Vec::new(),
+            sources: Vec::new(),
         }
     }
 }
@@ -167,6 +190,10 @@ pub struct LikeStore {
 
 impl LikeStore {
     pub fn open(root: PathBuf) -> AppResult<Self> {
+        Self::open_with_migration(root, true)
+    }
+
+    pub(crate) fn open_with_migration(root: PathBuf, persist: bool) -> AppResult<Self> {
         let path = root.join(LIKES_FILE);
         let mut state: LikeState = local_store::load(&path)
             .map_err(AppError::Config)?
@@ -176,7 +203,7 @@ impl LikeStore {
             path: Some(path),
             state: Mutex::new(state),
         };
-        if changed {
+        if changed && persist {
             store.save()?;
         }
         Ok(store)
@@ -230,6 +257,52 @@ impl LikeStore {
         let mut likes = self.lock().likes.clone();
         likes.sort_by_key(|like| std::cmp::Reverse(like.liked_at));
         likes
+    }
+
+    pub(super) fn recording(
+        &self,
+        key: &TrackKey,
+        snapshot: &LikeSnapshot,
+    ) -> Option<SavedRecording> {
+        self.lock()
+            .sources
+            .iter()
+            .find(|row| row.matches(key, snapshot))
+            .map(|row| row.recording.clone())
+    }
+
+    pub(super) fn set_recording(
+        &self,
+        key: TrackKey,
+        snapshot: LikeSnapshot,
+        recording: Option<SavedRecording>,
+    ) -> Result<(), ServiceError> {
+        validate_key(&key)?;
+        let snapshot = clean_snapshot(snapshot);
+        let mut state = self.lock();
+        let mut next = state.clone();
+        next.sources.retain(|row| !row.matches(&key, &snapshot));
+        if let Some(mut recording) = recording {
+            validate_key(&recording.key)?;
+            recording.version = recording
+                .version
+                .map(|version| clamp_text(&version, MAX_TEXT));
+            if next.sources.len() >= MAX_LIKES {
+                return Err(ServiceError::new("input", "too many saved recordings"));
+            }
+            next.sources.push(LikeSource {
+                key,
+                snapshot,
+                recording,
+            });
+        } else if next.sources.len() == state.sources.len() {
+            return Ok(());
+        }
+        if let Some(path) = self.path.as_ref() {
+            local_store::save(path, &next, "the likes")?;
+        }
+        *state = next;
+        Ok(())
     }
 
     /// Adds, refreshes or removes one like. Returns `true` when the stored
@@ -506,7 +579,11 @@ mod tests {
         .collect();
         local_store::save(
             &root.join(LIKES_FILE),
-            &LikeState { version: 1, likes },
+            &LikeState {
+                version: 1,
+                likes,
+                sources: Vec::new(),
+            },
             "likes",
         )
         .expect("fixture");
@@ -522,6 +599,33 @@ mod tests {
             vec![5, 4, 3, 2]
         );
         assert_eq!(LikeStore::open(root).expect("reopen").list(), records);
+    }
+
+    #[test]
+    fn saved_recording_survives_restart_and_auto_keeps_the_like() {
+        let dir = temp_root("saved-recording");
+        let key = TrackKey::new("deezer", "album");
+        let equivalent = TrackKey::new("hitmoz", "catalogue");
+        let snapshot = snapshot("Track");
+        let chosen = SavedRecording {
+            key: TrackKey::new("yandex", "42"),
+            version: Some("Original".into()),
+        };
+        let store = LikeStore::open(dir.clone()).expect("store");
+        store
+            .set(key.clone(), snapshot.clone(), true)
+            .expect("like");
+        assert!(store.recording(&key, &snapshot).is_none());
+        store
+            .set_recording(key.clone(), snapshot.clone(), Some(chosen.clone()))
+            .expect("save");
+        let reopened = LikeStore::open(dir).expect("reopen");
+        assert_eq!(reopened.recording(&equivalent, &snapshot), Some(chosen));
+        reopened
+            .set_recording(equivalent, snapshot.clone(), None)
+            .expect("auto");
+        assert!(reopened.contains(&key));
+        assert!(reopened.recording(&key, &snapshot).is_none());
     }
 
     #[test]

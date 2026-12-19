@@ -69,7 +69,7 @@ async function run() {
     throw new Error("Missing isolated test library");
   }
   await hub.controlMedia("stop");
-  await hub.setMusicEdition("standard");
+  if (await hub.setMusicEdition("standard") !== "uncensored") throw new Error("Edition can still be disabled");
   // Only catalogue metadata is supplied by the fixture. The app builds its own queue.
   const artistRows: ArtistTrack[] = tracks.map(({ id, title, durationMs }, index) => {
     const track = { id, title, durationMs, source: "local", artists: ["Queue fixture"], available: true, liked: false };
@@ -115,15 +115,33 @@ async function run() {
   }
   const recording = artistRows.find((row) => row.track.id === start.track?.id)?.track;
   if (!recording) throw new Error("Missing current fixture recording");
-  for (const edition of ["standard", "uncensored"] as const) {
-    await hub.setMusicEdition(edition);
+  for (const edition of ["uncensored"] as const) {
+    const beforeLike = await hub.mediaState();
     const alias = { ...recording, source: "hitmoz", id: "like-fixture" };
     await hub.setCollectionLike(alias, true);
     await until(`Like from catalogue reaches the player (${edition})`, () =>
       document.querySelector(".player-like")?.getAttribute("aria-pressed") === "true");
+    const afterLike = await hub.mediaState();
+    if (afterLike.playbackId !== beforeLike.playbackId || afterLike.streamRevision !== beforeLike.streamRevision || afterLike.url !== beforeLike.url) {
+      throw new Error("Like changed the audio stream");
+    }
     const collection = await hub.musicCollection();
     if (collection.liked.filter((item) => item.title === recording.title).length !== 1) {
       throw new Error(`Expected exactly one collection like (${edition})`);
+    }
+    const liked = collection.liked.find((item) => item.title === recording.title);
+    if (liked?.savedRecording?.key.trackId !== alias.id || liked.savedRecording.key.source !== alias.source) {
+      throw new Error("The new like did not retain the selected source");
+    }
+    await hub.setCollectionRecording(recording, { source: recording.source, trackId: recording.id });
+    const manual = (await hub.musicCollection()).liked.find((item) => item.title === recording.title);
+    if (manual?.savedRecording?.key.trackId !== recording.id || manual.savedRecording.key.source !== recording.source) {
+      throw new Error("The collection did not retain the manual source");
+    }
+    await hub.setCollectionRecording(recording, null);
+    const automatic = (await hub.musicCollection()).liked.find((item) => item.title === recording.title);
+    if (!automatic?.liked || automatic.savedRecording != null) {
+      throw new Error("Auto did not clear the source while preserving the like");
     }
     press(".player-like");
     await until(`Unlike from player (${edition})`, () =>
@@ -132,7 +150,7 @@ async function run() {
       throw new Error(`Like survived unlike (${edition})`);
     }
   }
-  await hub.setMusicEdition("standard");
+  if (await hub.setMusicEdition("standard") !== "uncensored") throw new Error("Edition can still be disabled");
   press('[data-transport="previous"]');
   await until("Back", () => playing("Alfa-Pvp"));
   press('[data-transport="next"]');

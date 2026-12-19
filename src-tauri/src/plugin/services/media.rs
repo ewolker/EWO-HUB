@@ -84,6 +84,8 @@ where
 pub struct MediaTrack {
     #[serde(skip)]
     pub artist_row: Option<Arc<super::artist::ArtistRecording>>,
+    #[serde(skip)]
+    pub(crate) saved_recording: Option<super::likes::SavedRecording>,
     #[serde(default)]
     pub id: String,
     /// Where the track came from. Old queues and history files without the
@@ -133,6 +135,7 @@ impl Default for MediaTrack {
     fn default() -> Self {
         Self {
             artist_row: None,
+            saved_recording: None,
             id: String::new(),
             source: default_source(),
             title: String::new(),
@@ -484,8 +487,27 @@ impl MediaService {
         track: &MediaTrack,
         force: bool,
     ) -> Option<PlaybackStream> {
-        let stream = self.resolve_standard(track, force).ok()?;
-        (!stream.stream.preview).then_some(stream)
+        if let Ok(stream) = self.resolve_standard(track, force) {
+            if !stream.stream.preview {
+                return Some(stream);
+            }
+        }
+        if super::replacements::Feed::for_source(&track.source).is_some()
+            && !super::replacements::is_synthetic(&track.id)
+            && self.music.has_yandex_session()
+        {
+            let key = TrackKey::new(YANDEX_SOURCE, &track.id);
+            let stream = self.streams.resolve_stream(&key, force).ok()?;
+            if !stream.preview {
+                return Some(PlaybackStream {
+                    key,
+                    stream,
+                    original: false,
+                    unverified: false,
+                });
+            }
+        }
+        None
     }
 
     fn edition_playback(resolved: super::edition::EditionStream, original: bool) -> PlaybackStream {
@@ -521,6 +543,29 @@ impl MediaService {
         row: &MediaTrack,
         session: u64,
     ) -> Result<(MediaTrack, PlaybackStream), ServiceError> {
+        if let Some(recording) = &row.saved_recording {
+            let stream = self
+                .streams
+                .resolve_stream(&recording.key, false)
+                .map_err(|_| ServiceError::new("unavailable", "saved_recording_unavailable"))?;
+            if stream.preview {
+                return Err(ServiceError::new(
+                    "unavailable",
+                    "saved_recording_unavailable",
+                ));
+            }
+            let mut track = row.clone();
+            self.apply_cached_like(&mut track);
+            return Ok((
+                track,
+                PlaybackStream {
+                    key: recording.key.clone(),
+                    stream,
+                    original: false,
+                    unverified: false,
+                },
+            ));
+        }
         // If the preference changed during a catalogue request, discard that answer.
         loop {
             let original = self.original_mode();
@@ -577,14 +622,12 @@ impl MediaService {
                 let marked = ewo_music_core::TrackSearchEdition::Uncensored
                     .accepts(&track.title, track.version.as_deref());
                 let replacement = super::replacements::Feed::for_source(&track.source).is_some();
-                stream.original =
-                    original && !stream.stream.preview && track.source != LOCAL_SOURCE;
+                stream.original = original
+                    && !stream.stream.preview
+                    && !matches!(track.source.as_str(), LOCAL_SOURCE | YANDEX_SOURCE)
+                    && !ewo_music_core::is_edited_recording(&track.title, track.version.as_deref());
                 stream.unverified = stream.original && (!marked || replacement);
-                if (replacement
-                    || row.is_yandex()
-                    || super::replacements::Feed::for_source(&row.source).is_some())
-                    && track.key() != row.key()
-                {
+                if track.key() != row.key() {
                     track = row.clone();
                     self.apply_cached_like(&mut track);
                 }
@@ -594,6 +637,51 @@ impl MediaService {
                 return result;
             }
         }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn inspect_collection_audio(
+        &self,
+        row: &MediaTrack,
+    ) -> Result<(TrackKey, PreparedStream, bool), ServiceError> {
+        let session = self.session.load(Ordering::Relaxed);
+        match self.resolve_row(row, session) {
+            Ok((_, audio)) => Ok((audio.key, audio.stream, audio.unverified)),
+            Err(error) => {
+                let key = row
+                    .saved_recording
+                    .as_ref()
+                    .map(|saved| saved.key.clone())
+                    .unwrap_or_else(|| row.key());
+                if let Ok(stream) = self.streams.resolve_stream(&key, false) {
+                    if stream.preview {
+                        return Ok((key, stream, false));
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn automatic_recording(
+        &self,
+        row: &MediaTrack,
+    ) -> Result<super::likes::SavedRecording, ServiceError> {
+        let playback = self.resolve_playback(row, false)?;
+        if playback.stream.preview {
+            return Err(ServiceError::new("unavailable", "artist_audio_unavailable"));
+        }
+        let version = if playback.key == row.key() {
+            row.version.clone()
+        } else if playback.original && !playback.unverified {
+            Some("uncensored".to_owned())
+        } else {
+            None
+        };
+        Ok(super::likes::SavedRecording {
+            key: playback.key,
+            version,
+        })
     }
 
     fn resolve_candidate(
@@ -777,12 +865,15 @@ impl MediaService {
         &self,
         track: &MediaTrack,
         liked: bool,
+        recording: Option<super::likes::SavedRecording>,
     ) -> Result<Option<TrackKey>, ServiceError> {
         let _guard = self.like_write.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = like_snapshot(track);
         let key = track.key();
         let account_key = if track.is_yandex() {
             Some(key.clone())
+        } else if !self.music.has_yandex_session() {
+            None
         } else {
             self.yandex_like_equivalent(&snapshot)
                 .or_else(|| {
@@ -809,9 +900,13 @@ impl MediaService {
                 account_track.source = account_key.source().to_owned();
                 known.push(account_track);
             }
-            self.likes.set(key, snapshot, false)?;
+            self.likes.set(key.clone(), snapshot.clone(), false)?;
         } else {
-            self.likes.set(key, snapshot, liked)?;
+            self.likes.set(key.clone(), snapshot.clone(), liked)?;
+        }
+        let anchor = account_key.clone().unwrap_or(key);
+        if !liked || (recording.is_some() && self.likes.recording(&anchor, &snapshot).is_none()) {
+            self.likes.set_recording(anchor, snapshot, recording)?;
         }
         Ok(account_key)
     }
@@ -1077,7 +1172,28 @@ impl MediaService {
 
     fn set_like_state(&self, track: &MediaTrack, liked: bool) -> MediaState {
         let key = track.key();
-        let outcome = self.write_recording_like(track, liked);
+        let recording = if liked {
+            let state = self.lock();
+            state
+                .track
+                .as_ref()
+                .filter(|current| current.same_key(&key))
+                .filter(|_| state.url.is_some() && !state.preview)
+                .and_then(|_| state.playback_key.clone())
+                .map(|played_key| super::likes::SavedRecording {
+                    version: if played_key == key {
+                        track.version.clone()
+                    } else if state.playback_original && !state.playback_edition_unverified {
+                        Some("uncensored".into())
+                    } else {
+                        None
+                    },
+                    key: played_key,
+                })
+        } else {
+            None
+        };
+        let outcome = self.write_recording_like(track, liked, recording);
         if let Err(err) = outcome {
             let mut state = self.lock();
             state.error = Some(err.message);
@@ -1112,11 +1228,13 @@ impl MediaService {
     }
 
     pub(super) fn publish_recording_like(&self, track: &MediaTrack, liked: bool) {
+        let saved = self.likes.recording(&track.key(), &like_snapshot(track));
         self.events.publish(HubEvent::new("collection", "recording-like", json!({
             "source": track.source, "id": track.id, "title": track.title, "artists": track.artists,
             "version": track.version, "durationMs": track.duration_ms, "liked": liked,
             "album": track.album, "albumId": track.album_id, "artistIds": track.artist_ids,
             "genres": track.genres, "coverUrl": track.cover_url, "available": track.available,
+            "savedRecording": saved,
         })));
     }
 
@@ -1423,10 +1541,24 @@ impl MediaService {
         };
 
         let key = track.key();
-        let fresh = self.streams.resolve_stream(&stream_key, true);
-        let changed = fresh
-            .as_ref()
-            .is_ok_and(|stream| Some(&stream.url) != old_url.as_ref());
+        let locked = track.saved_recording.is_some();
+        let fresh = self
+            .streams
+            .resolve_stream(&stream_key, true)
+            .and_then(|stream| {
+                if locked && stream.preview {
+                    Err(ServiceError::new(
+                        "unavailable",
+                        "saved_recording_unavailable",
+                    ))
+                } else {
+                    Ok(stream)
+                }
+            });
+        let changed = locked
+            || fresh
+                .as_ref()
+                .is_ok_and(|stream| Some(&stream.url) != old_url.as_ref());
         // A provider can return the exact same broken URL. Prefer an equivalent
         // full recording from a different catalogue before giving up on this row.
         let replacement_origin = track
@@ -3184,11 +3316,42 @@ mod tests {
         assert!(!first.track.as_ref().expect("current").liked);
         let liked = media.toggle_like();
         assert!(liked.track.as_ref().expect("current").liked);
+        assert_eq!(liked.playback_id, first.playback_id);
+        assert_eq!(liked.stream_revision, first.stream_revision);
+        assert_eq!(liked.url, first.url);
+        assert_eq!(liked.playback_key, first.playback_key);
 
         // A new explicit play must read the like store again, so the player
         // never loses a local like between sessions.
         let second = media.play("module", local.clone(), vec![local], 0, None, None);
         assert!(second.track.as_ref().expect("current").liked);
+    }
+
+    #[test]
+    fn pinned_collection_stream_has_priority_and_does_not_fall_back() {
+        let resolver = Arc::new(FakeResolver::new());
+        let media = service_with_resolver("pinned-source", resolver.clone());
+        let mut row = track("other");
+        row.source = "hitmoz".into();
+        let pinned = TrackKey::new(YANDEX_SOURCE, "42");
+        row.saved_recording = Some(super::super::likes::SavedRecording {
+            key: pinned.clone(),
+            version: None,
+        });
+        let (_, selected) = media.resolve_row(&row, 0).expect("pinned stream");
+        assert_eq!(selected.key, pinned);
+        resolver.answer(
+            "42",
+            Ok(PreparedStream {
+                url: "https://cdn.test/preview".into(),
+                preview: true,
+            }),
+        );
+        let error = media
+            .resolve_row(&row, 0)
+            .expect_err("preview cannot replace the saved stream");
+        assert_eq!(error.message, "saved_recording_unavailable");
+        assert_eq!(resolver.calls.lock().expect("calls").len(), 2);
     }
 
     #[test]

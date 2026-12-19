@@ -272,6 +272,25 @@ pub async fn set_collection_like(
     blocking(move || service.set_like(track, liked).map_err(command_error)).await
 }
 
+#[tauri::command]
+pub async fn set_collection_recording(
+    context: State<'_, AppContext>,
+    track: CollectionTrack,
+    choice: Option<crate::plugin::services::track::TrackKey>,
+) -> AppResult<CollectionTrack> {
+    let service = context.inner().collection.clone();
+    blocking(move || service.set_recording(track, choice).map_err(command_error)).await
+}
+
+#[tauri::command]
+pub async fn automatic_collection_recording(
+    context: State<'_, AppContext>,
+    track: CollectionTrack,
+) -> AppResult<crate::plugin::services::likes::SavedRecording> {
+    let service = context.inner().collection.clone();
+    blocking(move || service.automatic_recording(track).map_err(command_error)).await
+}
+
 /// Replaces the queue with a collection list and starts at a row.
 #[tauri::command]
 pub async fn play_collection_tracks(

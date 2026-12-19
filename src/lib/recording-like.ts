@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { onCoreEvent } from "./ipc";
 import type { ArtistTrack, CollectionTrack } from "./types";
 
-type Recording = Pick<CollectionTrack, "source" | "id" | "title" | "artists" | "version" | "durationMs">;
+type Recording = Pick<CollectionTrack, "source" | "id" | "title" | "artists" | "version" | "durationMs" | "recordingSources">;
 
 const normalize = (value: string) => value.normalize("NFC").trim().replace(/\s+/g, " ").toLowerCase();
 const credits = (artists: string[]) => [...new Set(artists.flatMap((artist) => artist
@@ -11,6 +11,8 @@ const credits = (artists: string[]) => [...new Set(artists.flatMap((artist) => a
 
 export function sameRecording(left: Recording, right: Recording): boolean {
   if (left.source === right.source && left.id === right.id) return true;
+  if (left.recordingSources?.some((key) => key.source === right.source && key.trackId === right.id)
+    || right.recordingSources?.some((key) => key.source === left.source && key.trackId === left.id)) return true;
   if (!left.durationMs || !right.durationMs || Math.abs(left.durationMs - right.durationMs) > 2000) return false;
   const artists = credits(left.artists);
   return artists.length > 0 && !!normalize(left.title) && normalize(left.title) === normalize(right.title)

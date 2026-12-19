@@ -38,7 +38,6 @@ function slider(position: number) {
 
 /** Community indices and audio through the real host in the isolated guest profile. */
 export async function checkReplacements(output: HTMLOutputElement) {
-  const initial = await hub.musicEdition();
   const mute = (event: Event) => {
     if (event.target instanceof HTMLAudioElement) event.target.muted = true;
   };
@@ -71,8 +70,8 @@ export async function checkReplacements(output: HTMLOutputElement) {
       throw new Error(`Unexpected community track lists · ${opio.length}/${cup.length}`);
     }
     const times: string[] = [];
-    for (const original of [false, true]) {
-      await selectMode(original);
+    for (const original of [true]) {
+      await checkEdition();
       output.textContent = `Playing restored album · ${original ? "original" : "standard"}`;
       const started = performance.now();
       const state = await hub.playArtistRows(opio, 6);
@@ -102,7 +101,7 @@ export async function checkReplacements(output: HTMLOutputElement) {
       }
       await hub.controlMedia("stop");
     }
-    await selectMode(false);
+    await checkEdition();
     const liberty = { source: "liberty", id: "120305632", title: "Клей", artists: ["CUPSIZE"],
       liked: false, available: true };
     const state = await hub.playCollectionTracks([liberty], 0);
@@ -110,23 +109,15 @@ export async function checkReplacements(output: HTMLOutputElement) {
       !await wait(() => Boolean(audio()?.muted && !audio()?.paused && (audio()?.currentTime ?? 0) > 0.1))) {
       throw new Error(state.error ?? "Liberty did not play in WebView2");
     }
-    output.textContent = `PASS · 31/12 tracks · 2 editions · seek 90/15 · 2 transitions · Liberty · start ${times.join(" / ")}`;
+    output.textContent = `PASS · 31/12 tracks · seek 90/15 · transition · Liberty · start ${times.join(" / ")}`;
   } finally {
     await hub.controlMedia("stop");
-    await selectMode(initial === "uncensored");
     document.removeEventListener("loadstart", mute, true);
   }
 }
 
-async function selectMode(original: boolean) {
-  const button = document.querySelector<HTMLButtonElement>(".music-header button[aria-pressed]")!;
-  if (button.getAttribute("aria-pressed") !== String(original)) button.click();
-  const start = performance.now();
-  while (button.disabled || button.getAttribute("aria-pressed") !== String(original)) {
-    if (performance.now() - start > 5000) throw new Error("Mode button timeout");
-    await new Promise<void>((done) => window.setTimeout(done, 50));
-  }
-  if (await hub.musicEdition() !== (original ? "uncensored" : "standard")) throw new Error("Wrong edition");
+async function checkEdition() {
+  if (await hub.musicEdition() !== "uncensored") throw new Error("Uncensored priority is disabled");
 }
 
 async function waitForPlayback(title: string, seconds: number, durationMs?: number | null) {
@@ -144,7 +135,6 @@ async function waitForPlayback(title: string, seconds: number, durationMs?: numb
 
 /** Explicit opt-in only. Use the same search, stream resolver and audio element as the desktop UI. */
 export async function checkAscension(output: HTMLOutputElement) {
-  const initial = await hub.musicEdition();
   const track = { source: "yandex", id: "147397194", title: "ascension", artists: ["ADTurnUp"],
     durationMs: 132750, available: true, liked: false };
   const results: string[] = [];
@@ -153,8 +143,8 @@ export async function checkAscension(output: HTMLOutputElement) {
   };
   document.addEventListener("loadstart", mute, true);
   try {
-    for (const edition of ["standard", "uncensored"] as const) {
-      await selectMode(edition === "uncensored");
+    for (const edition of ["uncensored"] as const) {
+      await checkEdition();
       for (const entry of ["collection", "MIX"]) {
         const label = `${edition}/${entry}`;
         output.textContent = `ascension · ${label}`;
@@ -187,7 +177,6 @@ export async function checkAscension(output: HTMLOutputElement) {
     }
   } finally {
     await hub.controlMedia("stop");
-    await hub.setMusicEdition(initial);
     document.removeEventListener("loadstart", mute, true);
     output.textContent = results.join(" · ");
   }
@@ -199,7 +188,7 @@ export async function checkContinuation(output: HTMLOutputElement) {
   };
   document.addEventListener("loadstart", mute, true);
   try {
-    await selectMode(false);
+    await checkEdition();
     output.textContent = "Building EWO MIX";
     const [artist, title] = cases[2];
     const rows = await hub.searchExternalCatalog(`${artist} ${title}`, 30);
@@ -244,7 +233,6 @@ export async function checkContinuation(output: HTMLOutputElement) {
 }
 
 export async function checkLive(output: HTMLOutputElement) {
-  const initial = await hub.musicEdition();
   const failures: string[] = [];
   const passed: string[] = [];
   const waves: number[] = [];
@@ -263,12 +251,12 @@ export async function checkLive(output: HTMLOutputElement) {
       if (row) rows.push(row);
       else failures.push(`search ${artist}`);
     }
-    for (const edition of ["standard", "uncensored"] as const) {
-      await selectMode(edition === "uncensored");
+    for (const edition of ["uncensored"] as const) {
+      await checkEdition();
       for (const [index, row] of rows.entries()) {
         const title = row.track.title;
         const label = `${edition} ${title}`;
-        output.textContent = `${passed.length}/14 · ${label} · ${failures.join(", ")}`;
+        output.textContent = `${passed.length}/7 · ${label} · ${failures.join(", ")}`;
         const state = await hub.playArtistRows(rows, index);
         if (state.index !== index || !state.playing || state.preview || state.error ||
             !(await waitForPlayback(title, 0.5))) {
@@ -293,9 +281,17 @@ export async function checkLive(output: HTMLOutputElement) {
         }
         passed.push(state.playbackSource ?? state.track?.source ?? "?");
       }
-      const seed = rows.find((row) => normalize(row.track.title) === normalize(cases[0][1]));
+      const seed = rows.find((row) => normalize(row.track.title) === normalize(cases[0][1])) ?? rows[0];
       if (seed) {
-        output.textContent = `EWO MIX · ${edition} · ${passed.length}/14`;
+        await hub.controlMedia("stop");
+        output.textContent = "Collection · " + seed.track.title;
+        const collection = await hub.playCollectionTracks([seed.track], 0);
+        if (collection.error || collection.preview
+            || (collection.playbackSource ?? collection.track?.source) === "yandex"
+            || !(await waitForPlayback(seed.track.title, 0.5))) {
+          failures.push(`collection ${collection.error ?? "external full stream unavailable"}`);
+        }
+        output.textContent = `EWO MIX · ${edition} · ${passed.length}/7`;
         await hub.controlMedia("stop");
         const mix = await hub.startTrackWave(seed.track);
         if (mix.error || mix.station !== "ewo:mix" || !mix.track || mix.preview ||
@@ -304,10 +300,9 @@ export async function checkLive(output: HTMLOutputElement) {
         } else waves.push(mix.queue.length);
       }
     }
-    output.textContent = `${failures.length ? "FAIL" : "PASS"} · ${passed.length}/14 · ${[...new Set(passed)].join(", ")} · MIX ${waves.join("/")} · ${failures.join(", ")}`;
+    output.textContent = `${failures.length ? "FAIL" : "PASS"} · ${passed.length}/7 · ${[...new Set(passed)].join(", ")} · MIX ${waves.join("/")} · ${failures.join(", ")}`;
   } finally {
     await hub.controlMedia("stop");
-    await selectMode(initial === "uncensored");
     document.removeEventListener("loadstart", mute, true);
   }
 }

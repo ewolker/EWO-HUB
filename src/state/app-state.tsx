@@ -54,9 +54,7 @@ interface HubContextValue {
   settings: Settings | null;
   modules: ModuleInfo[];
   media: MediaState | null;
-  edition: TrackSearchEdition | null;
-  savingEdition: boolean;
-  toggleEdition: () => Promise<void>;
+  edition: TrackSearchEdition;
   playbackPosition: number;
   playbackDuration: number;
   lyricLine: string | null;
@@ -119,8 +117,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const setMedia = useCallback((next: MediaState) => {
     updateMedia((current) => current && current.revision >= next.revision ? current : next);
   }, []);
-  const [edition, setEdition] = useState<TrackSearchEdition | null>(null);
-  const [savingEdition, setSavingEdition] = useState(false);
+  const edition: TrackSearchEdition = "uncensored";
   const [playbackPosition, setPlaybackPosition] = useState(0);
   const [playbackDuration, setPlaybackDuration] = useState(0);
   const [lyricLine, setLyricLineState] = useState<string | null>(null);
@@ -242,28 +239,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     },
     [],
   );
-
-  const musicVisible = route.name === "artist" || (route.name === "module" && route.id === "yandex.music");
-  useEffect(() => {
-    if (!musicVisible || edition !== null) return;
-    let active = true;
-    void hub.musicEdition().then((value) => {
-      if (active) setEdition(value);
-    }).catch((err) => { if (active) notify(errorMessage(err), undefined, "error"); });
-    return () => { active = false; };
-  }, [musicVisible, edition, notify]);
-
-  const toggleEdition = useCallback(async () => {
-    if (savingEdition || edition === null) return;
-    setSavingEdition(true);
-    try {
-      setEdition(await hub.setMusicEdition(edition === "uncensored" ? "standard" : "uncensored"));
-    } catch (err) {
-      notify(errorMessage(err), undefined, "error");
-    } finally {
-      setSavingEdition(false);
-    }
-  }, [edition, savingEdition, notify]);
 
   const controlMedia = useCallback(
     async (action: string, playedSeconds?: number, playbackId?: number): Promise<MediaState | null> => {
@@ -450,8 +425,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
       modules,
       media,
       edition,
-      savingEdition,
-      toggleEdition,
       playbackPosition,
       playbackDuration,
       lyricLine,
@@ -497,8 +470,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
       modules,
       media,
       edition,
-      savingEdition,
-      toggleEdition,
       playbackPosition,
       playbackDuration,
       lyricLine,

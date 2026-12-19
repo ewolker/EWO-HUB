@@ -17,13 +17,16 @@ use serde_json::{json, Value};
 
 use super::hitmoz::HitMozTrack;
 use super::liked_order::{now_ms, LikedOrder};
-use super::likes::{LikeRecord, LikeStore};
+use super::likes::{LikeRecord, LikeStore, SavedRecording};
 use super::local_music::{LocalMusicService, LocalTrackView};
 use super::local_playlists::{LocalPlaylist, LocalPlaylists, PlaylistItem, PlaylistSnapshot};
 use super::media::{MediaService, MediaState, MediaTrack};
 use super::music::{MusicService, ServiceError};
 use super::source::{SourceId, LOCAL_SOURCE, YANDEX_SOURCE};
 use super::track::TrackKey;
+
+#[cfg(debug_assertions)]
+mod audit;
 
 /// Player owner of a collection session. It is not an installed module, so the
 /// queue keeps playing after the music module is closed.
@@ -36,6 +39,8 @@ const MAX_TEXT: usize = 512;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CollectionTrack {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_recording: Option<SavedRecording>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recording_sources: Vec<TrackKey>,
     pub source: String,
@@ -146,6 +151,7 @@ impl CollectionTrack {
         let artists = ewo_music_core::split_credits(&track.artist);
         Self {
             recording_sources: Vec::new(),
+            saved_recording: None,
             source: track.source,
             id: track.id,
             title: track.title,
@@ -319,7 +325,7 @@ impl CollectionService {
             }
         }));
         // One list for every source: the newest like comes first.
-        let liked = merge_likes(
+        let mut liked = merge_likes(
             &self.order,
             records
                 .iter()
@@ -332,6 +338,9 @@ impl CollectionService {
                 .collect(),
             &yandex_tracks,
         )?;
+        for track in &mut liked {
+            self.attach_saved_recording(track);
+        }
 
         let mut tracks: Vec<CollectionTrack> = local_tracks.clone();
         for track in &yandex_tracks {
@@ -353,6 +362,11 @@ impl CollectionService {
             }
         }
         let mut tracks = collapse_recordings(tracks);
+        for track in &mut tracks {
+            if track.liked {
+                self.attach_saved_recording(track);
+            }
+        }
         tracks.sort_by(|left, right| {
             left.title
                 .to_lowercase()
@@ -395,7 +409,7 @@ impl CollectionService {
                 "limit": limit.clamp(1, YANDEX_LIKED_PAGE),
             }),
         )?;
-        let items = page
+        let mut items: Vec<CollectionTrack> = page
             .get("items")
             .and_then(Value::as_array)
             .map(|items| {
@@ -405,6 +419,9 @@ impl CollectionService {
                     .collect()
             })
             .unwrap_or_default();
+        for track in &mut items {
+            self.attach_saved_recording(track);
+        }
         Ok(CollectionLikesPage {
             items: self.order_page(items)?,
             next_cursor: page
@@ -462,7 +479,17 @@ impl CollectionService {
         track.validate()?;
         track = track.clean();
         let media_track = Self::queue_metadata(&track);
-        if let Some(key) = self.media.write_recording_like(&media_track, liked)? {
+        let selection =
+            (liked && track.available && Self::playable_source(&track.source)).then(|| {
+                SavedRecording {
+                    key: track.key(),
+                    version: track.version.clone(),
+                }
+            });
+        if let Some(key) = self
+            .media
+            .write_recording_like(&media_track, liked, selection)?
+        {
             if liked {
                 self.order.touch(&key)?;
             } else {
@@ -472,7 +499,82 @@ impl CollectionService {
         self.media.set_liked_recording(&media_track, liked);
         self.media.publish_recording_like(&media_track, liked);
         track.liked = liked;
+        self.attach_saved_recording(&mut track);
         Ok(track)
+    }
+
+    fn playable_source(source: &str) -> bool {
+        matches!(
+            source,
+            "yandex" | "local" | "hitmoz" | "drivemusic" | "audius" | "fkcensor" | "liberty"
+        )
+    }
+
+    fn attach_saved_recording(&self, track: &mut CollectionTrack) {
+        track.saved_recording = self.likes.recording(
+            &track.key(),
+            &super::media::like_snapshot(&Self::queue_metadata(track)),
+        );
+    }
+
+    pub fn set_recording(
+        &self,
+        mut track: CollectionTrack,
+        choice: Option<TrackKey>,
+    ) -> Result<CollectionTrack, ServiceError> {
+        track.validate()?;
+        track = track.clean();
+        self.decorate_like(&mut track);
+        if !track.liked {
+            return Err(ServiceError::new(
+                "input",
+                "recording choices are only available for likes",
+            ));
+        }
+        let key = track.key();
+        let snapshot = super::media::like_snapshot(&Self::queue_metadata(&track));
+        let saved = self.likes.recording(&key, &snapshot);
+        let recording = if let Some(choice) = choice {
+            if !Self::playable_source(choice.source()) {
+                return Err(ServiceError::new(
+                    "input",
+                    "source does not belong to this recording",
+                ));
+            }
+            if saved.as_ref().is_some_and(|item| item.key == choice) {
+                saved
+            } else if choice == key || track.recording_sources.contains(&choice) {
+                Some(SavedRecording {
+                    version: track.version.clone(),
+                    key: choice,
+                })
+            } else {
+                let discovered = self
+                    .media
+                    .automatic_recording(&Self::queue_metadata(&track))?;
+                if discovered.key != choice {
+                    return Err(ServiceError::new(
+                        "unavailable",
+                        "saved_recording_unavailable",
+                    ));
+                }
+                Some(discovered)
+            }
+        } else {
+            None
+        };
+        self.likes.set_recording(key, snapshot, recording.clone())?;
+        track.saved_recording = recording;
+        Ok(track)
+    }
+
+    pub fn automatic_recording(
+        &self,
+        track: CollectionTrack,
+    ) -> Result<SavedRecording, ServiceError> {
+        track.validate()?;
+        self.media
+            .automatic_recording(&Self::queue_metadata(&track.clean()))
     }
 
     /// Replaces the queue with a collection list and starts at `index`.
@@ -520,7 +622,7 @@ impl CollectionService {
         let mut queue = Vec::with_capacity(tracks.len());
         for track in &tracks {
             track.validate()?;
-            let media_track = self.media_track_for(&track.clone().clean());
+            let media_track = self.collection_media_track(&track.clone().clean());
             if self.can_queue(&media_track.key(), media_track.available) {
                 queue.push(media_track);
             }
@@ -559,7 +661,7 @@ impl CollectionService {
         for (position, track) in tracks.iter().enumerate() {
             track.validate()?;
             let clean = track.clone().clean();
-            let media_track = self.media_track_for(&clean);
+            let media_track = self.collection_media_track(&clean);
             if !self.can_queue(&media_track.key(), media_track.available) {
                 continue;
             }
@@ -604,6 +706,14 @@ impl CollectionService {
         Self::queue_metadata(track)
     }
 
+    fn collection_media_track(&self, track: &CollectionTrack) -> MediaTrack {
+        let mut row = self.media_track_for(track);
+        row.saved_recording = self
+            .likes
+            .recording(&track.key(), &super::media::like_snapshot(&row));
+        row
+    }
+
     pub(super) fn decorate_like(&self, track: &mut CollectionTrack) {
         let mut metadata = Self::queue_metadata(track);
         self.media.apply_cached_like(&mut metadata);
@@ -639,6 +749,7 @@ impl CollectionService {
             .filter(|t| matches!(t.source.as_str(), "hitmoz" | "drivemusic" | "yandex"))
             .map(|t| CollectionTrack {
                 recording_sources: Vec::new(),
+                saved_recording: None,
                 source: t.source,
                 id: t.id,
                 title: t.title,
@@ -874,6 +985,7 @@ impl CollectionService {
             // snapshot readable, but never claim the row can be played.
             return CollectionTrack {
                 recording_sources: Vec::new(),
+                saved_recording: None,
                 source: LOCAL_SOURCE.to_string(),
                 id: key.track_id().to_string(),
                 title: item.snapshot.title.clone(),
@@ -891,6 +1003,7 @@ impl CollectionService {
         }
         CollectionTrack {
             recording_sources: Vec::new(),
+            saved_recording: None,
             source: key.source().to_string(),
             id: key.track_id().to_string(),
             title: item.snapshot.title.clone(),
@@ -910,6 +1023,7 @@ impl CollectionService {
     pub(super) fn local_track(&self, view: &LocalTrackView, liked: bool) -> CollectionTrack {
         CollectionTrack {
             recording_sources: Vec::new(),
+            saved_recording: None,
             source: LOCAL_SOURCE.to_string(),
             id: view.id.clone(),
             title: view.title.clone(),
@@ -951,6 +1065,7 @@ impl CollectionService {
         }
         CollectionTrack {
             recording_sources: record.aliases.clone(),
+            saved_recording: None,
             source: record.key.source().to_string(),
             id: record.key.track_id().to_string(),
             title: record.snapshot.title.clone(),
@@ -1061,8 +1176,17 @@ impl CollectionService {
 /// row above a known like is newer, a row below it is older.
 fn merge_likes(
     order: &LikedOrder,
+    rows: Vec<(CollectionTrack, i64)>,
+    provider: &[CollectionTrack],
+) -> Result<Vec<CollectionTrack>, ServiceError> {
+    merge_likes_with_order(order, rows, provider, true)
+}
+
+fn merge_likes_with_order(
+    order: &LikedOrder,
     mut rows: Vec<(CollectionTrack, i64)>,
     provider: &[CollectionTrack],
+    persist: bool,
 ) -> Result<Vec<CollectionTrack>, ServiceError> {
     if provider.is_empty() {
         return Ok(sorted_likes(rows));
@@ -1079,7 +1203,9 @@ fn merge_likes(
             .unwrap_or_else(now_ms);
         for (index, track) in provider.iter().enumerate() {
             let liked_at = base - index as i64;
-            order.stamp(&track.key(), liked_at)?;
+            if persist {
+                order.stamp(&track.key(), liked_at)?;
+            }
             rows.push((track.clone(), liked_at));
         }
         return Ok(sorted_likes(rows));
@@ -1101,7 +1227,9 @@ fn merge_likes(
                     None => now - offset,
                     Some(above) => above - 1 - offset,
                 };
-                order.stamp(&track.key(), liked_at)?;
+                if persist {
+                    order.stamp(&track.key(), liked_at)?;
+                }
                 rows.push((track.clone(), liked_at));
                 offset += 1;
             }
@@ -1142,7 +1270,13 @@ fn collapse_recordings(rows: impl IntoIterator<Item = CollectionTrack>) -> Vec<C
         if let Some(index) = index {
             keys.insert(key, index);
             let current = &mut tracks[index];
-            let priority = |item: &CollectionTrack| (item.available, item.source == YANDEX_SOURCE);
+            let priority = |item: &CollectionTrack| {
+                (
+                    item.available,
+                    item.source != YANDEX_SOURCE
+                        && !matches!(item.source.as_str(), "deezer" | "genius" | "musicbrainz"),
+                )
+            };
             if priority(&track) > priority(current) {
                 std::mem::swap(current, &mut track);
             }
@@ -1192,6 +1326,7 @@ pub(super) fn yandex_track(value: &Value, liked: bool) -> Option<CollectionTrack
         .unwrap_or_default();
     Some(CollectionTrack {
         recording_sources: Vec::new(),
+        saved_recording: None,
         source: YANDEX_SOURCE.to_string(),
         id: id.to_string(),
         title: title.to_string(),
@@ -1259,6 +1394,7 @@ mod tests {
     fn a_collection_row_keeps_the_source_in_its_key() {
         let yandex = CollectionTrack {
             recording_sources: Vec::new(),
+            saved_recording: None,
             source: YANDEX_SOURCE.to_string(),
             id: "42".to_string(),
             title: "Track".to_string(),
@@ -1275,6 +1411,7 @@ mod tests {
         };
         let local = CollectionTrack {
             recording_sources: Vec::new(),
+            saved_recording: None,
             source: LOCAL_SOURCE.to_string(),
             ..yandex.clone()
         };
@@ -1287,6 +1424,7 @@ mod tests {
     fn unknown_sources_are_rejected_before_any_io() {
         let track = CollectionTrack {
             recording_sources: Vec::new(),
+            saved_recording: None,
             source: "Bad Source".to_string(),
             id: "42".to_string(),
             title: "Track".to_string(),
@@ -1308,6 +1446,7 @@ mod tests {
     fn a_snapshot_keeps_the_visible_metadata_of_an_entry() {
         let track = CollectionTrack {
             recording_sources: Vec::new(),
+            saved_recording: None,
             source: LOCAL_SOURCE.to_string(),
             id: "x".to_string(),
             title: "  Title  ".to_string(),
@@ -1359,6 +1498,7 @@ mod tests {
     fn track_row(source: &str, id: &str, title: &str) -> CollectionTrack {
         CollectionTrack {
             recording_sources: Vec::new(),
+            saved_recording: None,
             source: source.to_string(),
             id: id.to_string(),
             title: title.to_string(),
@@ -1387,8 +1527,8 @@ mod tests {
         account.cover_url = None;
         let rows = collapse_recordings([local.clone(), account.clone()]);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].key(), account.key());
-        assert_eq!(rows[0].recording_sources, vec![local.key()]);
+        assert_eq!(rows[0].key(), local.key());
+        assert_eq!(rows[0].recording_sources, vec![account.key()]);
         assert_eq!(rows[0].cover_url, local.cover_url);
     }
 

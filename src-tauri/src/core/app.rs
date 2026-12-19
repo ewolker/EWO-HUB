@@ -64,6 +64,8 @@ impl AppContext {
             .path()
             .app_data_dir()
             .map_err(|err| AppError::Io(std::io::Error::other(err.to_string())))?;
+        #[cfg(debug_assertions)]
+        let audit_path = std::env::var_os("EWO_LIKED_AUDIO_AUDIT").map(std::path::PathBuf::from);
 
         let plugins_dir = data_dir.join("plugins");
         let state_dir = data_dir.join("state");
@@ -83,6 +85,7 @@ impl AppContext {
         }
 
         let config = Arc::new(ConfigStore::load(&data_dir)?);
+        config.set_music_edition(ewo_music_core::TrackSearchEdition::Uncensored)?;
         let settings = config.snapshot().settings;
         let events = EventBus::new();
         let logger = Arc::new(Logger::new(
@@ -115,6 +118,13 @@ impl AppContext {
         music.attach_hitmoz(hitmoz.clone());
         // Likes of the local library and future providers live in the shell,
         // never in the Yandex account and never inside a module sandbox.
+        #[cfg(debug_assertions)]
+        let likes = Arc::new(if audit_path.is_some() {
+            LikeStore::open_with_migration(music_dir.clone(), false)?
+        } else {
+            LikeStore::open(music_dir.clone())?
+        });
+        #[cfg(not(debug_assertions))]
         let likes = Arc::new(LikeStore::open(music_dir.clone())?);
         // The account does not tell when a track was liked. The shell keeps
         // that moment to show the likes of every source in one order.
@@ -162,6 +172,11 @@ impl AppContext {
             music.clone(),
             media.clone(),
         ));
+        #[cfg(debug_assertions)]
+        if let Some(path) = audit_path {
+            let service = collection.clone();
+            tauri::async_runtime::spawn_blocking(move || service.audit_liked_audio(&path));
+        }
         let artists = Arc::new(ArtistService::new(
             music.clone(),
             hitmoz.clone(),

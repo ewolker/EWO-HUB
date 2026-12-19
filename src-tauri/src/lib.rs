@@ -115,6 +115,8 @@ pub fn run() {
             commands::collection::get_hitmoz_download,
             commands::collection::get_hitmoz_page,
             commands::collection::set_collection_like,
+            commands::collection::set_collection_recording,
+            commands::collection::automatic_collection_recording,
             commands::collection::play_collection_tracks,
             commands::collection::enqueue_collection_tracks,
             commands::collection::create_collection_playlist,

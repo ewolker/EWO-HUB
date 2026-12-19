@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { EditionToggle } from "../components/EditionToggle";
 import { RecordingChoice } from "../components/RecordingChoice";
 import { CatalogSearch } from "../components/CatalogSearch";
 import { normalize, rememberTracks } from "../lib/catalog-index";
@@ -12,7 +11,7 @@ import { useI18n } from "../i18n";
 import type { StringKey } from "../i18n/strings";
 import { formatDuration } from "../lib/format";
 import { hub } from "../lib/ipc";
-import { patchArtistLikes, sameRecording, useRecordingLike } from "../lib/recording-like";
+import { patchArtistLikes, useRecordingLike } from "../lib/recording-like";
 import type { ArtistPageData, ArtistTrack, CollectionTrack, FavoriteArtist } from "../lib/types";
 import { errorMessage, useHub, type Route } from "../state/app-state";
 
@@ -37,7 +36,7 @@ function sourceLabel(source: string): StringKey {
 
 export default function ArtistPage({ route }: { route: Extract<Route, { name: "artist" }> }) {
   const { t } = useI18n();
-  const { media, navigate, notify, edition, toggleEdition } = useHub();
+  const { media, navigate, notify, edition } = useHub();
   const wave = useTrackWave();
   const [page, setPage] = useState<ArtistPageData | null>(null);
   const [section, setSection] = useState<(typeof sections)[number] | "search">("tracks");
@@ -60,9 +59,8 @@ export default function ArtistPage({ route }: { route: Extract<Route, { name: "a
   }, []);
   useRecordingLike(patchLike);
   const toggleLike = async (row: ArtistTrack) => {
-    const track = row.sources.find((source) => source.source === "yandex" && sameRecording(source, row.track)) ?? row.track;
     try {
-      patchLike(await hub.setCollectionLike(track, !row.track.liked));
+      patchLike(await hub.setCollectionLike(row.track, !row.track.liked));
     } catch (error) {
       notify(errorMessage(error), undefined, "error");
     }
@@ -157,13 +155,7 @@ export default function ArtistPage({ route }: { route: Extract<Route, { name: "a
         return;
       }
       if (state.error === "original_version_unavailable") {
-        notify(t("player.originalUnavailable"), { label: t("player.playStandard"), run: () => {
-          void (async () => {
-            if (request !== playbackRequest.current) return;
-            if (await hub.musicEdition() === "uncensored") await toggleEdition();
-            if (request === playbackRequest.current && await hub.musicEdition() === "standard") await play(row, index);
-          })().catch((err) => notify(errorMessage(err), undefined, "error"));
-        } }, "error");
+        notify(t("player.originalUnavailable"), { label: t("artist.search"), run: () => search(row.track) }, "error");
         return;
       }
       if (state.error) throw new Error(state.error);
@@ -278,7 +270,6 @@ export default function ArtistPage({ route }: { route: Extract<Route, { name: "a
         <Icon name="back" className="icon-sm" />
         {t(showingAlbum ? "artist.backToAlbums" : route.backLabel === "search" ? "artist.backToSearch" : route.backLabel === "collection" ? "artist.backToCollection" : route.backLabel === "wave" ? "artist.backToWave" : "module.back")}
       </button>
-      <EditionToggle />
       </div>
       <section className="ui-hero">
         {page?.coverUrl ? <img className="ui-hero-cover" src={page.coverUrl} alt="" /> : null}

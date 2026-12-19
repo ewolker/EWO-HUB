@@ -992,6 +992,7 @@ fn genius_track(
         .collect();
     Some(CollectionTrack {
         recording_sources: Vec::new(),
+        saved_recording: None,
         source: GENIUS.to_owned(),
         id: song.id.to_string(),
         title: title.to_owned(),
@@ -1049,6 +1050,7 @@ fn deezer_track(song: deezer::Track) -> CollectionTrack {
     }
     CollectionTrack {
         recording_sources: Vec::new(),
+        saved_recording: None,
         source: deezer::SOURCE.to_owned(),
         id: song.id.to_string(),
         title: song.title,
@@ -1075,6 +1077,7 @@ fn metadata_track(recording: Recording) -> Option<(CollectionTrack, Vec<String>)
     }
     let track = CollectionTrack {
         recording_sources: Vec::new(),
+        saved_recording: None,
         source: MUSICBRAINZ.to_owned(),
         id: recording.id,
         title: recording.title,
@@ -1225,6 +1228,7 @@ mod tests {
     fn track(source: &str, id: &str, title: &str, duration_ms: i64) -> CollectionTrack {
         CollectionTrack {
             recording_sources: Vec::new(),
+            saved_recording: None,
             source: source.into(),
             id: id.into(),
             title: title.into(),

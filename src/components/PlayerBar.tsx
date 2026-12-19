@@ -125,6 +125,7 @@ export function PlayerBar() {
     catch { /* The preference still applies to this session. */ }
   }, [autoMix, controlMedia]);
   const mediaError = media?.error === "artist_audio_unavailable" ? t("artist.noAudio")
+    : media?.error === "saved_recording_unavailable" ? t("player.savedRecordingUnavailable")
     : media?.error === "original_version_unavailable" ? t("player.originalUnavailable")
     : media?.error === "track_wave_empty" ? t("player.trackWaveEmpty")
     : media?.error === "mix_empty" ? t("player.mixEmpty") : media?.error;

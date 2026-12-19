@@ -268,6 +268,7 @@ fn recovered_track(index: &Index, id: &str, album: Option<&Album>) -> Collection
         .unzip();
     CollectionTrack {
         recording_sources: Vec::new(),
+        saved_recording: None,
         source: FKCENSOR.to_owned(),
         id: id.to_owned(),
         title: metadata

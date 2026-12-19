@@ -61,6 +61,7 @@ fn track(t: &Value) -> Option<CollectionTrack> {
     }
     Some(CollectionTrack {
         recording_sources: Vec::new(),
+        saved_recording: None,
         source: SOURCE.into(),
         id: id.into(),
         title: title.into(),

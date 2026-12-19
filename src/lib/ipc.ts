@@ -125,6 +125,10 @@ export const hub = {
   hitmozPage: (id: string) => invoke<string>("get_hitmoz_page", { id }),
   setCollectionLike: (track: CollectionTrack, liked: boolean) =>
     invoke<CollectionTrack>("set_collection_like", { track, liked }),
+  setCollectionRecording: (track: CollectionTrack, choice: { source: string; trackId: string } | null) =>
+    invoke<CollectionTrack>("set_collection_recording", { track, choice }),
+  automaticCollectionRecording: (track: CollectionTrack) =>
+    invoke<NonNullable<CollectionTrack["savedRecording"]>>("automatic_collection_recording", { track }),
   playCollectionTracks: (tracks: CollectionTrack[], index: number) =>
     invoke<MediaState>("play_collection_tracks", { tracks, index }),
   enqueueCollectionTracks: (tracks: CollectionTrack[]) =>

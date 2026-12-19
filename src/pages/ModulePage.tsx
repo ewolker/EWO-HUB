@@ -1,6 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 
-import { EditionToggle } from "../components/EditionToggle";
 import { Icon } from "../components/Icon";
 import { Kanji } from "../components/Kanji";
 import { useI18n } from "../i18n";
@@ -182,7 +181,7 @@ export function ModulePage({ id, visible = true }: { id: string; visible?: boole
             v{info?.version ?? "-"} · api {info?.apiVersion ?? "-"} · {info?.runtime ?? "wasm"} {t("module.sandbox")}
           </p>}
         </div>
-        {music ? <EditionToggle /> : <span className={info?.status === "active" ? "badge badge-ok" : "badge"}>
+        {music ? null : <span className={info?.status === "active" ? "badge badge-ok" : "badge"}>
           {info?.status ?? t("module.unknown")}
         </span>}
       </div>

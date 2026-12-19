@@ -79,6 +79,7 @@ export function CatalogSearch({ query = "", edition = "standard", allowAudio = t
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const request = useRef(0);
+  const recentLikes = useRef<CollectionTrack[]>([]);
   const mounted = useRef(true);
   const hydration = useRef(Promise.resolve());
 
@@ -107,7 +108,9 @@ export function CatalogSearch({ query = "", edition = "standard", allowAudio = t
     const ready = value.length >= 2 && queries(value).length > 0;
     const showTracks = filter !== "artist";
     const showArtists = filter !== "track";
-    const initial = ready && standard && allowAudio && showTracks ? findTracks(value) : [];
+    const applyLikes = (rows: ArtistTrack[]) => recentLikes.current.reduce(
+      (current, update) => patchArtistLikes(current, update), rows);
+    const initial = ready && allowAudio && showTracks ? applyLikes(findTracks(value)) : [];
     setArtists(ready && allowAudio && showArtists ? knownArtists(value) : []);
     setError(null);
     setRows(initial);
@@ -115,18 +118,18 @@ export function CatalogSearch({ query = "", edition = "standard", allowAudio = t
     setLoading(ready);
     if (!ready) return;
     let current = initial;
-    const publish = (next: ArtistTrack[]) => {
+    const publish = (next: ArtistTrack[], first = false) => {
       if (!valid()) return;
-      current = mergeRows([...current, ...next]);
+      current = applyLikes(mergeRows(first ? [...next, ...current] : [...current, ...next]));
       if (current.length) setError(null);
       setRows(current);
     };
     void hydration.current.then(() => {
       if (!valid() || !allowAudio) return;
       if (showArtists) setArtists(knownArtists(value));
-      if (standard && showTracks) publish(findTracks(value));
+      if (showTracks) publish(findTracks(value));
     });
-    const extra = standard && showTracks && value.length >= 3 ? window.setTimeout(() => {
+    const extra = allowAudio && showTracks && value.length >= 3 ? window.setTimeout(() => {
       void audiusRows(value, valid).then(batch => {
         if (!valid()) return;
         const matches = findTracks(value, batch, false);
@@ -146,7 +149,7 @@ export function CatalogSearch({ query = "", edition = "standard", allowAudio = t
         if (valid()) setLoading(false);
         return;
       }
-      const local = standard && allowAudio ? hub.queryLocalTracks({
+      const local = allowAudio ? hub.queryLocalTracks({
         text: expanded.split(" ").sort((a,b) => b.length - a.length)[0],
         availability: "available", sort: "title", direction: "asc",
       }).then(({ tracks }) => {
@@ -160,7 +163,7 @@ export function CatalogSearch({ query = "", edition = "standard", allowAudio = t
         if (!valid()) return;
         if (standard && allowAudio) rememberTracks(batch);
         const ranked = findTracks(value, batch, false);
-        publish(standard || broad ? ranked : batch);
+        publish(standard || broad ? ranked : batch, !standard);
       };
       try {
         await fetchRows(expanded === normalizeQuery(value) ? value : expanded);
@@ -221,6 +224,7 @@ export function CatalogSearch({ query = "", edition = "standard", allowAudio = t
   };
 
   useRecordingLike(useCallback((updated) => {
+    recentLikes.current = [...recentLikes.current.slice(-31), updated];
     setRows((current) => patchArtistLikes(current, updated));
   }, []));
 

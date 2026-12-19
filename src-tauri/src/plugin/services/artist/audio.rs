@@ -111,12 +111,6 @@ impl Job {
         if self.stopped() {
             return true;
         }
-        if self.prefer_original
-            && (track.source == YANDEX_SOURCE
-                || ewo_music_core::is_edited_recording(&track.title, track.version.as_deref()))
-        {
-            return false;
-        }
         if let Ok(stream) = self.music.stream_url_cached(&track.key(), false) {
             if !stream.preview {
                 let _ = tx.send(Event::Full(track.clone()));
@@ -237,9 +231,6 @@ impl Job {
                 providers.push(source);
             }
         }
-        if self.prefer_original {
-            providers.retain(|source| *source != YANDEX_SOURCE);
-        }
         let listed = providers.len();
         if !self.prefer_original
             && self.row.replacement_origin().is_some()
@@ -252,9 +243,8 @@ impl Job {
                 providers.push(source);
             }
         }
-        if !self.prefer_original
-            && !(self.row.track.source == FKCENSOR
-                && super::super::replacements::is_synthetic(&self.row.track.id))
+        if !(self.row.track.source == FKCENSOR
+            && super::super::replacements::is_synthetic(&self.row.track.id))
             && !providers.contains(&YANDEX_SOURCE)
         {
             providers.push(YANDEX_SOURCE);
@@ -317,6 +307,7 @@ impl Job {
         let mut partial = PartialCreditMatch::default();
         let mut preview = None;
         let mut fallback = None;
+        let mut yandex_fallback = None;
         let mut wait_until = self.deadline;
         let mut error = None;
         let mut searched = false;
@@ -328,8 +319,8 @@ impl Job {
                 return Ok(fallback);
             }
             if self.stopped() {
-                if preview.is_some() {
-                    return Ok(preview);
+                if yandex_fallback.is_some() || preview.is_some() {
+                    return Ok(yandex_fallback.or(preview));
                 }
                 return Err(ServiceError::new("timeout", "album audio timed out"));
             }
@@ -337,6 +328,7 @@ impl Job {
             match rx.recv_timeout(remaining.min(Duration::from_millis(75))) {
                 Ok(Event::Full(track)) => {
                     if self.prefer_original && track.source == YANDEX_SOURCE {
+                        yandex_fallback = Some(track);
                         continue;
                     }
                     if yandex_pending && track.source != YANDEX_SOURCE {
@@ -385,12 +377,12 @@ impl Job {
                         rx = receiver;
                         continue;
                     }
-                    if !searched && preview.is_none() {
+                    if !searched && preview.is_none() && yandex_fallback.is_none() {
                         if let Some(err) = error {
                             return Err(err);
                         }
                     }
-                    return Ok(preview);
+                    return Ok(yandex_fallback.or(preview));
                 }
             }
         }
@@ -551,10 +543,10 @@ mod tests {
             done: AtomicBool::new(false),
             prefer_original: true,
         });
-        for expected in [None, Some(&external)] {
+        for expected in [&yandex, &external] {
             let (tx, rx) = mpsc::channel();
             tx.send(Event::Full(yandex.clone())).expect("Yandex");
-            if let Some(expected) = expected {
+            if expected.source != YANDEX_SOURCE {
                 tx.send(Event::Full(expected.clone())).expect("external");
             }
             drop(tx);
@@ -563,7 +555,7 @@ mod tests {
                     .expect("result")
                     .as_ref()
                     .map(CollectionTrack::key),
-                expected.map(CollectionTrack::key)
+                Some(expected.key())
             );
         }
         let standard = Arc::new(Job {

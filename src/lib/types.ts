@@ -377,6 +377,7 @@ export interface ArtistPageData {
 
 export interface CollectionTrack {
   recordingSources?: CollectionKey[];
+  savedRecording?: { key: CollectionKey; version?: string | null } | null;
   source: string;
   id: string;
   title: string;

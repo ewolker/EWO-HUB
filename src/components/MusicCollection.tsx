@@ -29,6 +29,7 @@ import {
 } from "./TrackRow";
 
 import { FavoriteArtists } from "./FavoriteArtists";
+import { CollectionRecordingChoice } from "./RecordingChoice";
 
 type Section = "all" | "liked" | "playlists" | "local" | "artists";
 type Availability = "all" | "available" | "unavailable";
@@ -65,8 +66,35 @@ function appendUnique(
   current: CollectionTrack[],
   incoming: CollectionTrack[],
 ): CollectionTrack[] {
-  const known = new Set(current.map(collectionKey));
-  return [...current, ...incoming.filter((track) => !known.has(collectionKey(track)))];
+  const rows = [...current];
+  const byKey = new Map(rows.map((track, index) => [collectionKey(track), index]));
+  const byTitle = new Map<string, number[]>();
+  const titleKey = (track: CollectionTrack) => track.title.normalize("NFC").trim().replace(/\s+/g, " ").toLowerCase();
+  const indexTitle = (track: CollectionTrack, index: number) => {
+    const key = titleKey(track);
+    const bucket = byTitle.get(key) ?? [];
+    bucket.push(index);
+    byTitle.set(key, bucket);
+  };
+  rows.forEach(indexTitle);
+  for (const track of incoming) {
+    const key = collectionKey(track);
+    const index = byKey.get(key) ?? byTitle.get(titleKey(track))?.find((i) => sameRecording(rows[i], track));
+    if (index === undefined) {
+      byKey.set(key, rows.length);
+      indexTitle(track, rows.length);
+      rows.push(track);
+    } else {
+      const current = rows[index];
+      byKey.set(key, index);
+      const recordingSources = [...(current.recordingSources ?? [])];
+      if (collectionKey(current) !== key && !recordingSources.some((source) => source.source === track.source && source.trackId === track.id)) {
+        recordingSources.push({ source: track.source, trackId: track.id });
+      }
+      rows[index] = { ...current, liked: current.liked || track.liked, recordingSources };
+    }
+  }
+  return rows;
 }
 
 function compareTracks(left: CollectionTrack, right: CollectionTrack): number {
@@ -131,20 +159,22 @@ function patchLocalMetadata(
 }
 
 function patchLike(snapshot: CollectionSnapshot, updated: CollectionTrack): CollectionSnapshot {
-  const patch = (track: CollectionTrack) => (sameRecording(track, updated) ? { ...track, liked: updated.liked } : track);
+  const patch = <T extends CollectionTrack>(track: T): T => (sameRecording(track, updated)
+    ? { ...track, liked: updated.liked, savedRecording: updated.savedRecording ?? null } : track);
+  const affected = new Map<string, CollectionSnapshot["likedKeys"][number]>();
+  for (const track of [updated, ...snapshot.liked, ...snapshot.tracks]) {
+    if (!sameRecording(track, updated)) continue;
+    for (const key of [{ source: track.source, trackId: track.id }, ...(track.recordingSources ?? [])]) {
+      affected.set(collectionKey({ source: key.source, id: key.trackId }), key);
+    }
+  }
   const liked = updated.liked
     ? snapshot.liked.some((track) => sameRecording(track, updated)) ? snapshot.liked.map(patch) : [updated, ...snapshot.liked]
     : snapshot.liked.filter((track) => !sameRecording(track, updated));
-  const likedKeys = updated.liked
-    ? snapshot.likedKeys.some(
-        (key) => key.source === updated.source && key.trackId === updated.id,
-      )
-      ? snapshot.likedKeys
-      : [...snapshot.likedKeys, { source: updated.source, trackId: updated.id }]
-    : snapshot.likedKeys.filter(
-        (key) => !(key.source === updated.source && key.trackId === updated.id),
-      );
-  const tracks = snapshot.tracks.some((track) => sameTrack(track, updated))
+  const likedKeys = snapshot.likedKeys.filter((key) =>
+    !affected.has(collectionKey({ source: key.source, id: key.trackId })));
+  if (updated.liked) likedKeys.push(...affected.values());
+  const tracks = snapshot.tracks.some((track) => sameRecording(track, updated))
     ? snapshot.tracks.map(patch)
     : updated.liked
       ? [...snapshot.tracks, updated].sort(compareTracks)
@@ -158,7 +188,7 @@ function patchLike(snapshot: CollectionSnapshot, updated: CollectionTrack): Coll
     playlists: snapshot.playlists.map((playlist) => ({
       ...playlist,
       items: playlist.items.map((item) =>
-        sameRecording(item, updated) ? { ...item, liked: updated.liked } : item,
+        patch(item),
       ),
     })),
   };
@@ -221,9 +251,6 @@ export function MusicCollection({
   const { t, locale } = useI18n();
   const { media, notify } = useHub();
   const [snapshot, setSnapshot] = useState<CollectionSnapshot | null>(null);
-  useRecordingLike(useCallback((updated) => {
-    setSnapshot((current) => current ? patchLike(current, updated) : current);
-  }, []));
   const [section, setSection] = useState<Section>(normalizeSection(initialSection));
   const [search, setSearch] = useState("");
   const [genreFilter, setGenreFilter] = useState("");
@@ -265,6 +292,13 @@ export function MusicCollection({
   const likedAllTask = useRef<Promise<void> | null>(null);
   const likedSentinel = useRef<HTMLDivElement | null>(null);
   const likeOverrides = useRef(new Map<string, boolean>());
+  const recordingLikeOverrides = useRef<CollectionTrack[]>([]);
+  const applyRecordingLike = useCallback((updated: CollectionTrack) => {
+    likeOverrides.current.set(collectionKey(updated), updated.liked);
+    recordingLikeOverrides.current = [updated, ...recordingLikeOverrides.current.slice(0, 31)];
+    setSnapshot((current) => current ? patchLike(current, updated) : current);
+  }, []);
+  useRecordingLike(applyRecordingLike);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -274,6 +308,7 @@ export function MusicCollection({
       if (!mounted.current) return;
       likedCursor.current = next.yandex.nextCursor ?? null;
       likeOverrides.current.clear();
+      recordingLikeOverrides.current = [];
       setLikedPageError(null);
       setSnapshot(next);
       setRoots(nextRoots);
@@ -297,7 +332,8 @@ export function MusicCollection({
         if (!mounted.current) return false;
         likedCursor.current = page.nextCursor;
         const incoming = page.items.flatMap((track) => {
-          const override = likeOverrides.current.get(collectionKey(track));
+          const override = recordingLikeOverrides.current.find((update) => sameRecording(track, update))?.liked
+            ?? likeOverrides.current.get(collectionKey(track));
           return override === false ? [] : [{ ...track, liked: override ?? true }];
         });
         setSnapshot((current) => {
@@ -424,7 +460,7 @@ export function MusicCollection({
       coverUrl: playing.coverUrl ?? null,
       available: playing.available ?? true,
       liked: playingLiked,
-      version: null,
+      version: playing.version ?? null,
     };
     likeOverrides.current.set(collectionKey(updated), playingLiked);
     setSnapshot((current) => (current ? patchPlaybackLike(current, updated) : current));
@@ -524,7 +560,7 @@ export function MusicCollection({
       if (index < 0) return;
       void run(`play:${collectionKey(track)}`, async () => {
         const state = await hub.playCollectionTracks(list, index);
-        if (state.error) throw new Error(state.error === "original_version_unavailable" ? t("player.originalUnavailable") : state.error);
+        if (state.error) throw new Error(state.error === "saved_recording_unavailable" ? t("player.savedRecordingUnavailable") : state.error === "original_version_unavailable" ? t("player.originalUnavailable") : state.error);
       });
     },
     [run, section, sectionTracks, selectedItems, t],
@@ -543,11 +579,10 @@ export function MusicCollection({
     (track: CollectionTrack) => {
       void run(`like:${collectionKey(track)}`, async () => {
         const updated = await hub.setCollectionLike(track, !track.liked);
-        likeOverrides.current.set(collectionKey(updated), updated.liked);
-        setSnapshot((current) => (current ? patchLike(current, updated) : current));
+        applyRecordingLike(updated);
       });
     },
-    [run],
+    [applyRecordingLike, run],
   );
 
   const { start: waveTrack, building: waveBuilding } = useTrackWave(onModuleAction);
@@ -913,6 +948,11 @@ export function MusicCollection({
       onAddToPlaylist={addToPlaylist}
       onCreatePlaylist={createPlaylistWithTrack}
       onEditLocal={track.source === "local" ? openEditor : undefined}
+      extras={<CollectionRecordingChoice track={track} save={(choice) => {
+        void run(`recording:${collectionKey(track)}`, async () => {
+          applyRecordingLike(await hub.setCollectionRecording(track, choice));
+        });
+      }} />}
     />
   );
 
@@ -922,7 +962,7 @@ export function MusicCollection({
     if (index < 0) return;
     void run(`play:${collectionKey(track)}`, async () => {
       const state = await hub.playCollectionTracks(selectedItems, index);
-      if (state.error) throw new Error(state.error === "original_version_unavailable" ? t("player.originalUnavailable") : state.error);
+      if (state.error) throw new Error(state.error === "saved_recording_unavailable" ? t("player.savedRecordingUnavailable") : state.error === "original_version_unavailable" ? t("player.originalUnavailable") : state.error);
     });
   };
 
