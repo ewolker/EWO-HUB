@@ -209,6 +209,24 @@ test("a second decode error does not force another link", async () => {
   assert.equal(host.loadCalls[1].url, "https://cdn.test/a-fresh");
 });
 
+test("a broken recording advances once only after the new link and short retry fail", async () => {
+  const host = new Host();
+  const skipped = [];
+  host.unavailable = (id) => skipped.push(id);
+  const recovery = playingSetup(host);
+  host.resolvers.push(() => Promise.resolve({ url: "https://cdn.test/new", revision: 2 }));
+  const broken = () => Promise.reject({ code: "media", mediaCode: MEDIA_ERR_DECODE });
+  host.loaders.push(broken, broken);
+  recovery.notifyMediaError("a", MEDIA_ERR_DECODE, 0);
+  await flush();
+  assert.deepEqual(skipped, []);
+  host.scheduler.advance(1000);
+  await flush();
+  recovery.notifyMediaError("a", MEDIA_ERR_DECODE, 0);
+  assert.deepEqual(skipped, ["a"]);
+  assert.equal(host.scheduler.pending, 0);
+});
+
 test("retry delays follow 1, 2, 4, 8, 15 and 30 seconds", async () => {
   const host = new Host();
   const recovery = playingSetup(host);

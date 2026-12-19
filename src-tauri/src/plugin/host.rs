@@ -14,8 +14,9 @@ use crate::plugin::permissions::{self, PermissionSet};
 use crate::plugin::services::media::{
     default_source, MediaService, MediaState, MediaTrack, StepReason,
 };
+use crate::plugin::services::mix::MIX_STATION;
 use crate::plugin::services::music::MusicService;
-use crate::plugin::services::source::LOCAL_SOURCE;
+use crate::plugin::services::source::{LOCAL_SOURCE, YANDEX_SOURCE};
 use crate::plugin::services::track::TrackKey;
 
 /// Fuel budget granted to a single plugin call.
@@ -495,7 +496,12 @@ fn define_host_api(
                         }
                     }
                     "media" => {
-                        if !grants.contains(permissions::AUDIO_PLAY) {
+                        if !grants.contains(permissions::AUDIO_PLAY)
+                            || (matches!(
+                                op.as_str(),
+                                "mixStart" | "trackWaveStart" | "trackWaveRestart" | "likeTrack"
+                            ) && !grants.contains(permissions::MUSIC_YANDEX))
+                        {
                             Err(-2)
                         } else if op == "historyPage" {
                             match media.history_page(&module_id, &args) {
@@ -611,6 +617,9 @@ fn media_call(
                 .get("batchId")
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            if station.as_deref() == Some(MIX_STATION) {
+                return Err(-1);
+            }
             media_view(media.play(module_id, track, queue, index, station, batch_id))
         }
         "feedback" => {
@@ -621,7 +630,85 @@ fn media_call(
             if !matches!(kind, "like" | "dislike") {
                 return Err(-1);
             }
-            media_view(media.feedback(kind))
+            let played_seconds = args.get("playedSeconds").and_then(Value::as_i64);
+            media_view(media.feedback(kind, played_seconds))
+        }
+        "mixStart" if module_id == "yandex.music" => media_view(media.start_mix(module_id)),
+        "trackWaveStart" if module_id == "yandex.music" => {
+            let seed: MediaTrack =
+                serde_json::from_value(args.get("track").cloned().ok_or(-1)?).map_err(|_| -1)?;
+            if !seed.can_seed_mix() {
+                return Err(-1);
+            }
+            media_view(media.start_track_wave(seed))
+        }
+        "trackWaveRestart"
+            if module_id == "yandex.music" && media.owner().as_deref() == Some(module_id) =>
+        {
+            let state = media.snapshot();
+            if let Some(artist) = state.wave_artist {
+                media_view(media.start_artist_wave(artist))
+            } else {
+                media_view(media.start_track_wave(state.wave_seed.ok_or(-1)?))
+            }
+        }
+        "queueDislike" => {
+            if media.owner().as_deref() != Some(module_id) {
+                return Err(-2);
+            }
+            let source = args.get("source").and_then(Value::as_str).ok_or(-1)?;
+            let id = args.get("trackId").and_then(Value::as_str).ok_or(-1)?;
+            let key = TrackKey::new(source, id);
+            let disliked = args.get("disliked").and_then(Value::as_bool).ok_or(-1)?;
+            media_view(if disliked {
+                media.dislike_key(&key, None)
+            } else {
+                media.undo_dislike_key(Some(&key))
+            })
+        }
+        "mixUndo" => {
+            if media.owner().as_deref() != Some(module_id) {
+                return Err(-2);
+            }
+            media_view(media.undo_dislike())
+        }
+        "likeTrack" => {
+            if media.owner().as_deref() != Some(module_id) {
+                return Err(-2);
+            }
+            let track_id = args
+                .get("trackId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if track_id.is_empty() {
+                return Err(-1);
+            }
+            let source = args
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or(YANDEX_SOURCE);
+            let liked = args.get("liked").and_then(Value::as_bool).unwrap_or(false);
+            media_view(media.set_liked_key(&TrackKey::new(source, track_id), liked))
+        }
+        "jump" => {
+            if media.owner().as_deref() != Some(module_id) {
+                return Err(-2);
+            }
+            let index = args
+                .get("index")
+                .and_then(Value::as_u64)
+                .and_then(|index| usize::try_from(index).ok())
+                .ok_or(-1)?;
+            let state = media.snapshot();
+            if state.station.as_deref() != Some(MIX_STATION)
+                || !state.queue.get(index).is_some_and(|track| {
+                    args.get("trackId").and_then(Value::as_str) == Some(track.id.as_str())
+                        && args.get("source").and_then(Value::as_str) == Some(track.source.as_str())
+                })
+            {
+                return Err(-1);
+            }
+            media_view(media.jump(index))
         }
         "next" => {
             if media.owner().as_deref() != Some(module_id) {
@@ -694,12 +781,24 @@ fn media_call(
 /// command that is not reachable from the sandbox. The artwork URL of a local
 /// file is removed as well, because it is an encoded file-system path that no
 /// sandboxed module has any use for.
-fn media_view(state: MediaState) -> Result<Value, i32> {
+fn media_view(mut state: MediaState) -> Result<Value, i32> {
+    let queue_offset = if state.station.as_deref() == Some(MIX_STATION) {
+        let offset = state.index.saturating_sub(3);
+        state.queue = state.queue.into_iter().skip(offset).take(14).collect();
+        Some(offset)
+    } else {
+        None
+    };
     let mut value = serde_json::to_value(state).map_err(|_| -6)?;
     if let Some(object) = value.as_object_mut() {
         object.remove("url");
-        if let Some(track) = object.get_mut("track") {
-            hide_local_cover(track);
+        if let Some(offset) = queue_offset {
+            object.insert("queueOffset".into(), json!(offset));
+        }
+        for field in ["track", "lastDislike", "waveSeed"] {
+            if let Some(track) = object.get_mut(field) {
+                hide_local_cover(track);
+            }
         }
         if let Some(queue) = object.get_mut("queue").and_then(Value::as_array_mut) {
             for item in queue {

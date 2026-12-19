@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../i18n";
+import { useTrackWave } from "../lib/use-track-wave";
 import { hub, onLocalScanProgress } from "../lib/ipc";
+import { sameRecording, useRecordingLike } from "../lib/recording-like";
 import type {
   CollectionPlaylist,
   CollectionSnapshot,
@@ -12,6 +14,7 @@ import type {
   LocalScanProgress,
   LocalScanReport,
   LocalTrack,
+  TrackSearchEdition,
 } from "../lib/types";
 import { errorMessage, useHub } from "../state/app-state";
 import { Icon } from "./Icon";
@@ -25,7 +28,9 @@ import {
   TrackRow,
 } from "./TrackRow";
 
-type Section = "all" | "liked" | "playlists" | "local";
+import { FavoriteArtists } from "./FavoriteArtists";
+
+type Section = "all" | "liked" | "playlists" | "local" | "artists";
 type Availability = "all" | "available" | "unavailable";
 
 /**
@@ -126,10 +131,10 @@ function patchLocalMetadata(
 }
 
 function patchLike(snapshot: CollectionSnapshot, updated: CollectionTrack): CollectionSnapshot {
-  const patch = (track: CollectionTrack) => (sameTrack(track, updated) ? { ...track, liked: updated.liked } : track);
+  const patch = (track: CollectionTrack) => (sameRecording(track, updated) ? { ...track, liked: updated.liked } : track);
   const liked = updated.liked
-    ? [updated, ...snapshot.liked.filter((track) => !sameTrack(track, updated))]
-    : snapshot.liked.filter((track) => !sameTrack(track, updated));
+    ? snapshot.liked.some((track) => sameRecording(track, updated)) ? snapshot.liked.map(patch) : [updated, ...snapshot.liked]
+    : snapshot.liked.filter((track) => !sameRecording(track, updated));
   const likedKeys = updated.liked
     ? snapshot.likedKeys.some(
         (key) => key.source === updated.source && key.trackId === updated.id,
@@ -153,7 +158,7 @@ function patchLike(snapshot: CollectionSnapshot, updated: CollectionTrack): Coll
     playlists: snapshot.playlists.map((playlist) => ({
       ...playlist,
       items: playlist.items.map((item) =>
-        sameTrack(item, updated) ? { ...item, liked: updated.liked } : item,
+        sameRecording(item, updated) ? { ...item, liked: updated.liked } : item,
       ),
     })),
   };
@@ -205,15 +210,20 @@ function patchPlaybackLike(
  */
 export function MusicCollection({
   initialSection,
+  edition,
   onModuleAction,
 }: {
   initialSection?: Section;
+  edition?: TrackSearchEdition;
   /** Sends an action to the module that asked for the collection. */
   onModuleAction?: (action: string) => void;
 }) {
   const { t, locale } = useI18n();
   const { media, notify } = useHub();
   const [snapshot, setSnapshot] = useState<CollectionSnapshot | null>(null);
+  useRecordingLike(useCallback((updated) => {
+    setSnapshot((current) => current ? patchLike(current, updated) : current);
+  }, []));
   const [section, setSection] = useState<Section>(normalizeSection(initialSection));
   const [search, setSearch] = useState("");
   const [genreFilter, setGenreFilter] = useState("");
@@ -513,10 +523,11 @@ export function MusicCollection({
       const index = list.findIndex((item) => sameTrack(item, track));
       if (index < 0) return;
       void run(`play:${collectionKey(track)}`, async () => {
-        await hub.playCollectionTracks(list, index);
+        const state = await hub.playCollectionTracks(list, index);
+        if (state.error) throw new Error(state.error === "original_version_unavailable" ? t("player.originalUnavailable") : state.error);
       });
     },
-    [run, section, sectionTracks, selectedItems],
+    [run, section, sectionTracks, selectedItems, t],
   );
 
   const queueTrack = useCallback(
@@ -539,18 +550,7 @@ export function MusicCollection({
     [run],
   );
 
-  /**
-   * Starts a Yandex wave from a collection row. The row does not call the
-   * module itself: the shell forwards the action to the module that owns the
-   * collection view, so the sandbox boundary stays intact.
-   */
-  const waveTrack = useCallback(
-    (track: CollectionTrack) => {
-      if (!onModuleAction || track.source !== "yandex") return;
-      onModuleAction(`wave:track:${track.id}`);
-    },
-    [onModuleAction],
-  );
+  const { start: waveTrack, building: waveBuilding } = useTrackWave(onModuleAction);
 
   const addToPlaylist = useCallback(
     (playlistId: string, track: CollectionTrack) => {
@@ -901,6 +901,7 @@ export function MusicCollection({
     <TrackRow
       key={collectionKey(track)}
       track={track}
+      allowAlternateAudio={edition === "uncensored"}
       active={activeKey === collectionKey(track)}
       busy={busy !== null}
       playlists={playlistChoices}
@@ -920,7 +921,8 @@ export function MusicCollection({
     const index = selectedItems.findIndex((item) => sameTrack(item, track));
     if (index < 0) return;
     void run(`play:${collectionKey(track)}`, async () => {
-      await hub.playCollectionTracks(selectedItems, index);
+      const state = await hub.playCollectionTracks(selectedItems, index);
+      if (state.error) throw new Error(state.error === "original_version_unavailable" ? t("player.originalUnavailable") : state.error);
     });
   };
 
@@ -935,6 +937,7 @@ export function MusicCollection({
 
   return (
     <section className="panel collection-panel">
+      {waveBuilding ? <p role="status" className="mono-sm faint">{t("player.trackWaveBuilding")}</p> : null}
       <header className="panel-head">
         <span className="panel-title">{t("collection.title")}</span>
         <span className="panel-note">
@@ -960,31 +963,19 @@ export function MusicCollection({
 
         {snapshot ? (
           <>
-            <div className="collection-status mono-sm faint">
-              {yandex?.connected ? (
-                <span className="tone-ok">
-                  {t("collection.yandexConnected", { login: yandex.login ?? "Yandex" })}
-                </span>
-              ) : (
+            {!yandex?.connected || yandex?.warning ? <div className="collection-status mono-sm faint">
+              {!yandex?.connected ? (
                 <span>{t("collection.yandexOffline")}</span>
-              )}
-              {yandex?.connected && yandex.likedTotal > yandex.likedLoaded ? (
-                <span>
-                  {t("collection.yandexPartial", {
-                    loaded: yandex.likedLoaded,
-                    total: yandex.likedTotal,
-                  })}
-                </span>
               ) : null}
               {yandex?.warning ? (
                 <span className="tone-warn" title={yandex.warning}>
                   {t("collection.yandexWarning", { message: yandex.warning })}
                 </span>
               ) : null}
-            </div>
+            </div> : null}
 
             <div className="ui-tabs collection-tabs" role="tablist">
-              {(["liked", "local", "playlists", "all"] as const).map((item) => (
+              {(["all", "liked", "playlists", "local", "artists"] as const).map((item) => (
                 <button
                   type="button"
                   role="tab"
@@ -1003,6 +994,7 @@ export function MusicCollection({
               ))}
             </div>
 
+            {section === "artists" ? <FavoriteArtists /> : <>
             {section === "local" ? (
               <div className="collection-download-head">
                 <button
@@ -1463,6 +1455,7 @@ export function MusicCollection({
                           <TrackRow
                             key={`${item.index}-${collectionKey(item)}`}
                             track={item}
+                            allowAlternateAudio={edition === "uncensored"}
                             active={activeKey === collectionKey(item)}
                             busy={busy !== null}
                             index={item.index}
@@ -1617,6 +1610,7 @@ export function MusicCollection({
                 </>
               )
             ) : null}
+            </>}
           </>
         ) : null}
       </div>

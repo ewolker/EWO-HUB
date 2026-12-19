@@ -22,7 +22,7 @@ fn package_path() -> Option<PathBuf> {
         .join("..")
         .join("artifacts")
         .join("modules")
-        .join("yandex.music-0.2.7.ehub");
+        .join("yandex.music-0.3.0.ehub");
     path.is_file().then_some(path)
 }
 

@@ -189,6 +189,9 @@ export interface MediaTrack {
   source?: string;
   title: string;
   artists: string[];
+  genres?: string[];
+  version?: string | null;
+  isrc?: string | null;
   /** Identifiers of the artists in the same order as their names. */
   artistIds?: string[];
   album?: string | null;
@@ -341,7 +344,39 @@ export interface LocalPlaylist {
  * ---------------------------------------------------------------- */
 
 /** One row of the collection. The source is part of the identity. */
+export interface FavoriteArtist {
+  key: { source: "yandex" | "musicbrainz"; id: string };
+  name: string;
+}
+
+export interface ArtistTrack {
+  track: CollectionTrack;
+  sources: CollectionTrack[];
+  isrcs: string[];
+  popular: boolean;
+}
+
+export interface ArtistPageData {
+  name: string;
+  coverUrl: string | null;
+  yandexId: string | null;
+  musicbrainzId: string | null;
+  moreRecordings: boolean;
+  albums: {
+    source: "yandex" | "genius" | "deezer" | "fkcensor";
+    id: string;
+    title: string;
+    artist: string;
+    year: number | null;
+    coverUrl: string | null;
+    geniusId: string | null;
+  }[];
+  tracks: ArtistTrack[];
+  failedSources: string[];
+}
+
 export interface CollectionTrack {
+  recordingSources?: CollectionKey[];
   source: string;
   id: string;
   title: string;
@@ -475,6 +510,11 @@ export interface UiTimedLyrics extends UiBase {
 }
 
 export interface MediaState {
+  mixStart?: number;
+  artistOrigin?: { source: string; trackId: string };
+  playbackId: number;
+  playbackSource?: string;
+  playbackEditionUnverified?: boolean;
   owner: string;
   track: MediaTrack | null;
   url: string | null;
@@ -485,6 +525,10 @@ export interface MediaState {
   error: string | null;
   /** Radio station of the session, for example `user:onyourwave`. */
   station?: string | null;
+  lastDislike?: MediaTrack | null;
+  waveSeed?: MediaTrack | null;
+  waveArtist?: FavoriteArtist | null;
+  dislikedTracks?: { source: string; trackId: string }[];
   shuffle: boolean;
   repeat: "off" | "all" | "one" | "";
   revision: number;
@@ -588,6 +632,7 @@ export interface UiDivider extends UiBase {
 
 export interface UiButton extends UiBase {
   type: "button";
+  pressed?: boolean;
   label?: string;
   action?: string;
   variant?: "default" | "accent" | "danger";
@@ -600,6 +645,7 @@ export interface UiButton extends UiBase {
 }
 
 export interface UiInput extends UiBase {
+  submitLabel?: string;
   type: "input";
   label?: string;
   placeholder?: string;
@@ -653,7 +699,15 @@ export interface UiPermission extends UiBase {
 /** Segmented view switcher used by module pages with several sections. */
 export interface UiTabs extends UiBase {
   type: "tabs";
+  /** A row of filter chips instead of the primary section tabs. */
+  chips?: boolean;
   items?: Array<{ label: string; action: string; active?: boolean }>;
+}
+
+export interface UiActions extends UiBase {
+  type: "actions";
+  label: string;
+  items: { label: string; action: string }[];
 }
 
 /** Large banner for a station, album or artist. */
@@ -702,13 +756,22 @@ export interface UiCollection extends UiBase {
  * Host-rendered HitMoz catalogue under the module search field. The module
  * passes the shared query and never receives files or network handles.
  */
+export type TrackSearchEdition = "standard" | "uncensored";
+
 export interface UiCatalogSearch extends UiBase {
+  uncensored?: boolean;
+  allowAudio?: boolean;
   type: "catalogSearch";
   query?: string;
 }
 
 /** One row of a track list. */
 export interface UiTrack extends UiBase {
+  track?: CollectionTrack;
+  waveTrack?: MediaTrack;
+  dislikeAction?: string;
+  disliked?: boolean;
+  source?: string;
   type: "track";
   index?: number;
   cover?: string | null;
@@ -750,6 +813,7 @@ export type UiNode =
   | UiLink
   | UiPermission
   | UiTabs
+  | UiActions
   | UiHero
   | UiShelf
   | UiCard

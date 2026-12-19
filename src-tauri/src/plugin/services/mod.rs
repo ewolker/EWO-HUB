@@ -1,12 +1,20 @@
 //! Privileged services exposed to sandboxed modules through host calls.
 
+pub mod artist;
+pub mod audius;
 pub mod collection;
 pub(crate) mod cursor;
+mod deezer;
+pub mod drivemusic;
+mod edition;
+pub mod favorite_artists;
 mod genius;
+mod genius_catalog;
 pub mod hitmoz;
 pub mod liked_order;
 pub mod likes;
 pub mod local;
+mod local_export;
 pub mod local_music;
 pub mod local_playlists;
 pub mod local_query;
@@ -15,8 +23,11 @@ pub mod local_scan;
 pub mod local_store;
 pub(crate) mod lyrics_cache;
 pub mod media;
+pub mod mix;
 pub mod music;
+mod musicbrainz;
 pub(crate) mod provider_meters;
+mod replacements;
 pub mod secure_store;
 pub mod source;
 mod stream_cache;

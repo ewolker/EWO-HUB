@@ -35,6 +35,8 @@ static PLAYLIST_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[serde(rename_all = "camelCase")]
 pub struct PlaylistSnapshot {
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     #[serde(default)]
     pub artist: String,
     #[serde(default)]
@@ -334,6 +336,10 @@ fn clean_snapshot(mut snapshot: PlaylistSnapshot) -> PlaylistSnapshot {
     if snapshot.title.is_empty() {
         snapshot.title = "Untitled".to_string();
     }
+    snapshot.version = snapshot
+        .version
+        .map(|s| clamp_text(&s, MAX_TEXT))
+        .filter(|s| !s.is_empty());
     snapshot.artist = clamp_text(&snapshot.artist, MAX_TEXT);
     snapshot.album = snapshot
         .album
@@ -449,6 +455,7 @@ mod tests {
     fn snapshot(title: &str) -> PlaylistSnapshot {
         PlaylistSnapshot {
             title: title.to_string(),
+            version: None,
             artist: "Artist".to_string(),
             album: None,
             duration_ms: Some(1000),

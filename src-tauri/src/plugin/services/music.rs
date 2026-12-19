@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::cursor::{self, hmac_sha256, PageStore};
+use super::drivemusic::DriveMusicService;
 use super::genius;
 use super::hitmoz::HitMozService;
 use super::local::LocalStreamProvider;
@@ -61,7 +62,7 @@ const STREAM_CACHE_TTL: Duration = Duration::from_secs(120);
 /// before trying again, so a malformed header cannot freeze playback.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(600);
 /// Personal radio station of the account ("Моя волна").
-const WAVE_STATION: &str = "user:onyourwave";
+pub(super) const WAVE_STATION: &str = "user:onyourwave";
 const MAX_WAVE_TRACKS: usize = 20;
 const BETTER_LYRICS_BASE: &str = "https://api.betterlyrics.org";
 const LRCLIB_BASE: &str = "https://lrclib.net";
@@ -202,6 +203,8 @@ pub struct MusicTrack {
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isrc: Option<String>,
     pub artists: Vec<String>,
     /// Genre labels when the provider includes them in track or album data.
     pub genres: Vec<String>,
@@ -283,6 +286,8 @@ pub struct MusicService {
     /// Adapter of the HitMoz catalogue. It is attached during bootstrap and
     /// is absent only in tests that never search the catalogue.
     hitmoz: Mutex<Option<Arc<HitMozService>>>,
+    pub(super) drivemusic: DriveMusicService,
+    pub(super) replacements: Option<Arc<super::replacements::Replacements>>,
     /// Short-lived ordered snapshots of the liked identifiers. The host keeps
     /// them so a changing account cannot reorder or duplicate a page session.
     liked_pages: PageStore<String>,
@@ -327,6 +332,12 @@ impl MusicService {
             .user_agent("EWO-HUB/0.1 (Yandex Music module)")
             .build()
             .map_err(|err| crate::core::error::AppError::Config(format!("http client: {err}")))?;
+        let replacements = cache_path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .map(|dir| super::replacements::Replacements::new(dir.to_owned()))
+            .transpose()?
+            .map(Arc::new);
         let lyrics_cache = cache_path.map(|path| Arc::new(LyricsCache::open(path)));
         Ok(Self {
             client,
@@ -337,6 +348,8 @@ impl MusicService {
             sources: SourceRegistry::with_builtins(),
             local_streams: Mutex::new(None),
             hitmoz: Mutex::new(None),
+            drivemusic: DriveMusicService::new()?,
+            replacements,
             liked_pages: PageStore::new(),
             config,
             lyrics_cache,
@@ -355,6 +368,13 @@ impl MusicService {
 
     fn lyrics_ovh_enabled(&self) -> bool {
         self.provider_enabled(|settings| settings.lyrics_ovh)
+    }
+
+    pub(super) fn music_edition(&self) -> ewo_music_core::TrackSearchEdition {
+        self.config
+            .as_ref()
+            .map(|config| config.music_edition())
+            .unwrap_or_default()
     }
 
     fn genius_enabled(&self) -> bool {
@@ -412,7 +432,7 @@ impl MusicService {
         *slot = Some(service);
     }
 
-    fn hitmoz(&self) -> Option<Arc<HitMozService>> {
+    pub(super) fn hitmoz(&self) -> Option<Arc<HitMozService>> {
         self.hitmoz
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -428,6 +448,11 @@ impl MusicService {
     /// before any network request, so a future provider is never served Yandex
     /// data of a colliding identifier.
     pub fn handle(&self, op: &str, args: &Value) -> Result<Value, ServiceError> {
+        if matches!(op, "search" | "artist" | "album") {
+            if let Some(index) = &self.replacements {
+                index.warm();
+            }
+        }
         self.require_operation_source(op, args)?;
         match op {
             "status" => self.status(),
@@ -697,8 +722,12 @@ impl MusicService {
         Ok(body.get("result").cloned().unwrap_or(body))
     }
 
+    pub(super) fn has_yandex_session(&self) -> bool {
+        self.load_tokens().is_some()
+    }
+
     fn status(&self) -> Result<Value, ServiceError> {
-        if self.load_tokens().is_none() {
+        if !self.has_yandex_session() {
             return Ok(json!({ "connected": false, "login": null }));
         }
         match self.api_get_auth("/account/status", &[]) {
@@ -949,6 +978,20 @@ impl MusicService {
         }))
     }
 
+    /// Related artists from catalogue metadata, independent of Rotor feedback.
+    pub(super) fn related_artists(&self, id: &str) -> Result<Vec<MusicArtist>, ServiceError> {
+        if !valid_id(id) {
+            return Err(ServiceError::new("input", "invalid artist id"));
+        }
+        let result = self.api_get(&format!("/artists/{id}/brief-info"), &[])?;
+        Ok(search_section(&result, "similarArtists")
+            .iter()
+            .map(artist_from_value)
+            .filter(|artist| !artist.name.is_empty() && artist.id != id)
+            .take(12)
+            .collect())
+    }
+
     fn current_uid(&self) -> Result<String, ServiceError> {
         let status = self.api_get_auth("/account/status", &[])?;
         status
@@ -965,6 +1008,21 @@ impl MusicService {
         let slice = &ids[..ids.len().min(200)];
         let tracks = self.tracks_by_ids(slice)?;
         Ok(json!({ "uid": uid, "tracks": tracks, "ids": ids }))
+    }
+
+    /// Recent likes plus an evenly spaced sample of older likes for radio taste.
+    pub(super) fn mix_likes(&self) -> Result<Value, ServiceError> {
+        let ids = self.liked_ids()?;
+        let recent = ids.len().min(150);
+        let older = ids.len() - recent;
+        let sample_size = older.min(150);
+        let sample = ids[..recent]
+            .iter()
+            .cloned()
+            .chain((0..sample_size).map(|index| ids[recent + index * older / sample_size].clone()))
+            .collect::<Vec<_>>();
+        let tracks = order_tracks(&sample, self.tracks_by_ids(&sample)?);
+        Ok(json!({ "tracks": tracks, "ids": ids }))
     }
 
     /// Returns one page of liked tracks in a stable order.
@@ -2259,6 +2317,14 @@ impl MusicService {
         let descriptor = self
             .sources
             .require_capability(key.source(), SourceCapability::Stream)?;
+        if let Some(feed) = super::replacements::Feed::for_source(descriptor.id.as_str()) {
+            let index = self.replacements.as_ref().ok_or_else(|| {
+                ServiceError::unsupported("community recording index is disabled")
+            })?;
+            return self
+                .streams
+                .resolve(key, force, || index.prepare(feed, key.track_id(), force));
+        }
         if descriptor.id.as_str() == LOCAL_SOURCE {
             let provider = self.local_streams().ok_or_else(|| {
                 ServiceError::new("internal", "the local library is not available")
@@ -2270,6 +2336,16 @@ impl MusicService {
             return self
                 .streams
                 .resolve(key, force, || provider.prepare_stream(key.track_id()));
+        }
+        if descriptor.id.as_str() == super::audius::SOURCE {
+            return self
+                .streams
+                .resolve(key, force, || super::audius::prepare(key.track_id()));
+        }
+        if descriptor.id.as_str() == super::source::DRIVEMUSIC_SOURCE {
+            return self.streams.resolve(key, force, || {
+                self.drivemusic.prepare_stream(key.track_id(), force)
+            });
         }
         if descriptor.id.as_str() == HITMOZ_SOURCE {
             let service = self.hitmoz().ok_or_else(|| {
@@ -3045,7 +3121,7 @@ fn strip_lyric_versions(text: &str) -> String {
     out
 }
 
-fn lyrics_version_words(text: &str) -> Vec<&'static str> {
+pub(super) fn lyrics_version_words(text: &str) -> Vec<&'static str> {
     let words = normalize_lyric_match(text);
     let parts: Vec<&str> = words.split_whitespace().collect();
     LYRICS_VERSION_WORDS
@@ -3799,6 +3875,7 @@ fn track_from_value(value: &Value) -> Option<MusicTrack> {
         source: crate::plugin::services::media::default_source(),
         title: string_value(value, "title").unwrap_or_else(|| "Untitled".to_string()),
         version: string_value(value, "version"),
+        isrc: string_value(value, "isrc"),
         artists: artist_names(value),
         genres,
         artist_ids: artist_ids(value),

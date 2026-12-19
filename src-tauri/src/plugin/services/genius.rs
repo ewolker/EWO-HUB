@@ -39,7 +39,7 @@ impl GeniusResponse {
 }
 
 /// Validates that a URL is an HTTPS Genius URL without credentials.
-fn checked_url(url: &str) -> Result<Url, String> {
+pub(super) fn checked_url(url: &str) -> Result<Url, String> {
     let parsed = Url::parse(url).map_err(|err| format!("invalid Genius URL: {err}"))?;
     if parsed.scheme() != "https" {
         return Err("Genius URL must use HTTPS".to_string());

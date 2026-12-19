@@ -1,6 +1,6 @@
 [package]
 name = "project-hub"
-version = "0.3.0"
+version = "0.4.0"
 description = "Project Hub - modular desktop application hub"
 edition = "2021"
 rust-version = "1.82"
@@ -19,6 +19,7 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+ewo-music-core = { path = "../crates/ewo-music-core" }
 # `protocol-asset` enables the runtime asset scope used by the local music
 # library: only files the user explicitly selected are registered.
 tauri = { version = "2", features = ["protocol-asset"] }

@@ -1,8 +1,11 @@
-import { useState, type MouseEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 
 import { useI18n } from "../i18n";
 import type { StringKey } from "../i18n/strings";
-import type { CollectionTrack } from "../lib/types";
+import { hub } from "../lib/ipc";
+import type { CollectionTrack, MediaTrack } from "../lib/types";
+import { errorMessage, useHub } from "../state/app-state";
+import { canStartTrackWave } from "../lib/use-track-wave";
 import { Icon } from "./Icon";
 
 /** Dictionary key of a source display name; unknown sources keep their id. */
@@ -11,6 +14,10 @@ export function sourceKey(source: string): StringKey | null {
   if (source === "local") return "collection.source.local";
   if (source === "external") return "collection.source.external";
   if (source === "hitmoz") return "collection.source.hitmoz";
+  if (source === "drivemusic") return "collection.source.drivemusic";
+  if (source === "fkcensor") return "collection.source.fkcensor";
+  if (source === "liberty") return "collection.source.liberty";
+  if (source === "audius") return "collection.source.audius";
   return null;
 }
 
@@ -63,10 +70,130 @@ export interface TrackActionsProps {
   liked?: boolean;
   likeTitle?: string;
   onLike?: () => void;
+  onDislike?: () => void;
+  disliked?: boolean;
   likeDisabled?: boolean;
   menuTitle?: string;
   /** Menu items of the `⋯` control. Without items the control is not rendered. */
   menu?: ReactNode;
+}
+
+export function TrackMenu({ label, children, above = false }: { label: string; children: ReactNode; above?: boolean }) {
+  const details = useRef<HTMLDetailsElement | null>(null);
+  const body = useRef<HTMLDivElement | null>(null);
+  const [open, setOpen] = useState(false);
+  useLayoutEffect(() => {
+    const menu = body.current;
+    const trigger = details.current?.querySelector("summary");
+    if (!open || !menu || !trigger || typeof menu.showPopover !== "function") return;
+    menu.showPopover();
+    const place = () => {
+      const button = trigger.getBoundingClientRect();
+      const bounds = menu.getBoundingClientRect();
+      const gap = 4;
+      const up = above || button.bottom + gap + bounds.height > window.innerHeight;
+      menu.style.left = `${Math.max(gap, Math.min(button.right - bounds.width, window.innerWidth - bounds.width - gap))}px`;
+      menu.style.top = `${Math.max(gap, Math.min(up ? button.top - bounds.height - gap : button.bottom + gap, window.innerHeight - bounds.height - gap))}px`;
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+      if (menu.matches(":popover-open")) menu.hidePopover();
+    };
+  }, [open, above]);
+  useEffect(() => {
+    if (!open) return;
+    const dismiss = (event: PointerEvent) => {
+      if (event.target instanceof Node && !details.current?.contains(event.target)) {
+        if (details.current) details.current.open = false;
+      }
+    };
+    document.addEventListener("pointerdown", dismiss);
+    return () => document.removeEventListener("pointerdown", dismiss);
+  }, [open]);
+  return (
+    <details ref={details} className={`track-menu${above ? " track-menu-above" : ""}`} onToggle={(event) => setOpen(event.currentTarget.open)} onKeyDown={(event) => {
+      if (event.key === "Escape" && event.currentTarget.open) {
+        event.stopPropagation();
+        event.currentTarget.open = false;
+        event.currentTarget.querySelector("summary")?.focus();
+      }
+    }}>
+      <summary title={label} aria-label={label}>⋯</summary>
+      <div ref={body} className="track-menu-body" popover="manual" onClick={(event) => {
+        if (event.target instanceof Element && event.target.closest("button") && !event.target.closest("form")) {
+          event.currentTarget.closest("details")?.removeAttribute("open");
+          details.current?.querySelector("summary")?.focus({ preventScroll: true });
+        }
+      }}>{open && children}</div>
+    </details>
+  );
+}
+
+export function TrackMenuItems({ play, queue, wave, like, dislike, liked, disliked, disabled = false, playDisabled = disabled, track, children }: {
+  play?: () => void;
+  queue?: () => void;
+  wave?: () => void;
+  like?: () => void;
+  dislike?: () => void;
+  liked?: boolean;
+  disliked?: boolean;
+  disabled?: boolean;
+  playDisabled?: boolean;
+  track?: Pick<MediaTrack, "source" | "id">;
+  children?: ReactNode;
+}) {
+  const { t } = useI18n();
+  const actions = [
+    { run: play, label: t("collection.play"), disabled: playDisabled },
+    { run: queue, label: t("collection.queue"), disabled: playDisabled },
+    { run: wave, label: t("collection.waveTrack"), disabled },
+    { run: like, label: t(liked ? "collection.unlike" : "collection.like"), disabled },
+    { run: dislike, label: t(disliked ? "player.undoDislike" : "player.dislikeTrack"), disabled },
+  ];
+  return <>
+    {actions.map(({ run, label, disabled: actionDisabled }) => run ? (
+      <button key={label} type="button" className="track-menu-item" onClick={run} disabled={actionDisabled}>{label}</button>
+    ) : null)}
+    {track ? <TrackShareItems track={track} disabled={disabled} /> : null}
+    {children}
+  </>;
+}
+
+function TrackShareItems({ track, disabled }: { track: Pick<MediaTrack, "source" | "id">; disabled: boolean }) {
+  const { t } = useI18n();
+  const { notify } = useHub();
+  const source = track.source ?? "yandex";
+  const copy = async () => {
+    try {
+      const url = source === "yandex" ? `https://music.yandex.ru/track/${encodeURIComponent(track.id)}`
+        : await hub.externalTrackLink({ id: track.id, source }, false);
+      await navigator.clipboard.writeText(url);
+      notify(t("collection.linkCopied"));
+    } catch (err) {
+      notify(errorMessage(err), undefined, "error");
+    }
+  };
+  const save = async () => {
+    try {
+      if (await hub.exportLocalTrack(track.id)) notify(t("collection.trackExported"));
+    } catch (err) {
+      notify(errorMessage(err), undefined, "error");
+    }
+  };
+  if (source === "local") return <button type="button" className="track-menu-item" disabled={disabled} onClick={() => void save()}>{t("collection.exportTrack")}</button>;
+  if (!["yandex", "hitmoz", "drivemusic"].includes(source)) return null;
+  return <button type="button" className="track-menu-item" disabled={disabled} onClick={() => void copy()}>{t("collection.copyLink")}</button>;
+}
+
+export function TrackDislike({ disliked = false, onClick }: { disliked?: boolean; onClick: () => void }) {
+  const { t } = useI18n();
+  const label = t(disliked ? "player.undoDislike" : "player.dislikeTrack");
+  return <button type="button" className={`track-like${disliked ? " active" : ""}`} onClick={onClick}
+    title={label} aria-label={label} aria-pressed={disliked}><Icon name={disliked ? "undo" : "dislike"} /></button>;
 }
 
 /**
@@ -82,20 +209,14 @@ export function TrackActions({
   liked = false,
   likeTitle,
   onLike,
+  onDislike,
+  disliked,
   likeDisabled = false,
   menuTitle,
   menu,
 }: TrackActionsProps) {
   const { t } = useI18n();
   const likeLabel = likeTitle ?? (liked ? t("collection.unlike") : t("collection.like"));
-
-  // A click on any button closes the menu, including menu items supplied by a
-  // caller that does not know about the details element.
-  const closeOnButton = (event: MouseEvent<HTMLDivElement>) => {
-    if ((event.target as HTMLElement).closest("button")) {
-      event.currentTarget.closest("details")?.removeAttribute("open");
-    }
-  };
 
   return (
     <div className="track-actions">
@@ -128,25 +249,15 @@ export function TrackActions({
         </button>
       ) : null}
 
-      {menu ? (
-        <details className="track-menu">
-          <summary
-            title={menuTitle ?? t("collection.actions")}
-            aria-label={menuTitle ?? t("collection.actions")}
-          >
-            ⋯
-          </summary>
-          <div className="track-menu-body" onClick={closeOnButton}>
-            {menu}
-          </div>
-        </details>
-      ) : null}
+      {onDislike ? <TrackDislike disliked={disliked} onClick={onDislike} /> : null}
+      {menu ? <TrackMenu label={menuTitle ?? t("collection.actions")}>{menu}</TrackMenu> : null}
     </div>
   );
 }
 
 export interface TrackRowProps {
   track: CollectionTrack;
+  allowAlternateAudio?: boolean;
   active?: boolean;
   busy?: boolean;
   index?: number;
@@ -155,7 +266,7 @@ export interface TrackRowProps {
   onPlay: (track: CollectionTrack) => void;
   onQueue: (track: CollectionTrack) => void;
   onLike: (track: CollectionTrack) => void;
-  /** Starts a wave from the track; offered for Yandex Music rows only. */
+  /** Starts a wave from a supported streaming catalogue. */
   onWave?: (track: CollectionTrack) => void;
   onDetails?: (track: CollectionTrack) => void;
   onAddToPlaylist?: (playlistId: string, track: CollectionTrack) => void;
@@ -177,6 +288,7 @@ export interface TrackRowProps {
  */
 export function TrackRow({
   track,
+  allowAlternateAudio = false,
   active = false,
   busy = false,
   index,
@@ -199,7 +311,7 @@ export function TrackRow({
 }: TrackRowProps) {
   const { t } = useI18n();
   const [newPlaylist, setNewPlaylist] = useState("");
-  const unavailable = !track.available;
+  const unavailable = !track.available && !(allowAlternateAudio && track.source !== "local");
   const subtitle = [track.artists.join(", "), track.album, track.version]
     .filter((value): value is string => Boolean(value))
     .join(" · ");
@@ -264,41 +376,9 @@ export function TrackRow({
         onLike={() => onLike(track)}
         likeDisabled={busy}
         menu={
-          <>
-            <button
-              type="button"
-              className="track-menu-item"
-              onClick={run(() => onPlay(track))}
-              disabled={busy || unavailable}
-            >
-              {t("collection.play")}
-            </button>
-            <button
-              type="button"
-              className="track-menu-item"
-              onClick={run(() => onQueue(track))}
-              disabled={busy || unavailable}
-            >
-              {t("collection.queue")}
-            </button>
-            {onWave && track.source === "yandex" ? (
-              <button
-                type="button"
-                className="track-menu-item"
-                onClick={run(() => onWave(track))}
-                disabled={busy}
-              >
-                {t("collection.waveTrack")}
-              </button>
-            ) : null}
-            <button
-              type="button"
-              className="track-menu-item"
-              onClick={run(() => onLike(track))}
-              disabled={busy}
-            >
-              {track.liked ? t("collection.unlike") : t("collection.like")}
-            </button>
+           <TrackMenuItems track={track} play={() => onPlay(track)} queue={() => onQueue(track)}
+            wave={onWave && canStartTrackWave(track) ? () => onWave(track) : undefined}
+            like={() => onLike(track)} liked={track.liked} disabled={busy} playDisabled={busy || unavailable}>
           {onDetails ? (
             <button
               type="button"
@@ -433,7 +513,7 @@ export function TrackRow({
             </button>
           ) : null}
           {extras}
-          </>
+          </TrackMenuItems>
         }
       />
     </div>

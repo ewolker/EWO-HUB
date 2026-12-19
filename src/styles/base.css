@@ -143,8 +143,8 @@ html[data-wallpaper="on"] body {
 }
 
 .page {
-  padding: 22px 26px 40px;
-  max-width: 1180px;
+  padding: 22px var(--page-gutter) 40px;
+  max-width: var(--page-limit);
   min-width: 0;
 }
 
@@ -156,6 +156,81 @@ html[data-wallpaper="on"] body {
   margin-bottom: 18px;
   padding-bottom: 12px;
   border-bottom: 1px solid var(--border);
+}
+
+.page:has(> .music-header) {
+  max-width: none;
+}
+
+.page:has(> .music-header) > :not(.music-header) {
+  max-inline-size: calc(var(--page-limit) - 2 * var(--page-gutter));
+}
+
+.page > .music-header {
+  /* Span the scrollport, keeping both controls aligned with the cards. */
+  margin-inline: calc(-1 * var(--page-gutter));
+  padding-inline-start: var(--page-gutter);
+  padding-inline-end: calc(var(--page-gutter) + max(0px, 100% + 2 * var(--page-gutter) - var(--page-limit)));
+  position: sticky;
+  top: 0;
+  z-index: var(--music-header-layer);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--layout-gap);
+  padding-block: var(--layout-gap);
+  margin-bottom: var(--layout-gap);
+  --header-tint: color-mix(in srgb, var(--bg-root) 65%, transparent);
+  background-color: var(--header-tint);
+  backdrop-filter: blur(var(--layout-gap));
+  border-bottom: var(--divider-height) solid var(--border);
+}
+
+/* Leave the wallpaper clear until content starts sliding under the header. */
+@supports (animation-timeline: scroll()) {
+  .page > .music-header {
+    background-color: transparent;
+    backdrop-filter: none;
+    animation: music-header-surface auto linear both;
+    animation-timeline: scroll(nearest block);
+    animation-range: 0px calc(2 * var(--layout-gap));
+  }
+
+  @keyframes music-header-surface {
+    to {
+      background-color: var(--header-tint);
+      backdrop-filter: blur(var(--layout-gap));
+    }
+  }
+
+}
+.music-header .btn[aria-pressed] {
+  margin-inline-start: auto;
+}
+
+.page .ui-track-sub, .page .track-sub, .dock-track .dock-track-sub {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.artist-list:popover-open {
+  display: grid;
+  inset: auto auto calc(var(--statusbar-h) + var(--player-cover-size) + 4 * var(--layout-gap)) var(--layout-gap);
+  margin: 0;
+  max-width: 90vw;
+  max-height: 60vh;
+  overflow: auto;
+  background: var(--bg-root);
+  border: var(--divider-height) solid var(--border);
+  border-radius: var(--radius);
+  gap: var(--layout-gap);
+  padding: var(--layout-gap);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .page-title {

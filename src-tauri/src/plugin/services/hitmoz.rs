@@ -9,6 +9,7 @@
 //! the shell never uploads anything and never writes to the catalogue.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,7 +27,8 @@ use super::source::HITMOZ_SOURCE;
 use super::stream_cache::PreparedStream;
 
 /// The catalogue site.
-const SITE: &str = "https://hitmos.fm";
+const SITE: &str = "https://rus.hitmos.fm";
+const BACKUP_SITE: &str = "https://hitmos.fm";
 /// A request must not hang the interface.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Search results are reused for a short time.
@@ -141,11 +143,11 @@ impl AudioInfo {
         match duration_ms {
             Some(ms) if ms > 0 => {
                 if let Some(bitrate) = self.bitrate {
-                    let implied = total * 8 / bitrate;
-                    let floor = (ms * MIN_DURATION_RATIO / 100) as u64;
+                    let implied = total.saturating_mul(8) / bitrate;
+                    let floor = (ms.saturating_mul(MIN_DURATION_RATIO) / 100) as u64;
                     return implied >= floor;
                 }
-                total >= (ms * MIN_BYTES_PER_MS) as u64
+                total >= ms.saturating_mul(MIN_BYTES_PER_MS) as u64
             }
             _ => total >= MIN_UNKNOWN_BYTES,
         }
@@ -262,8 +264,9 @@ impl HitMozService {
         let url = search_url(query)?;
         let html = self.get(&url)?;
         let mut tracks = rank(parse_search(&html), query, mode);
-        tracks.truncate(limit);
+        tracks.truncate(MAX_RESULTS);
         self.remember(key, tracks.clone());
+        tracks.truncate(limit);
         Ok(tracks)
     }
 
@@ -333,20 +336,36 @@ impl HitMozService {
     /// next play of the same track does not touch the site.
     fn resolve_link(&self, track_id: &str, force: bool) -> Result<String, ServiceError> {
         let id = valid_track_id(track_id)?;
-        if !force {
-            if let Some(url) = self.cached_link(&id) {
-                return Ok(url);
+        let previous = self.cached_link(&id);
+        if force {
+            let removed = self.links().links.remove(&id).is_some();
+            if removed {
+                let _ = self.save_links();
+            }
+        } else {
+            if let Some(url) = previous.as_ref() {
+                return Ok(url.clone());
             }
         }
         let html = self.get(&format!("{SITE}/song/{id}"))?;
         let track = parse_track_page(&html, &id).ok_or_else(|| {
             ServiceError::new("not_found", "HitMoz has no track with this identifier")
         })?;
-        for link in parse_audio_links(&html) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut links = parse_audio_links(&html);
+        links.sort_by_key(|link| previous.as_ref() == Some(link));
+        for link in links {
             if link.contains("/cuts/") {
                 continue;
             }
-            match self.probe(&link) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ServiceError::new(
+                    "timeout",
+                    "HitMoz audio checks timed out",
+                ));
+            }
+            match self.probe(&link, remaining.min(Duration::from_secs(2))) {
                 Ok(info) if info.is_whole_recording(track.duration_ms) => {
                     self.remember_link(&id, &link);
                     return Ok(link);
@@ -371,6 +390,7 @@ impl HitMozService {
         self.links()
             .links
             .get(track_id)
+            .filter(|entry| now_ms().saturating_sub(entry.saved_at) < 24 * 60 * 60 * 1000)
             .map(|entry| entry.url.clone())
     }
 
@@ -413,9 +433,20 @@ impl HitMozService {
 
     /// Reads a page of the site.
     fn get(&self, url: &str) -> Result<String, ServiceError> {
+        let path = url
+            .strip_prefix(SITE)
+            .filter(|path| path.starts_with('/'))
+            .ok_or_else(|| ServiceError::new("input", "invalid HitMoz URL"))?;
+        self.page(SITE, path)
+            .or_else(|_| self.page(BACKUP_SITE, path))
+    }
+
+    fn page(&self, site: &str, path: &str) -> Result<String, ServiceError> {
         let response = self
             .client
-            .get(url)
+            .get(format!("{site}{path}"))
+            .header(reqwest::header::REFERER, site)
+            .timeout(Duration::from_secs(3))
             .send()
             .map_err(|err| ServiceError::network(format!("cannot reach HitMoz: {err}")))?;
         let status = response.status();
@@ -435,15 +466,16 @@ impl HitMozService {
     }
 
     /// Asks the delivery network about a file without downloading it.
-    fn probe(&self, url: &str) -> Result<AudioInfo, ServiceError> {
+    fn probe(&self, url: &str, timeout: Duration) -> Result<AudioInfo, ServiceError> {
         let response = self
             .client
             .get(url)
+            .timeout(timeout)
             .header(RANGE, PROBE_RANGE)
             .send()
             .map_err(|err| ServiceError::network(format!("cannot reach the HitMoz file: {err}")))?;
         let status = response.status();
-        if status != StatusCode::PARTIAL_CONTENT && !status.is_success() {
+        if status != StatusCode::PARTIAL_CONTENT {
             return Err(ServiceError::api(format!(
                 "the HitMoz file returned HTTP {}",
                 status.as_u16()
@@ -462,8 +494,10 @@ impl HitMozService {
             .and_then(parse_content_range_total);
         // The head of the file names the bitrate, so the length of the
         // recording can be calculated instead of guessed.
-        let head = response
-            .bytes()
+        let mut head = Vec::new();
+        response
+            .take(65_536)
+            .read_to_end(&mut head)
             .map_err(|err| ServiceError::network(format!("cannot read the HitMoz file: {err}")))?;
         Ok(AudioInfo {
             content_type,
@@ -647,7 +681,7 @@ pub fn file_duration_ms(head: &[u8], total: u64) -> Option<i64> {
 ///
 /// A file of the catalogue can start with an ID3 tag that holds the picture
 /// of the record. The size of the tag is written in its header.
-fn audio_start(head: &[u8]) -> usize {
+pub(super) fn audio_start(head: &[u8]) -> usize {
     if head.len() < 10 || &head[..3] != b"ID3" {
         return 0;
     }
@@ -695,9 +729,11 @@ fn parse_result(chunk: &str) -> Option<HitMozTrack> {
     if title.is_empty() {
         return None;
     }
-    let artist = element_text(chunk, "track-item__artist\">").unwrap_or_default();
+    let artist = aria_artist_credit(chunk, &title)
+        .or_else(|| class_text(chunk, "track-item__artist"))
+        .unwrap_or_default();
     let duration_ms =
-        element_text(chunk, "track-item__duration\">").and_then(|value| parse_duration(&value));
+        class_text(chunk, "track-item__duration").and_then(|value| parse_duration(&value));
     Some(HitMozTrack {
         source: HITMOZ_SOURCE.to_string(),
         id: id.clone(),
@@ -707,6 +743,16 @@ fn parse_result(chunk: &str) -> Option<HitMozTrack> {
         cover_url: cover_url(chunk),
         page_url: format!("{SITE}/song/{id}"),
     })
+}
+
+fn aria_artist_credit(chunk: &str, title: &str) -> Option<String> {
+    let label = unescape(chunk.split_once("aria-label=\"")?.1.split_once('"')?.0);
+    let (_, credit_and_title) = label.split_once(": ")?;
+    let credit = credit_and_title
+        .strip_suffix(title)?
+        .strip_suffix(" — ")?
+        .trim();
+    (!credit.is_empty()).then(|| credit.to_owned())
 }
 
 /// The cover of the row.
@@ -727,9 +773,24 @@ fn cover_url(chunk: &str) -> Option<String> {
 /// Reads the text of one element: the part between the marker and the end of
 /// the tag.
 fn element_text(html: &str, marker: &str) -> Option<String> {
-    let start = html.find(marker)? + marker.len();
-    let end = html[start..].find("</")? + start;
-    let text = html[start..end].trim();
+    text_before_close(html.split_once(marker)?.1)
+}
+
+fn class_text(html: &str, class: &str) -> Option<String> {
+    for (start, attribute) in html.match_indices(" class=\"") {
+        let after_class = &html[start + attribute.len()..];
+        let Some((classes, rest)) = after_class.split_once('"') else {
+            continue;
+        };
+        if classes.split_ascii_whitespace().any(|name| name == class) {
+            return text_before_close(rest.split_once('>')?.1);
+        }
+    }
+    None
+}
+
+fn text_before_close(html: &str) -> Option<String> {
+    let text = html.split_once("</")?.0.trim();
     if text.is_empty() {
         None
     } else {
@@ -844,6 +905,26 @@ mod tests {
     const ROW: &str = r#"<div class="track-item"><img class="track-item__cover" src="https://static.hitmos.fm/collection/000/151/150/404797_large.jpg?w=98"/><span class="track-item__text"><a class="track-item__truncate track-item__title track-item__link track-item__link--above-play" href="/song/16854308">ало я в мясо</a> <span class="track-item__truncate track-item__artist">полья, собакой сдохъ</span></span> <div class="track-item__meta"><span class="track-item__duration">02:10</span></div></div>"#;
 
     #[test]
+    fn artist_search_keeps_tracks_with_a_linked_artist_credit() {
+        let html = r#"<div class="track-item">
+            <a href="/song/42">Таблетки</a>
+            <a class="track-item__truncate track-item__artist track-item__link track-item__link--above-play" href="/artist/7269589">Автостопом по фазе сна</a>
+            <span class="track-item__duration track-item__meta-value">03:01</span>
+        </div><div class="track-item">
+            <a href="/song/43">Другой трек</a><span class="track-item__artist">Другой исполнитель</span>
+        </div>"#;
+        let tracks = rank(
+            parse_search(html),
+            "Автостопом по фазе сна",
+            SearchMode::Artist,
+        );
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].title, "Таблетки");
+        assert_eq!(tracks[0].artist, "Автостопом по фазе сна");
+        assert_eq!(tracks[0].duration_ms, Some(181_000));
+    }
+
+    #[test]
     fn a_search_row_is_read_with_its_identifier_and_metadata() {
         let track = parse_result(ROW).expect("a track");
         assert_eq!(track.id, "16854308");
@@ -855,6 +936,13 @@ mod tests {
             track.cover_url.as_deref(),
             Some("https://static.hitmos.fm/collection/000/151/150/404797_large.jpg?w=98")
         );
+    }
+
+    #[test]
+    fn search_keeps_the_complete_credit_when_the_artist_links_are_nested() {
+        let row = r#"<button aria-label="Слушать: Первый, Второй — Запись"></button>
+            <a href="/song/42">Запись</a><span class="track-item__artist"><a>Первый</a>, <a>Второй</a></span>"#;
+        assert_eq!(parse_result(row).expect("track").artist, "Первый, Второй");
     }
 
     #[test]

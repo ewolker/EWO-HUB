@@ -1,15 +1,20 @@
-import { useEffect, useRef, useState, type ReactElement } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactElement } from "react";
 
 import { Icon } from "../components/Icon";
+import { MusicCover } from "../components/MusicCover";
 import { CatalogSearch } from "../components/CatalogSearch";
 import { MusicCollection } from "../components/MusicCollection";
-import { TrackActions } from "../components/TrackRow";
+import { SourceMark, TrackActions, TrackMenu, TrackMenuItems } from "../components/TrackRow";
+import { useTrackWave } from "../lib/use-track-wave";
 import { useI18n } from "../i18n";
 import type { StringKey } from "../i18n/strings";
-import type { Tone, UiNode, UiTimedLyrics } from "../lib/types";
+import type { CollectionTrack, Tone, TrackSearchEdition, UiNode, UiTimedLyrics } from "../lib/types";
+import { hub } from "../lib/ipc";
+import { errorMessage, useHub } from "../state/app-state";
 
 interface Props {
   node: UiNode | null;
+  edition?: TrackSearchEdition;
   onAction: (action: string, nodeId?: string) => void;
   onInput: (nodeId: string, value: string) => void;
   onGrant: (permission: string) => void;
@@ -42,27 +47,63 @@ function formatPlayedAt(ms?: number): string {
  * language of every module identical and keeps third party code away from
  * the application window.
  */
-export default function ModuleView({ node, onAction, onInput, onGrant, onOpenUrl, onTimedLyrics }: Props) {
+export default function ModuleView({ node, edition, onAction, onInput, onGrant, onOpenUrl, onTimedLyrics, allowTrackWave }: Props & { allowTrackWave?: boolean }) {
   const { t } = useI18n();
+  const wave = useTrackWave(onAction);
+  const [draft, setDraft] = useState<string>();
+  const { notify } = useHub();
+  const queue = allowTrackWave ? (track: CollectionTrack) => {
+    void hub.enqueueCollectionTracks([track]).then((state) => {
+      if (state.error) throw new Error(state.error);
+    }).catch((err) => notify(errorMessage(err), undefined, "error"));
+  } : undefined;
   if (!node) {
     return <div className="ui-empty">{t("module.noView")}</div>;
   }
-  return <>{renderNode(node, { onAction, onInput, onGrant, onOpenUrl, onTimedLyrics, t })}</>;
+  return <>
+    {wave.building ? <p role="status" className="mono-sm faint">{t("player.trackWaveBuilding")}</p> : null}
+    {renderNode(node, { edition, onAction, onInput, onGrant, onOpenUrl, onTimedLyrics, t, wave: allowTrackWave ? wave : undefined, queue,
+      draft, setDraft: allowTrackWave ? setDraft : undefined })}
+  </>;
 }
 
 type Translate = (key: StringKey, params?: Record<string, string | number>) => string;
 
 interface Handlers {
+  draft?: string;
+  setDraft?: (value?: string) => void;
+  edition?: TrackSearchEdition;
   onAction: (action: string, nodeId?: string) => void;
   onInput: (nodeId: string, value: string) => void;
   onGrant: (permission: string) => void;
   onOpenUrl: (url: string) => void;
   onTimedLyrics: (view: UiTimedLyrics) => void;
   t: Translate;
+  wave?: ReturnType<typeof useTrackWave>;
+  queue?: (track: CollectionTrack) => void;
 }
 
 function ShelfTrack({ children }: { children: ReactElement[] }) {
   const ref = useRef<HTMLDivElement | null>(null);
+  const [edges, setEdges] = useState({ overflow: false, start: true, end: true });
+  useLayoutEffect(() => {
+    const box = ref.current;
+    if (!box) return;
+    const update = () =>
+      setEdges({
+        overflow: box.scrollWidth > box.clientWidth + 1,
+        start: box.scrollLeft <= 1,
+        end: box.scrollLeft + box.clientWidth >= box.scrollWidth - 1,
+      });
+    update();
+    box.addEventListener("scroll", update, { passive: true });
+    const observer = new ResizeObserver(update);
+    observer.observe(box);
+    return () => {
+      box.removeEventListener("scroll", update);
+      observer.disconnect();
+    };
+  }, [children.length]);
   const scroll = (direction: number) => {
     const box = ref.current;
     if (!box) return;
@@ -73,16 +114,32 @@ function ShelfTrack({ children }: { children: ReactElement[] }) {
     });
   };
   return (
-    <div className="ui-shelf-wrap">
-      <button type="button" className="ui-shelf-arrow" onClick={() => scroll(-1)} aria-label="‹">
-        ‹
-      </button>
+    <div className={`ui-shelf-wrap${edges.overflow ? "" : " ui-shelf-static"}`}>
+      {edges.overflow ? (
+        <button
+          type="button"
+          className="ui-shelf-arrow"
+          disabled={edges.start}
+          onClick={() => scroll(-1)}
+          aria-label="‹"
+        >
+          ‹
+        </button>
+      ) : null}
       <div className="ui-shelf-track" ref={ref}>
         {children}
       </div>
-      <button type="button" className="ui-shelf-arrow" onClick={() => scroll(1)} aria-label="›">
-        ›
-      </button>
+      {edges.overflow ? (
+        <button
+          type="button"
+          className="ui-shelf-arrow"
+          disabled={edges.end}
+          onClick={() => scroll(1)}
+          aria-label="›"
+        >
+          ›
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -102,13 +159,21 @@ function TimedLyricsView({
 
 function renderNode(node: UiNode, handlers: Handlers): ReactElement {
   switch (node.type) {
-    case "stack":
+    case "stack": {
+      const children = node.children ?? [];
+      const field = handlers.draft !== undefined ? children.findIndex(child =>
+        child.type === "panel" && child.children?.some(item => item.type === "input" && item.enterAction === "search")) : -1;
+      const panel = children[field];
+      const tabs = panel?.type === "panel" ? panel.children?.find(child => child.type === "tabs") : undefined;
+      const filter = tabs?.type === "tabs" ? tabs.items?.find(item => item.active)?.action : undefined;
+      const suggest = field >= 0 && filter !== "type:album" && filter !== "type:playlist" &&
+        !children.some(child => child.type === "catalogSearch");
       return (
         <div
           className={`ui-stack ${node.dir === "horizontal" ? "horizontal" : "vertical"}`}
           style={node.gap ? { gap: `${node.gap}px` } : undefined}
         >
-          {(node.children ?? []).map((child, index) => (
+          {(suggest ? children.slice(0, field + 1) : children).map((child, index) => (
             <div
               key={child.id ?? index}
               style={{
@@ -119,8 +184,11 @@ function renderNode(node: UiNode, handlers: Handlers): ReactElement {
               {renderNode(child, handlers)}
             </div>
           ))}
+          {suggest && handlers.draft && <CatalogSearch query={handlers.draft} edition={handlers.edition}
+            filter={filter === "type:artist" ? "artist" : filter === "type:track" ? "track" : "all"} />}
         </div>
       );
+    }
 
     case "panel":
       return (
@@ -245,6 +313,7 @@ function renderNode(node: UiNode, handlers: Handlers): ReactElement {
             className={`btn btn-icon${variant}`}
             title={node.label}
             aria-label={node.label}
+            aria-pressed={node.pressed}
             onClick={() => handlers.onAction(node.action ?? node.id ?? "", node.id)}
           >
             <Icon name={node.icon} />
@@ -255,6 +324,7 @@ function renderNode(node: UiNode, handlers: Handlers): ReactElement {
         <button
           type="button"
           className={`btn${variant}`}
+          aria-pressed={node.pressed}
           onClick={() => handlers.onAction(node.action ?? node.id ?? "", node.id)}
         >
           {node.label}
@@ -266,6 +336,7 @@ function renderNode(node: UiNode, handlers: Handlers): ReactElement {
       return (
         <InputField
           node={node}
+          onDraft={node.enterAction === "search" ? handlers.setDraft : undefined}
           onInput={handlers.onInput}
           onAction={handlers.onAction}
         />
@@ -360,30 +431,33 @@ function renderNode(node: UiNode, handlers: Handlers): ReactElement {
 
     case "tabs":
       return (
-        <nav className="ui-tabs" aria-label="module sections">
+        <div className={`ui-tabs${node.chips ? " ui-tabs-chips" : ""}`} role="group" aria-label={handlers.t(node.chips ? "module.filters" : "module.sections")}>
           {(node.items ?? []).map((item) => (
             <button
               key={item.action}
               type="button"
               className={`ui-tab ${item.active ? "active" : ""}`}
-              onClick={() => handlers.onAction(item.action)}
+              aria-pressed={Boolean(item.active)}
+              onClick={() => {
+                if (item.action.startsWith("type:")) handlers.setDraft?.(undefined);
+                handlers.onAction(item.action);
+              }}
             >
               {item.label}
             </button>
           ))}
-        </nav>
+        </div>
       );
+
+    case "actions":
+      return <TrackMenu label={node.label}>
+        {node.items?.map((item) => <button key={item.action} type="button" className="track-menu-item" onClick={() => handlers.onAction(item.action)}>{item.label}</button>)}
+      </TrackMenu>;
 
     case "hero":
       return (
         <section className="ui-hero">
-          {node.cover ? (
-            <img className="ui-hero-cover" src={node.cover} alt="" loading="lazy" draggable={false} />
-          ) : (
-            <div className="ui-hero-cover ui-hero-cover-empty" aria-hidden="true">
-              {"//"}
-            </div>
-          )}
+          <MusicCover kind="ui-hero" url={node.cover} title={node.title} />
           <div className="ui-hero-body">
             {node.kicker ? <div className="ui-hero-kicker">{node.kicker}</div> : null}
             <h2 className="ui-hero-title">{node.title}</h2>
@@ -435,13 +509,7 @@ function renderNode(node: UiNode, handlers: Handlers): ReactElement {
           onClick={() => handlers.onAction(node.action ?? "")}
         >
           <span className="ui-card-cover">
-            {node.cover ? (
-              <img src={node.cover} alt="" loading="lazy" draggable={false} />
-            ) : (
-              <span className="ui-card-cover-empty" aria-hidden="true">
-                [~]
-              </span>
-            )}
+            <MusicCover kind="ui-card" url={node.cover} title={node.title} />
             {node.badge ? <span className="ui-card-badge">{node.badge}</span> : null}
           </span>
           <span className="ui-card-title">{node.title}</span>
@@ -452,42 +520,47 @@ function renderNode(node: UiNode, handlers: Handlers): ReactElement {
     case "collection":
       return (
         <MusicCollection
+          edition={handlers.edition}
           initialSection={node.section}
           onModuleAction={(action) => handlers.onAction(action)}
         />
       );
 
-    case "catalogSearch":
-      return <CatalogSearch query={node.query} />;
+    case "catalogSearch": {
+      const edition = handlers.edition ?? (node.uncensored ? "uncensored" : "standard");
+      return <CatalogSearch key={edition} query={handlers.draft ?? node.query} edition={edition} allowAudio={node.allowAudio} />;
+    }
 
-    case "track":
+    case "track": {
+      const unavailable = node.unavailable && !(handlers.edition === "uncensored" && node.track?.source === "yandex");
+      const action = (value?: string) => value ? () => handlers.onAction(value) : undefined;
+      const play = action(node.playAction);
+      const like = action(node.likeAction);
+      const dislike = action(node.dislikeAction);
+      const queue = node.track && handlers.queue ? () => { if (node.track) handlers.queue?.(node.track); } : undefined;
+      const waveTrack = node.waveTrack ?? (node.waveAction?.startsWith("wave:track:") ? node.track : undefined);
+      const wave = waveTrack && handlers.wave ? () => void handlers.wave?.start(waveTrack) : action(node.waveAction);
       return (
         <div className={`ui-track ${node.active ? "active" : ""}`}>
           <button
             type="button"
             className="ui-track-main"
-            disabled={node.unavailable}
-            onClick={() => handlers.onAction(node.playAction ?? "")}
-            title={node.unavailable ? handlers.t("module.unknown") : handlers.t("player.play")}
+            disabled={!play || unavailable || node.disliked}
+            onClick={play}
+            title={unavailable ? handlers.t("module.unknown") : handlers.t("player.play")}
           >
             <span className="ui-track-index" aria-hidden="true">
               {node.active ? ">" : (node.index ?? 0)}
             </span>
-            {node.cover ? (
-              <img className="ui-track-cover" src={node.cover} alt="" loading="lazy" draggable={false} />
-            ) : (
-              <span className="ui-track-cover ui-track-cover-empty" aria-hidden="true">
-                [~]
-              </span>
-            )}
+            <MusicCover kind="ui-track" url={node.cover} title={node.title} />
             <span className="ui-track-text">
               <span className="ui-track-title">{node.title}</span>
-              <span className="ui-track-sub">{node.subtitle}</span>
+              <span className="ui-track-sub" title={node.subtitle}>{node.subtitle}</span>
             </span>
             {node.preview ? (
               <span className="ui-track-badge">{handlers.t("module.previewShort")}</span>
             ) : null}
-            {node.unavailable ? (
+            {unavailable ? (
               <span className="ui-track-badge">{handlers.t("module.unavailableShort")}</span>
             ) : null}
             {node.playedAt ? (
@@ -496,45 +569,27 @@ function renderNode(node: UiNode, handlers: Handlers): ReactElement {
               </span>
             ) : null}
           </button>
+          {node.source && node.source !== "yandex" ? <SourceMark source={node.source} /> : null}
           <TrackActions
             duration={node.duration ?? "--:--"}
-            onPlay={() => handlers.onAction(node.playAction ?? "")}
-            playDisabled={node.unavailable}
+            onPlay={play}
+            playDisabled={unavailable || node.disliked}
             liked={node.liked}
-            onLike={
-              (node.likeAction ?? "") === ""
-                ? undefined
-                : () => handlers.onAction(node.likeAction ?? "")
-            }
+            disliked={node.disliked}
+            onDislike={dislike}
+            onLike={like}
             menuTitle={handlers.t("collection.actions")}
             menu={
-              (node.playAction ?? "") !== "" || (node.waveAction ?? "") !== "" ? (
-                <>
-                  {(node.playAction ?? "") !== "" ? (
-                    <button
-                      type="button"
-                      className="track-menu-item"
-                      onClick={() => handlers.onAction(node.playAction ?? "")}
-                      disabled={node.unavailable}
-                    >
-                      {handlers.t("collection.play")}
-                    </button>
-                  ) : null}
-                  {(node.waveAction ?? "") !== "" ? (
-                    <button
-                      type="button"
-                      className="track-menu-item"
-                      onClick={() => handlers.onAction(node.waveAction ?? "")}
-                    >
-                      {handlers.t("collection.waveTrack")}
-                    </button>
-                  ) : null}
-                </>
+               play || queue || wave || like || dislike || (handlers.wave && node.track) ? (
+                 <TrackMenuItems track={handlers.wave ? node.track : undefined} play={play} queue={queue} wave={wave} like={like} dislike={dislike}
+                   liked={node.liked} disliked={node.disliked} playDisabled={unavailable || node.disliked}
+                  disabled={handlers.wave?.building} />
               ) : undefined
             }
           />
         </div>
       );
+    }
 
     case "timedLyrics":
       return <TimedLyricsView node={node} onTimedLyrics={handlers.onTimedLyrics} />;
@@ -545,16 +600,19 @@ function renderNode(node: UiNode, handlers: Handlers): ReactElement {
 }
 
 function InputField({
+  onDraft,
   node,
   onInput,
   onAction,
 }: {
   node: Extract<UiNode, { type: "input" }>;
+  onDraft?: (value?: string) => void;
   onInput: (nodeId: string, value: string) => void;
   onAction: (action: string, nodeId?: string) => void;
 }) {
   const [value, setValue] = useState(node.value ?? "");
   const latest = useRef(value);
+  useEffect(() => () => onDraft?.(undefined), [onDraft]);
   const timer = useRef<number | null>(null);
 
   useEffect(
@@ -572,17 +630,24 @@ function InputField({
     timer.current = null;
     onInput(node.id ?? "", latest.current);
   };
+  const submit = () => {
+    flush();
+    onDraft?.(undefined);
+    if (node.enterAction) onAction(node.enterAction, node.id);
+  };
 
   return (
-    <label className="row" style={{ gap: 8 }}>
+    <form className="ui-input-form" role={node.submitLabel ? "search" : undefined} onSubmit={(event) => { event.preventDefault(); submit(); }}>
       {node.label ? <span className="faint mono-sm">{node.label}</span> : null}
       <input
         className="input grow"
         value={value}
         placeholder={node.placeholder}
+        aria-label={node.label ?? node.placeholder}
         onChange={(event) => {
           const next = event.target.value;
           latest.current = next;
+          onDraft?.(next);
           setValue(next);
           if (timer.current !== null) window.clearTimeout(timer.current);
           timer.current = window.setTimeout(() => {
@@ -591,13 +656,8 @@ function InputField({
           }, 220);
         }}
         onBlur={flush}
-        onKeyDown={(event) => {
-          if (event.key !== "Enter" || !node.enterAction) return;
-          event.preventDefault();
-          flush();
-          onAction(node.enterAction, node.id);
-        }}
       />
-    </label>
+      {node.submitLabel ? <button type="submit" className="btn btn-accent" disabled={!value.trim()}>{node.submitLabel}</button> : null}
+    </form>
   );
 }

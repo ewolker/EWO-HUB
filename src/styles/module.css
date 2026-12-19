@@ -21,6 +21,17 @@
   align-items: center;
 }
 
+.ui-input-form {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--layout-gap);
+}
+
+.ui-input-form > input {
+  min-inline-size: 0;
+}
+
 .ui-grid {
   display: grid;
   gap: 12px;
@@ -374,6 +385,27 @@
 .ui-tab.active {
   color: var(--accent);
   border-bottom-color: var(--accent);
+}
+
+/* Result filters are a secondary control: round chips without the baseline of
+   the section tabs, so two rows of tabs never compete on one screen. */
+.ui-tabs-chips {
+  gap: 6px;
+  padding-block: 2px;
+  border-bottom: none;
+}
+
+.ui-tabs-chips > .ui-tab {
+  padding: 4px 11px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 10px;
+  letter-spacing: 0.1em;
+}
+
+.ui-tabs-chips > .ui-tab.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .ui-hero {
@@ -751,6 +783,23 @@
   background: linear-gradient(270deg, var(--bg-panel), transparent);
 }
 
+/* No scrolling means no arrows and no faded edges: one card should not look
+   like a carousel that has somewhere to go. */
+.ui-shelf-static::before,
+.ui-shelf-static::after {
+  display: none;
+}
+
+.ui-shelf-arrow:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.ui-shelf-arrow:disabled:hover {
+  border-color: var(--border);
+  color: var(--text-dim);
+}
+
 .ui-shelf-arrow {
   flex: none;
   width: 22px;
@@ -769,9 +818,15 @@
   color: var(--accent);
 }
 
+/* The arrows are the visible way to scroll a shelf; a scrollbar under the
+   covers only adds a stray line to the panel. */
 .ui-shelf-wrap .ui-shelf-track {
   overflow-x: auto;
-  scrollbar-width: thin;
+  scrollbar-width: none;
+}
+
+.ui-shelf-wrap .ui-shelf-track::-webkit-scrollbar {
+  display: none;
 }
 
 .ui-card-title,

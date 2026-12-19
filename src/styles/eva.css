@@ -413,11 +413,6 @@ html[data-theme="eva"] .theme-card-badge {
   box-shadow: var(--glow);
 }
 
-html[data-theme="eva"] .playerbar {
-  border-top: 2px solid var(--border);
-  background: var(--bg-shell);
-}
-
 html[data-theme="eva"] .kanji {
   color: var(--accent);
   text-shadow: 0 0 10px rgba(240, 135, 36, 0.35);
@@ -845,11 +840,6 @@ html[data-theme="eva-modern"] .theme-card-badge {
   border-radius: 0;
   background: var(--accent);
   box-shadow: none;
-}
-
-html[data-theme="eva-modern"] .playerbar {
-  border-top: 1px solid var(--border);
-  background: var(--bg-shell);
 }
 
 html[data-theme="eva-modern"] .kanji {
@@ -1736,7 +1726,6 @@ html[data-theme="eva-modern"] .section-title::after {
 
 html[data-theme="eva"] .ui-tabs {
   gap: 0;
-  flex-wrap: nowrap;
   padding: 0 4px;
   border: 1px solid var(--border);
   border-bottom: 2px solid var(--border-strong);
@@ -1778,7 +1767,6 @@ html[data-theme="eva"] .ui-tab.active::before {
 
 html[data-theme="eva-modern"] .ui-tabs {
   gap: 0;
-  flex-wrap: nowrap;
   padding: 0;
   border-bottom: 1px solid var(--border-strong);
   overflow-x: auto;
@@ -1818,6 +1806,23 @@ html[data-theme="eva-modern"] .ui-tab.active::before {
   font-size: 7px;
   vertical-align: 1px;
   text-shadow: var(--eva-bloom-hot);
+}
+
+html:is([data-theme="eva"], [data-theme="eva-modern"]) .ui-tabs-chips {
+  gap: var(--layout-gap);
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+html:is([data-theme="eva"], [data-theme="eva-modern"]) .ui-tabs-chips > .ui-tab {
+  margin-bottom: 0;
+  padding: 4px 11px;
+  border: 1px solid var(--border);
+}
+
+html:is([data-theme="eva"], [data-theme="eva-modern"]) .ui-tabs-chips > .ui-tab.active {
+  border-color: var(--accent);
 }
 
 html[data-theme="eva"] .ui-hero {
@@ -2368,19 +2373,6 @@ html[data-theme="eva"] .collection-tabs {
 
 html[data-theme="eva-modern"] .collection-tabs {
   margin: 0 0 14px;
-}
-
-html[data-theme="eva"] .collection-tabs,
-html[data-theme="eva-modern"] .collection-tabs {
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-}
-
-html[data-theme="eva"] .collection-tabs::-webkit-scrollbar,
-html[data-theme="eva-modern"] .collection-tabs::-webkit-scrollbar {
-  display: none;
 }
 
 html[data-theme="eva"] .collection-tools .input,

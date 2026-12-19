@@ -3,6 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import { Icon } from "./Icon";
 import { useI18n } from "../i18n";
 import { hub } from "../lib/ipc";
+import { activeWordRange } from "../lib/karaoke";
+import { rememberLyrics } from "../lib/catalog-index";
 import { normalizeTrackSource, trackKeyOf } from "../lib/track-key";
 import type { StringKey } from "../i18n/strings";
 import type { TimedLine, TrackLyrics, TrackTimedLyrics } from "../lib/types";
@@ -36,7 +38,6 @@ export function LyricsPanel() {
     seek,
     ui,
     moduleLyrics,
-    notify,
     navigate,
     setLyricLine,
   } = useHub();
@@ -77,15 +78,17 @@ export function LyricsPanel() {
       current.durationMs ?? null,
       normalizeTrackSource(current.source),
     ] as const;
-    void Promise.all([hub.trackLyrics(...args), hub.trackTimedLyrics(...args)])
+    void Promise.allSettled([hub.trackLyrics(...args), hub.trackTimedLyrics(...args)])
       .then(([plainResult, timedResult]) => {
         if (cancelled) return;
-        setPlain(plainResult);
-        setTimed(timedResult);
-        setMode(timedResult.lines.length > 0 ? "karaoke" : "text");
-      })
-      .catch((err) => {
-        if (!cancelled) notify(String(err));
+        const searchable = (plainResult.status === "fulfilled" && plainResult.value.text) ||
+          (timedResult.status === "fulfilled" && timedResult.value.lines.map(line => line.text).join(" "));
+        if (searchable) rememberLyrics(current, searchable);
+        if (plainResult.status === "fulfilled") setPlain(plainResult.value);
+        if (timedResult.status === "fulfilled") {
+          setTimed(timedResult.value);
+          setMode(timedResult.value.lines.length > 0 ? "karaoke" : "text");
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -99,7 +102,6 @@ export function LyricsPanel() {
     track?.title,
     track?.album,
     track?.durationMs,
-    notify,
     setLyricLine,
   ]);
 
@@ -126,6 +128,7 @@ export function LyricsPanel() {
   const positionMs = playbackPosition * 1000;
   const activeIndex = inKaraoke ? activeIndexFor(lines, positionMs) : -1;
   const activeLine = activeIndex >= 0 ? lines[activeIndex] : null;
+  const highlight = activeLine ? activeWordRange(activeLine, positionMs) : null;
 
   useEffect(() => {
     setLyricLine(inKaraoke && activeLine ? activeLine.text : null);
@@ -279,20 +282,13 @@ export function LyricsPanel() {
             >
               <span className="dock-lyric-marker" />
               <span>
-                {line.words.length > 0
-                  ? line.words.map((word, wordIndex) => (
-                      <span
-                        key={`${word.startMs}-${wordIndex}`}
-                        className={`dock-word${
-                          index === activeIndex && positionMs >= word.startMs && positionMs < word.endMs
-                            ? " active"
-                            : ""
-                        }`}
-                      >
-                        {word.text}
-                      </span>
-                    ))
-                  : line.text || "\u00a0"}
+                {index === activeIndex && highlight ? (
+                  <>
+                    {line.text.slice(0, highlight.start)}
+                    <span className="dock-word active">{line.text.slice(highlight.start, highlight.end)}</span>
+                    {line.text.slice(highlight.end)}
+                  </>
+                ) : line.text || "\u00a0"}
               </span>
             </button>
           ))

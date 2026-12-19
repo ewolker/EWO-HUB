@@ -1485,6 +1485,31 @@ mod tests {
     }
 
     #[test]
+    fn exported_copy_keeps_audio_and_receives_edited_tags() {
+        let root = temp_root("export-tags");
+        let source = write_wav(&root, "Original.wav", 1_500);
+        let destination = root.join("Copy.wav");
+        std::fs::copy(&source, &destination).expect("copy");
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&destination)
+            .expect("open copy");
+        let metadata = TrackMetadata {
+            title: Some("Edited title".into()),
+            artist: Some("Edited artist".into()),
+            ..Default::default()
+        };
+        super::super::local_export::write_tags(&mut file, &metadata).expect("write tags");
+        let original = LoftyProbe.probe(&source).expect("original");
+        let exported = LoftyProbe.probe(&destination).expect("exported");
+        assert_eq!(exported.title.as_deref(), Some("Edited title"));
+        assert_eq!(exported.artist.as_deref(), Some("Edited artist"));
+        assert_eq!(exported.duration_ms, original.duration_ms);
+        assert_ne!(exported.title, original.title);
+    }
+
+    #[test]
     fn the_same_canonical_path_is_not_imported_twice() {
         let root = temp_root("duplicate");
         let path = write_file(&root, "song.mp3");

@@ -1046,6 +1046,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ewo-music-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2977,9 +2984,10 @@ dependencies = [
 
 [[package]]
 name = "project-hub"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
+ "ewo-music-core",
  "lofty",
  "md-5",
  "reqwest 0.12.28",

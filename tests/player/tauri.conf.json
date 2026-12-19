@@ -1,0 +1,16 @@
+{
+  "identifier": "com.projecthub.queuecheck",
+  "build": {
+    "devUrl": "http://localhost:1427",
+    "beforeDevCommand": "node tests/player/fixtures.mjs && npm run dev:frontend -- --port 1427 --bypass-lock"
+  },
+  "app": {
+    "windows": [{
+      "label": "main",
+      "title": "EWO HUB · Queue test",
+      "url": "tests/player/index.html",
+      "width": 1180,
+      "height": 760
+    }]
+  }
+}

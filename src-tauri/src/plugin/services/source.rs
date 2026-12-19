@@ -9,113 +9,11 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+pub use ewo_music_core::{
+    SourceId, SourceIdError, DRIVEMUSIC_SOURCE, HITMOZ_SOURCE, LOCAL_SOURCE, YANDEX_SOURCE,
+};
 
 use super::music::ServiceError;
-
-/// Identifier of the built-in Yandex Music source.
-pub const YANDEX_SOURCE: &str = "yandex";
-
-/// Identifier of the local file source owned by the host.
-pub const LOCAL_SOURCE: &str = "local";
-
-/// Identifier of the HitMoz catalogue of whole recordings.
-pub const HITMOZ_SOURCE: &str = "hitmoz";
-
-/// Stable identifier of a music source.
-///
-/// Identifiers are lower-case technical strings, never display names: renaming
-/// a provider in the interface must not invalidate stored queues or history.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
-#[serde(transparent)]
-pub struct SourceId(String);
-
-/// Why a string cannot be used as a source identifier.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SourceIdError {
-    value: String,
-}
-
-impl SourceIdError {
-    fn new(value: &str) -> Self {
-        Self {
-            value: value.to_string(),
-        }
-    }
-}
-
-impl fmt::Display for SourceIdError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "invalid source identifier '{}'", self.value)
-    }
-}
-
-impl std::error::Error for SourceIdError {}
-
-impl SourceId {
-    /// Parses and validates a stable source identifier.
-    ///
-    /// The format is the same small ASCII subset used by module identifiers:
-    /// a lower-case letter followed by lower-case letters, digits, `.`, `_` or
-    /// `-`. Display names are rejected on purpose.
-    pub fn parse(value: &str) -> Result<Self, SourceIdError> {
-        let mut chars = value.chars();
-        let Some(first) = chars.next() else {
-            return Err(SourceIdError::new(value));
-        };
-        if !first.is_ascii_lowercase() || value.len() > 64 {
-            return Err(SourceIdError::new(value));
-        }
-        if !chars.all(|character| {
-            character.is_ascii_lowercase()
-                || character.is_ascii_digit()
-                || matches!(character, '.' | '_' | '-')
-        }) {
-            return Err(SourceIdError::new(value));
-        }
-        Ok(Self(value.to_string()))
-    }
-
-    /// The built-in Yandex Music source.
-    pub fn yandex() -> Self {
-        Self(YANDEX_SOURCE.to_string())
-    }
-
-    /// The local file source. Its catalogue lives on this machine, so it has
-    /// no account operations.
-    pub fn local() -> Self {
-        Self(LOCAL_SOURCE.to_string())
-    }
-
-    /// The HitMoz catalogue. It is a public site without an account.
-    pub fn hitmoz() -> Self {
-        Self(HITMOZ_SOURCE.to_string())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    pub fn is_yandex(&self) -> bool {
-        self.0 == YANDEX_SOURCE
-    }
-}
-
-impl fmt::Display for SourceId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for SourceId {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        SourceId::parse(&raw).map_err(serde::de::Error::custom)
-    }
-}
 
 /// One optional operation a source may implement.
 ///
@@ -254,6 +152,18 @@ impl SourceDescriptor {
     pub const fn supports(&self, capability: SourceCapability) -> bool {
         self.capabilities.supports(capability)
     }
+
+    fn drivemusic() -> Self {
+        Self::new(
+            SourceId::drivemusic(),
+            "DriveMusic",
+            SourceCapabilities::none()
+                .with(SourceCapability::Stream)
+                .with(SourceCapability::Metadata)
+                .with(SourceCapability::Search)
+                .with(SourceCapability::Download),
+        )
+    }
 }
 
 /// The registry rejected a descriptor.
@@ -304,12 +214,36 @@ impl SourceRegistry {
     /// machine. Both are registered during startup, before any playback.
     pub fn with_builtins() -> Self {
         let mut registry = Self::with_yandex();
+        if let Ok(id) = SourceId::parse(super::audius::SOURCE) {
+            let caps = SourceCapabilities::none()
+                .with(SourceCapability::Stream)
+                .with(SourceCapability::Search);
+            registry
+                .descriptors
+                .insert(id.clone(), SourceDescriptor::new(id, "Audius", caps));
+        }
         registry
             .descriptors
             .insert(SourceId::local(), SourceDescriptor::local());
         registry
             .descriptors
             .insert(SourceId::hitmoz(), SourceDescriptor::hitmoz());
+        registry
+            .descriptors
+            .insert(SourceId::drivemusic(), SourceDescriptor::drivemusic());
+        for (source, name) in [
+            (super::replacements::FKCENSOR, "FkCensor"),
+            (super::replacements::LIBERTY, "Liberty"),
+        ] {
+            if let Ok(id) = SourceId::parse(source) {
+                let caps = SourceCapabilities::none()
+                    .with(SourceCapability::Stream)
+                    .with(SourceCapability::Metadata);
+                registry
+                    .descriptors
+                    .insert(id.clone(), SourceDescriptor::new(id, name, caps));
+            }
+        }
         registry
     }
 
@@ -417,13 +351,35 @@ mod tests {
             .get(&SourceId::local())
             .expect("local is registered");
 
-        assert_eq!(registry.len(), 3);
+        assert!(registry
+            .require_capability("audius", SourceCapability::Stream)
+            .is_ok());
         assert_eq!(descriptor.name, "Local files");
         assert!(descriptor.supports(SourceCapability::Stream));
         assert!(descriptor.supports(SourceCapability::Metadata));
         assert!(!descriptor.supports(SourceCapability::Search));
         assert!(!descriptor.supports(SourceCapability::Likes));
         assert!(!descriptor.supports(SourceCapability::Radio));
+    }
+
+    #[test]
+    fn community_sources_only_expose_metadata_and_streams() {
+        let registry = SourceRegistry::with_builtins();
+        for source in [
+            super::super::replacements::FKCENSOR,
+            super::super::replacements::LIBERTY,
+        ] {
+            let descriptor = registry.get_by_str(source).expect("registered");
+            for capability in SourceCapability::ALL {
+                assert_eq!(
+                    descriptor.supports(capability),
+                    matches!(
+                        capability,
+                        SourceCapability::Metadata | SourceCapability::Stream
+                    )
+                );
+            }
+        }
     }
 
     #[test]
@@ -536,5 +492,17 @@ mod tests {
         let restored: SourceId = serde_json::from_value(raw).expect("deserialize");
         assert_eq!(restored, id);
         assert!(serde_json::from_value::<SourceId>(serde_json::json!("Bad Source")).is_err());
+    }
+
+    #[test]
+    fn drivemusic_is_registered_with_stream_and_search_capabilities() {
+        let registry = SourceRegistry::with_builtins();
+        let descriptor = registry
+            .get(&SourceId::drivemusic())
+            .expect("DriveMusic source");
+        assert!(descriptor.supports(SourceCapability::Stream));
+        assert!(descriptor.supports(SourceCapability::Search));
+        assert!(descriptor.supports(SourceCapability::Download));
+        assert!(!descriptor.supports(SourceCapability::Likes));
     }
 }

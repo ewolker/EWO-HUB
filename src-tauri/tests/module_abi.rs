@@ -120,9 +120,9 @@ fn has_collection(node: &Value, section: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Finds a tab by the action it dispatches.
-fn has_tab(node: &Value, action: &str) -> bool {
-    if node.get("type").and_then(|t| t.as_str()) == Some("tabs") {
+/// Finds a navigation entry by its container and dispatched action.
+fn has_navigation_item(node: &Value, kind: &str, action: &str) -> bool {
+    if node.get("type").and_then(Value::as_str) == Some(kind) {
         let found = node
             .get("items")
             .and_then(Value::as_array)
@@ -138,7 +138,11 @@ fn has_tab(node: &Value, action: &str) -> bool {
     }
     node.get("children")
         .and_then(Value::as_array)
-        .map(|children| children.iter().any(|child| has_tab(child, action)))
+        .map(|children| {
+            children
+                .iter()
+                .any(|child| has_navigation_item(child, kind, action))
+        })
         .unwrap_or(false)
 }
 
@@ -378,8 +382,9 @@ fn music_liked_view_opens_the_host_collection() {
         .expect("the module answers");
     let ui = response.get("ui").expect("the response carries a view");
     assert!(
-        has_tab(ui, "tab:history"),
-        "the history tab is part of the header"
+        has_navigation_item(ui, "actions", "tab:history")
+            && !has_navigation_item(ui, "tabs", "tab:history"),
+        "history lives in the header menu rather than the primary tabs"
     );
     assert!(
         has_collection(ui, "liked"),
@@ -439,4 +444,42 @@ fn music_collection_opens_without_an_account() {
         has_action(ui, "auth:start"),
         "the offline collection header still offers to connect an account"
     );
+}
+
+#[test]
+fn music_external_version_search_is_available_without_a_yandex_grant() {
+    let Some(binary) = music_binary() else { return };
+    let host = host(scratch_dir("music-guest-edition"));
+    let mut grants = PermissionSet::new();
+    grants.insert(permissions::STATE_READ);
+    grants.insert(permissions::STATE_WRITE);
+    for event in [
+        serde_json::json!({"type": "action", "action": "tab:search"}),
+        serde_json::json!({"type": "action", "action": "type:uncensored"}),
+        serde_json::json!({"type": "input", "id": "query", "value": "Track"}),
+    ] {
+        host.call(
+            "yandex.music",
+            &binary,
+            &grants,
+            &CallRequest::event("event", event),
+        )
+        .expect("guest search action");
+    }
+    let response = host
+        .call(
+            "yandex.music",
+            &binary,
+            &grants,
+            &CallRequest::event(
+                "event",
+                serde_json::json!({"type": "action", "action": "search"}),
+            ),
+        )
+        .expect("guest submits query");
+    let ui = response["ui"].to_string();
+    assert!(ui.contains("\"type\":\"catalogSearch\""));
+    assert!(ui.contains("\"uncensored\":true"));
+    assert!(ui.contains("\"query\":\"Track\""));
+    assert!(ui.contains("\"allowAudio\":false"));
 }

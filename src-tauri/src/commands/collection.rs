@@ -4,10 +4,12 @@
 //! account. Modules never call these commands: they remain a host feature of
 //! the collection view, so a sandboxed module cannot read local folder data.
 
+use ewo_music_core::FavoriteArtist;
 use tauri::State;
 
 use crate::core::app::AppContext;
 use crate::core::error::{AppError, AppResult};
+use crate::plugin::services::artist::{ArtistAlbum, ArtistPage, ArtistTrack};
 use crate::plugin::services::collection::{
     CollectionLikesPage, CollectionPlaylist, CollectionSnapshot, CollectionTrack,
 };
@@ -17,6 +19,162 @@ use crate::plugin::services::music::ServiceError;
 
 /// How many rows of the external catalogue one search returns.
 const HITMOZ_LIMIT: usize = 30;
+
+#[tauri::command]
+pub fn list_favorite_artists(context: State<'_, AppContext>) -> Vec<FavoriteArtist> {
+    context.favorite_artists.list()
+}
+
+#[tauri::command]
+pub async fn set_favorite_artist(
+    context: State<'_, AppContext>,
+    artist: FavoriteArtist,
+    favorite: bool,
+) -> AppResult<Vec<FavoriteArtist>> {
+    let store = context.favorite_artists.clone();
+    blocking(move || store.set(artist, favorite)).await
+}
+
+#[tauri::command]
+pub async fn suggest_music_artists(
+    context: State<'_, AppContext>,
+    query: String,
+) -> AppResult<Vec<String>> {
+    let service = context.artists.clone();
+    blocking(move || service.suggestions(&query).map_err(command_error)).await
+}
+
+#[tauri::command]
+pub async fn music_releases(
+    context: State<'_, AppContext>,
+    artist: String,
+) -> AppResult<Vec<ArtistAlbum>> {
+    let service = context.artists.clone();
+    blocking(move || service.releases(&artist).map_err(command_error)).await
+}
+
+#[tauri::command]
+pub async fn music_search_library(
+    context: State<'_, AppContext>,
+) -> AppResult<Vec<CollectionTrack>> {
+    let service = context.collection.clone();
+    blocking(move || Ok(service.search_library())).await
+}
+
+#[tauri::command]
+pub fn music_search_history(
+    context: State<'_, AppContext>,
+) -> Vec<crate::plugin::services::media::HistoryEntry> {
+    let mut tracks = context.media.history_for("yandex.music");
+    tracks.extend(context.media.history_for("ewo.collection"));
+    tracks.extend(context.media.history_for("local.music"));
+    tracks
+}
+
+#[tauri::command]
+pub async fn search_audius(query: String) -> AppResult<Vec<CollectionTrack>> {
+    blocking(move || crate::plugin::services::audius::search(&query).map_err(command_error)).await
+}
+
+#[tauri::command]
+pub async fn search_external_catalog(
+    context: State<'_, AppContext>,
+    query: String,
+    limit: usize,
+    edition: Option<ewo_music_core::TrackSearchEdition>,
+) -> AppResult<Vec<ArtistTrack>> {
+    let service = context.artists.clone();
+    blocking(move || {
+        service
+            .search_external_edition(
+                &query,
+                SearchMode::Title,
+                limit.clamp(1, 50),
+                edition.unwrap_or_default(),
+            )
+            .map_err(command_error)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_external_track_link(
+    context: State<'_, AppContext>,
+    source: String,
+    id: String,
+    download: bool,
+) -> AppResult<String> {
+    let service = context.artists.clone();
+    blocking(move || {
+        if download {
+            service.external_download(&source, &id)
+        } else {
+            service.external_page(&source, &id)
+        }
+        .map_err(command_error)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_artist_page(
+    context: State<'_, AppContext>,
+    name: String,
+    yandex_id: Option<String>,
+    pages: usize,
+    musicbrainz_id: Option<String>,
+) -> AppResult<ArtistPage> {
+    let service = context.artists.clone();
+    blocking(move || {
+        service
+            .page(
+                &name,
+                yandex_id.as_deref(),
+                musicbrainz_id.as_deref(),
+                pages,
+            )
+            .map_err(command_error)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_artist_album_tracks(
+    context: State<'_, AppContext>,
+    source: String,
+    id: String,
+    genius_id: Option<String>,
+    title: String,
+    artist: String,
+    year: Option<i64>,
+) -> AppResult<Vec<ArtistTrack>> {
+    let service = context.artists.clone();
+    blocking(move || {
+        service
+            .album_tracks(&source, &id, genius_id.as_deref(), &title, &artist, year)
+            .map_err(command_error)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn play_artist_rows(
+    context: State<'_, AppContext>,
+    rows: Vec<ArtistTrack>,
+    index: usize,
+) -> AppResult<MediaState> {
+    let service = context.artists.clone();
+    blocking(move || service.play_rows(rows, index).map_err(command_error)).await
+}
+
+#[tauri::command]
+pub async fn resolve_artist_track(
+    context: State<'_, AppContext>,
+    row: ArtistTrack,
+) -> AppResult<Option<CollectionTrack>> {
+    let service = context.artists.clone();
+    blocking(move || service.resolve(row).map_err(command_error)).await
+}
 
 /// The page of a track of the external catalogue.
 ///

@@ -124,6 +124,7 @@ export interface RecoveryHost {
   random(): number;
   isOnline(): boolean;
   report(status: RecoveryStatus): void;
+  unavailable?(trackId: string): void;
 }
 
 /** Delays before the six automatic retries. */
@@ -198,6 +199,9 @@ function reasonOf(failure: RecoveryFailure): RecoveryReason {
     case "expired":
       return "decode";
     case "unsupported":
+    case "not_found":
+    case "unavailable":
+    case "original_version_unavailable":
     case "input":
       return "unsupported";
     default:
@@ -468,7 +472,9 @@ export class PlaybackRecovery {
       this.waitForNetwork();
       return;
     }
-    if (this.attempt >= RECOVERY_MAX_ATTEMPTS) {
+    // A replacement URL and one short retry both failed to decode.
+    // A network outage still gets the full retry budget.
+    if ((decodeFailure && this.forced && this.attempt > 0) || this.attempt >= RECOVERY_MAX_ATTEMPTS) {
       this.failPermanently(reason, failure);
       return;
     }
@@ -585,6 +591,11 @@ export class PlaybackRecovery {
     this.reason = reason;
     this.phase = "failed";
     this.emit();
+    if (this.trackId && this.host.isOnline() &&
+        (reason === "decode" || reason === "unsupported" || failure.status === 404 || failure.status === 410)) {
+      this.host.unavailable?.(this.trackId);
+      return;
+    }
     // A non-retryable 4xx will not become valid by itself. Only failures that
     // may still heal (network, server, rate limit) get the rare check, so a
     // missing track does not wake the resolver every minute forever.
